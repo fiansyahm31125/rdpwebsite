@@ -409,6 +409,15 @@ button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px s
 .sidebar-toggle:hover:not(:disabled) { color: var(--ui-ink); }
 .sidebar-toggle.active { background: var(--ui-logo-bg); border-color: var(--ui-accent); color: var(--ui-ink); }
 
+.web-mode-control { position: relative; display: flex; align-items: center; gap: 6px; }
+.web-mode-dot { display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: var(--ui-green); flex: none; }
+.web-mode-port { min-block-size: 32px; padding: 5px 10px; font: 12px/1 var(--font-mono); gap: 6px; background: color-mix(in srgb, var(--ui-green) 14%, var(--ui-elevated)); border-color: color-mix(in srgb, var(--ui-green) 48%, var(--ui-border)); color: var(--ui-ink); }
+.web-mode-port:hover:not(:disabled) { background: color-mix(in srgb, var(--ui-green) 22%, var(--ui-hover)); border-color: var(--ui-green); }
+.web-mode-port-text { display: inline-flex; align-items: baseline; }
+.web-mode-port-host { color: var(--ui-secondary); font-weight: 500; }
+.web-mode-port strong { color: var(--ui-green); font-weight: 700; }
+.web-mode-error { position: absolute; top: calc(100% + 8px); right: 0; z-index: 90; width: min(320px, calc(100vw - 28px)); display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 10px; border-radius: 9px; background: var(--ui-surface); border: 1px solid var(--ui-danger); color: var(--ui-danger); font-size: 12px; box-shadow: 0 12px 32px #0006; }
+
 .sidebar {
   min-height: 0;
   background: var(--ui-sidebar);
@@ -594,6 +603,8 @@ html[data-style="manga"] .header {
   .layout.sidebar-hidden { grid-template-rows: 51px minmax(0, 1fr); height: 100dvh; }
   .layout.sidebar-hidden .surface { min-height: 0; }
   .header { padding: 0 14px; }
+  .web-mode-toggle span { display: none; }
+  .web-mode-port-host { display: none; }
   .sidebar { border-right: 0; border-bottom: 1px solid var(--ui-border); padding-top: 10px; }
   .side-foot { display: none; }
   .profiles { max-height: 150px; }

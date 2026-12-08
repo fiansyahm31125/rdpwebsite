@@ -1,8 +1,10 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
+import { isTauri } from '@tauri-apps/api/core';
 import { ArrowUpRight, Cable, ChevronUp, Expand, Laptop, Monitor, Palette, PanelLeftClose, PanelLeftOpen, Pencil, Plus, Search, Trash2, X } from 'lucide-react';
 import './style.css';
 import { UpdateNotice } from './UpdateNotice';
+import { WebModeControl } from './WebModeControl';
 import { APPEARANCE_KEY, COLOR_MODES, STYLES, applyAppearance, getSystemMode, loadAppearance, resolveEffectiveMode, saveAppearance } from './themes';
 
 const storageKey = 'rdpworkspace.profiles.v1';
@@ -716,6 +718,7 @@ function App() {
     <header className="header">
       <div className="brand"><span className="logo"><Monitor size={21} aria-hidden="true"/></span><span>RDP Workspace</span></div>
       <div className="header-actions">
+        <WebModeControl/>
         <button type="button" className="sidebar-toggle" onClick={() => setDialog({ type: 'appearance' })} title="Ubah tema tampilan">
           <Palette size={15} aria-hidden="true"/>
           <span>Tema</span>
@@ -724,7 +727,7 @@ function App() {
           {sidebarHidden ? <PanelLeftOpen size={16} aria-hidden="true"/> : <PanelLeftClose size={16} aria-hidden="true"/>}
           <span>Koneksi</span>
         </button>
-        <span className="local"><i/> Lokal</span>
+        <span className="local" title="Hanya mendengarkan di antarmuka lokal (127.0.0.1)"><i/> {isTauri() ? 'Lokal' : 'Web · Lokal'}</span>
       </div>
     </header>
     <aside id="connections-sidebar" className="sidebar" hidden={sidebarHidden}>

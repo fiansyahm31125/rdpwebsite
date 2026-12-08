@@ -193,14 +193,34 @@ fn normalize_host(raw: &str) -> Option<&str> {
     Some(host)
 }
 
+pub fn is_allowed_loopback_host(host: &str, port: u16) -> bool {
+    let expected = [
+        format!("127.0.0.1:{port}"),
+        format!("localhost:{port}"),
+        format!("[::1]:{port}"),
+    ];
+    if expected
+        .iter()
+        .any(|allowed| allowed.eq_ignore_ascii_case(host))
+    {
+        return true;
+    }
+    port == 80
+        && (host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "[::1]")
+}
+
 fn validated_origin<'a>(state: &AppState, headers: &'a HeaderMap) -> Option<&'a str> {
-    let host = state.address.to_string();
-    if headers.get("host").and_then(|value| value.to_str().ok()) != Some(&host) {
+    let port = state.address.port();
+    let host = headers.get("host").and_then(|value| value.to_str().ok())?;
+    if !is_allowed_loopback_host(host, port) {
         return None;
     }
     let origin = headers.get("origin").and_then(|value| value.to_str().ok())?;
-    let local_origin = format!("http://{host}");
-    if origin == local_origin || state.allowed_origins.iter().any(|allowed| allowed == origin) {
+    let is_local_origin = origin
+        .strip_prefix("http://")
+        .or_else(|| origin.strip_prefix("HTTP://"))
+        .is_some_and(|origin_host| is_allowed_loopback_host(origin_host, port));
+    if is_local_origin || state.allowed_origins.iter().any(|allowed| allowed == origin) {
         Some(origin)
     } else {
         None
@@ -903,7 +923,63 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
 
-    use super::{fingerprint_matches, normalize_host, open_ssh_vnc_tunnel};
+    use super::{
+        AppState, fingerprint_matches, is_allowed_loopback_host, normalize_host,
+        open_ssh_vnc_tunnel, validated_origin,
+    };
+
+    #[test]
+    fn loopback_host_and_origin_validation_blocks_external_hosts() {
+        assert!(is_allowed_loopback_host("127.0.0.1:4175", 4175));
+        assert!(is_allowed_loopback_host("localhost:4175", 4175));
+        assert!(is_allowed_loopback_host("LOCALHOST:4175", 4175));
+        assert!(is_allowed_loopback_host("[::1]:4175", 4175));
+        assert!(!is_allowed_loopback_host("0.0.0.0:4175", 4175));
+        assert!(!is_allowed_loopback_host("203.0.113.10:4175", 4175));
+        assert!(!is_allowed_loopback_host("evil.example:4175", 4175));
+        assert!(!is_allowed_loopback_host("localhost:4176", 4175));
+
+        let state = AppState {
+            address: std::net::SocketAddr::from(([127, 0, 0, 1], 4175)),
+            allowed_origins: Arc::new(vec!["http://tauri.localhost".to_string()]),
+            sessions: Arc::new(tokio::sync::Semaphore::new(1)),
+            tunnels: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
+        };
+
+        let mut ok_localhost = axum::http::HeaderMap::new();
+        ok_localhost.insert("host", "localhost:4175".parse().unwrap());
+        ok_localhost.insert("origin", "http://localhost:4175".parse().unwrap());
+        assert_eq!(
+            validated_origin(&state, &ok_localhost),
+            Some("http://localhost:4175")
+        );
+
+        let mut ok_ip = axum::http::HeaderMap::new();
+        ok_ip.insert("host", "127.0.0.1:4175".parse().unwrap());
+        ok_ip.insert("origin", "http://127.0.0.1:4175".parse().unwrap());
+        assert_eq!(
+            validated_origin(&state, &ok_ip),
+            Some("http://127.0.0.1:4175")
+        );
+
+        let mut ok_tauri = axum::http::HeaderMap::new();
+        ok_tauri.insert("host", "127.0.0.1:4175".parse().unwrap());
+        ok_tauri.insert("origin", "http://tauri.localhost".parse().unwrap());
+        assert_eq!(
+            validated_origin(&state, &ok_tauri),
+            Some("http://tauri.localhost")
+        );
+
+        let mut bad_host = axum::http::HeaderMap::new();
+        bad_host.insert("host", "203.0.113.10:4175".parse().unwrap());
+        bad_host.insert("origin", "http://localhost:4175".parse().unwrap());
+        assert_eq!(validated_origin(&state, &bad_host), None);
+
+        let mut bad_origin = axum::http::HeaderMap::new();
+        bad_origin.insert("host", "localhost:4175".parse().unwrap());
+        bad_origin.insert("origin", "https://evil.example".parse().unwrap());
+        assert_eq!(validated_origin(&state, &bad_origin), None);
+    }
 
     #[test]
     fn normalize_host_accepts_valid_targets() {
