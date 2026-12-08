@@ -1,19 +1,44 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { isTauri } from '@tauri-apps/api/core';
-import { ArrowUpRight, Cable, ChevronUp, ClipboardCopy, ClipboardPaste, Download, Expand, Laptop, Monitor, Palette, PanelLeftClose, PanelLeftOpen, Paperclip, Pencil, Plus, Search, Trash2, Upload, X } from 'lucide-react';
+import { ArrowUpRight, Cable, ChevronUp, ClipboardCopy, ClipboardPaste, Download, Expand, Laptop, Maximize2, Minimize2, Monitor, Palette, PanelLeftClose, PanelLeftOpen, Paperclip, Pencil, Plus, Search, Trash2, Upload, X } from 'lucide-react';
 import './style.css';
 import { UpdateNotice } from './UpdateNotice';
 import { WebModeControl } from './WebModeControl';
 import { ZoomControl } from './ZoomControl';
-import { DEFAULT_ZOOM, ZOOM_LEVELS, computeZoomedSize, normalizeZoom } from './zoom';
+import { DEFAULT_ZOOM, VNC_RESOLUTIONS, ZOOM_LEVELS, computeVncTargetResolution, computeZoomedSize, normalizeZoom } from './zoom';
 import { APPEARANCE_KEY, COLOR_MODES, STYLES, applyAppearance, getSystemMode, loadAppearance, resolveEffectiveMode, saveAppearance } from './themes';
 
 const storageKey = 'rdpworkspace.profiles.v1';
 const profilesMigratedKey = 'rdpworkspace.profiles.migrated.v1';
 const AUTO_FILE_CLIPBOARD_LIMIT_BYTES = 150 * 1024 * 1024;
-const defaults = { protocol: 'rdp', name: '', host: '', port: '3389', username: '', domain: '', fingerprint: '', resolution: 'auto', zoom: DEFAULT_ZOOM, viewOnly: false, useSsh: false, sshPort: '22', sshUsername: '', sshFingerprint: '', savePassword: false, savedPassword: '', savedSshPassword: '' };
+const defaults = { protocol: 'rdp', name: '', host: '', port: '3389', username: '', domain: '', fingerprint: '', resolution: 'auto', vncResolution: 'auto', zoom: DEFAULT_ZOOM, viewOnly: false, useSsh: false, sshPort: '22', sshUsername: '', sshFingerprint: '', savePassword: false, savedPassword: '', savedSshPassword: '' };
 let remoteModules;
+
+async function uploadFileViaSsh(session, file) {
+  const { profile } = session;
+  const meta = {
+    ssh_host: profile.host,
+    ssh_port: Number(profile.sshPort || 22),
+    ssh_username: profile.sshUsername || '',
+    ssh_password: session.sshPassword || '',
+    ssh_fingerprint: profile.sshFingerprint || '',
+    file_name: file.name || 'file',
+  };
+  const metaBytes = new TextEncoder().encode(JSON.stringify(meta));
+  const lenPrefix = new Uint8Array(4);
+  new DataView(lenPrefix.buffer).setUint32(0, metaBytes.length, false);
+  const body = new Blob([lenPrefix, metaBytes, file]);
+  const response = await fetch(gatewayUrl('/api/ssh-upload'), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/octet-stream' },
+    body,
+  });
+  if (!response.ok) {
+    throw new Error((await response.text()).trim() || `Gagal mengirim ${file.name}`);
+  }
+  return response.json();
+}
 
 function formatBytes(bytes) {
   const value = Number(bytes) || 0;
@@ -132,7 +157,7 @@ function parseDesktopSize(resolution, element) {
   return computeAutoDesktop(element);
 }
 
-function RdpSession({ session, visible, update, onZoomChange }) {
+function RdpSession({ session, visible, update, onZoomChange, focusMode, onToggleFocus }) {
   const surfaceWrap = useRef(null);
   const viewportRef = useRef(null);
   const surface = useRef(null);
@@ -727,6 +752,9 @@ function RdpSession({ session, visible, update, onZoomChange }) {
           </button>
         )}
         <button type="button" disabled={!live} onClick={() => interaction.current?.ctrlAltDel()}>Ctrl + Alt + Del</button>
+        <button type="button" className={focusMode ? 'active-btn' : ''} onClick={onToggleFocus} aria-pressed={focusMode} aria-label={focusMode ? 'Keluar mode fokus' : 'Mode fokus penuh'} title={focusMode ? 'Tampilkan header dan tab' : 'Mode fokus (sembunyikan header agar layar lebih penuh)'}>
+          {focusMode ? <Minimize2 size={15}/> : <Maximize2 size={15}/>}
+        </button>
         <button type="button" disabled={!live} onClick={() => surfaceWrap.current.requestFullscreen().catch(error => setDetail(error.message))} aria-label="Layar penuh" title="Layar penuh"><Expand size={16}/></button>
       </div>
     </div>
@@ -788,23 +816,148 @@ function RdpSession({ session, visible, update, onZoomChange }) {
   </section>;
 }
 
-function VncSession({ session, visible, update, onZoomChange }) {
+function VncSession({ session, visible, update, onZoomChange, onVncResolutionChange, focusMode, onToggleFocus }) {
   const surfaceWrap = useRef(null);
   const viewportRef = useRef(null);
   const surface = useRef(null);
+  const fileInputRef = useRef(null);
   const rfbRef = useRef(null);
+  const rfbClassRef = useRef(null);
+  const lastClipSeqRef = useRef('');
+  const lastRequestedResRef = useRef('');
+  const dragDepthRef = useRef(0);
+  const bannerTimerRef = useRef(null);
   const [status, setStatus] = useState('Menghubungkan');
   const [detail, setDetail] = useState('');
   const [desktopName, setDesktopName] = useState('');
+  const [canvasSize, setCanvasSize] = useState(null);
   const [scaleMode, setScaleMode] = useState('fit');
+  const [vncResolution, setVncResolution] = useState(() => session.profile.vncResolution || 'auto');
   const [zoom, setZoom] = useState(() => normalizeZoom(session.profile.zoom));
+  const [transferBanner, setTransferBanner] = useState(null);
+  const [dragOver, setDragOver] = useState(false);
   const live = status === 'Terhubung';
+  const canSshUpload = Boolean(session.profile.useSsh);
+
+  const showBanner = React.useCallback((next, autoHideMs = 0) => {
+    clearTimeout(bannerTimerRef.current);
+    setTransferBanner(next);
+    if (autoHideMs > 0) {
+      bannerTimerRef.current = setTimeout(() => setTransferBanner(null), autoHideMs);
+    }
+  }, []);
 
   const handleZoomChange = React.useCallback((nextZoom) => {
     const normalized = normalizeZoom(nextZoom);
     setZoom(normalized);
     onZoomChange?.(session.profile.id, normalized);
   }, [onZoomChange, session.profile.id]);
+
+  const handleResolutionChange = React.useCallback((nextResolution) => {
+    setVncResolution(nextResolution);
+    lastRequestedResRef.current = '';
+    onVncResolutionChange?.(session.profile.id, nextResolution);
+  }, [onVncResolutionChange, session.profile.id]);
+
+  const sendVncCtrlV = React.useCallback(() => {
+    const rfb = rfbRef.current;
+    if (!rfb || !live || session.profile.viewOnly) return;
+    try {
+      rfb.focus();
+      rfb.sendKey(0xffe3, 'ControlLeft', true);
+      rfb.sendKey(0x0076, 'KeyV', true);
+      rfb.sendKey(0x0076, 'KeyV', false);
+      rfb.sendKey(0xffe3, 'ControlLeft', false);
+    } catch {}
+  }, [live, session.profile.viewOnly]);
+
+  const uploadFilesToVncSsh = React.useCallback(async (files) => {
+    if (!canSshUpload || !files || files.length === 0) return;
+    const list = Array.from(files).filter(Boolean);
+    if (list.length === 0) return;
+    try {
+      let lastPath = '';
+      for (let i = 0; i < list.length; i += 1) {
+        const file = list[i];
+        showBanner({
+          kind: 'progress',
+          text: `Mengirim ${file.name} (${i + 1}/${list.length}) ke VPS…`,
+        });
+        const res = await uploadFileViaSsh(session, file);
+        lastPath = res.remote_path || `~/Downloads/${file.name}`;
+      }
+      showBanner({
+        kind: 'done',
+        text: list.length === 1
+          ? `File tersimpan di VPS: ${lastPath}`
+          : `${list.length} file tersimpan di VPS (~/Downloads/).`,
+      }, 4500);
+    } catch (error) {
+      showBanner({
+        kind: 'error',
+        text: `Gagal mengirim file: ${String(error?.message || error)}`,
+      }, 6000);
+    }
+  }, [canSshUpload, session, showBanner]);
+
+  const syncLocalClipboardToVnc = React.useCallback(async ({ autoPaste = false, manual = false } = {}) => {
+    const rfb = rfbRef.current;
+    if (!rfb || !live || session.profile.viewOnly) return;
+    try {
+      const response = await fetch(gatewayUrl('/api/clipboard/local'), { cache: 'no-store' }).catch(() => null);
+      if (response?.ok) {
+        const data = await response.json();
+        const unchanged = !manual && data?.sequence && data.sequence === lastClipSeqRef.current;
+        if (unchanged) return;
+        if (data?.sequence) lastClipSeqRef.current = data.sequence;
+
+        if (data?.kind === 'files' && Array.isArray(data.files) && data.files.length > 0 && manual && canSshUpload) {
+          const fileEntries = data.files.filter(item => !item.isDirectory);
+          if (fileEntries.length > 0) {
+            const loaded = [];
+            for (const entry of fileEntries) {
+              const fileUrl = gatewayUrl('/api/clipboard/file');
+              fileUrl.searchParams.set('token', data.token);
+              fileUrl.searchParams.set('index', String(entry.index));
+              const resp = await fetch(fileUrl, { cache: 'no-store' });
+              if (!resp.ok) throw new Error(`Gagal membaca ${entry.name}`);
+              const blob = await resp.blob();
+              loaded.push(new File([blob], entry.name, { lastModified: entry.lastModified || Date.now() }));
+            }
+            await uploadFilesToVncSsh(loaded);
+            return;
+          }
+        }
+
+        if (data?.kind === 'text' && typeof data.text === 'string' && data.text.length > 0) {
+          rfb.clipboardPasteFrom(data.text);
+          if (autoPaste) {
+            setTimeout(sendVncCtrlV, 60);
+          }
+          if (manual) {
+            showBanner({ kind: 'done', text: 'Teks clipboard dikirim ke VNC.' }, 2400);
+          }
+          return;
+        }
+      }
+
+      if (manual && navigator.clipboard?.readText) {
+        const text = await navigator.clipboard.readText();
+        if (text) {
+          rfb.clipboardPasteFrom(text);
+          if (autoPaste) setTimeout(sendVncCtrlV, 60);
+          showBanner({ kind: 'done', text: 'Teks clipboard browser dikirim ke VNC.' }, 2400);
+        }
+      }
+    } catch (error) {
+      if (manual) {
+        showBanner({
+          kind: 'error',
+          text: `Gagal mengirim clipboard: ${String(error?.message || error)}`,
+        }, 5000);
+      }
+    }
+  }, [live, session.profile.viewOnly, canSshUpload, sendVncCtrlV, showBanner, uploadFilesToVncSsh]);
 
   useEffect(() => {
     if (visible && live) {
@@ -813,8 +966,51 @@ function VncSession({ session, visible, update, onZoomChange }) {
   }, [visible, live]);
 
   useEffect(() => {
+    if (!live || !visible || session.profile.viewOnly) return;
+    syncLocalClipboardToVnc({ autoPaste: false, manual: false });
+    const onFocusOrVisible = () => {
+      if (document.visibilityState === 'hidden') return;
+      syncLocalClipboardToVnc({ autoPaste: false, manual: false });
+    };
+    window.addEventListener('focus', onFocusOrVisible);
+    document.addEventListener('visibilitychange', onFocusOrVisible);
+    return () => {
+      window.removeEventListener('focus', onFocusOrVisible);
+      document.removeEventListener('visibilitychange', onFocusOrVisible);
+    };
+  }, [live, visible, session.profile.viewOnly, syncLocalClipboardToVnc]);
+
+  useEffect(() => {
     if (!live || !visible || !rfbRef.current || !viewportRef.current || !surface.current) return;
     let raf = null;
+    let resTimer = null;
+
+    const sendRemoteResolution = () => {
+      const rfb = rfbRef.current;
+      const RFB = rfbClassRef.current;
+      const vp = viewportRef.current;
+      if (!rfb || !RFB || !vp || session.profile.viewOnly) return;
+      if (!rfb._supportsSetDesktopSize || !rfb._sock) return;
+
+      const target = computeVncTargetResolution(vncResolution, vp.clientWidth, vp.clientHeight);
+      if (!target) return;
+      const key = `${target.width}x${target.height}`;
+      if (rfb._fbWidth === target.width && rfb._fbHeight === target.height) {
+        lastRequestedResRef.current = key;
+        return;
+      }
+      if (lastRequestedResRef.current === key) return;
+      lastRequestedResRef.current = key;
+      try {
+        RFB.messages.setDesktopSize(
+          rfb._sock,
+          target.width,
+          target.height,
+          rfb._screenID || 0,
+          rfb._screenFlags || 0,
+        );
+      } catch {}
+    };
 
     const applyVncLayout = () => {
       const rfb = rfbRef.current;
@@ -822,13 +1018,21 @@ function VncSession({ session, visible, update, onZoomChange }) {
       const el = surface.current;
       if (!rfb || !vp || !el) return;
 
+      const canvas = el.querySelector('canvas');
+      const fbW = canvas?.width || 0;
+      const fbH = canvas?.height || 0;
+      if (fbW > 0 && fbH > 0) {
+        setCanvasSize((prev) => (prev && prev.width === fbW && prev.height === fbH ? prev : { width: fbW, height: fbH }));
+      }
+
+      rfb.resizeSession = false;
+      rfb.clipViewport = false;
+
       if (zoom === DEFAULT_ZOOM && scaleMode === 'fit') {
         el.style.width = '';
         el.style.height = '';
         el.style.margin = '';
         el.style.flex = '';
-        rfb.clipViewport = false;
-        rfb.resizeSession = true;
         rfb.scaleViewport = true;
         return;
       }
@@ -837,9 +1041,6 @@ function VncSession({ session, visible, update, onZoomChange }) {
       const vpH = vp.clientHeight;
       if (vpW <= 0 || vpH <= 0) return;
 
-      const canvas = el.querySelector('canvas');
-      const fbW = canvas?.width || 0;
-      const fbH = canvas?.height || 0;
       const target = computeZoomedSize({
         viewportWidth: vpW,
         viewportHeight: vpH,
@@ -849,8 +1050,6 @@ function VncSession({ session, visible, update, onZoomChange }) {
         zoom,
       });
 
-      rfb.resizeSession = false;
-      rfb.clipViewport = false;
       el.style.width = `${target.width}px`;
       el.style.height = `${target.height}px`;
       el.style.margin = 'auto';
@@ -858,31 +1057,38 @@ function VncSession({ session, visible, update, onZoomChange }) {
       rfb.scaleViewport = true;
     };
 
-    const scheduleLayout = () => {
+    const scheduleAll = () => {
       cancelAnimationFrame(raf);
       raf = requestAnimationFrame(applyVncLayout);
+      clearTimeout(resTimer);
+      resTimer = setTimeout(sendRemoteResolution, 260);
     };
 
     applyVncLayout();
+    resTimer = setTimeout(sendRemoteResolution, 220);
 
-    const resizeObserver = new ResizeObserver(scheduleLayout);
+    const resizeObserver = new ResizeObserver(scheduleAll);
     resizeObserver.observe(viewportRef.current);
 
-    const mutationObserver = new MutationObserver(scheduleLayout);
+    const mutationObserver = new MutationObserver(() => {
+      cancelAnimationFrame(raf);
+      raf = requestAnimationFrame(applyVncLayout);
+    });
     mutationObserver.observe(surface.current, {
       subtree: true,
       attributes: true,
       attributeFilter: ['width', 'height'],
     });
-    document.addEventListener('fullscreenchange', scheduleLayout);
+    document.addEventListener('fullscreenchange', scheduleAll);
 
     return () => {
       cancelAnimationFrame(raf);
+      clearTimeout(resTimer);
       resizeObserver.disconnect();
       mutationObserver.disconnect();
-      document.removeEventListener('fullscreenchange', scheduleLayout);
+      document.removeEventListener('fullscreenchange', scheduleAll);
     };
-  }, [live, visible, scaleMode, zoom, desktopName]);
+  }, [live, visible, scaleMode, zoom, vncResolution, desktopName, session.profile.viewOnly]);
 
   useEffect(() => {
     let cancelled = false;
@@ -947,9 +1153,10 @@ function VncSession({ session, visible, update, onZoomChange }) {
           credentials,
           wsProtocols: ['binary'],
         });
+        rfbClassRef.current = RFB;
         rfbRef.current = rfb;
         rfb.scaleViewport = true;
-        rfb.resizeSession = normalizeZoom(profile.zoom) === DEFAULT_ZOOM;
+        rfb.resizeSession = false;
         rfb.qualityLevel = 9;
         rfb.compressionLevel = 1;
         rfb.viewOnly = Boolean(profile.viewOnly);
@@ -1010,43 +1217,127 @@ function VncSession({ session, visible, update, onZoomChange }) {
     connect();
     return () => {
       cancelled = true;
+      clearTimeout(bannerTimerRef.current);
       controller.abort();
       rfbRef.current = null;
+      rfbClassRef.current = null;
       try { rfb?.disconnect(); } catch {}
     };
   }, [session, update]);
 
+  const handleVncDragEnter = (event) => {
+    if (!live || !canSshUpload) return;
+    if (event.dataTransfer?.types && !Array.from(event.dataTransfer.types).includes('Files')) return;
+    event.preventDefault();
+    dragDepthRef.current += 1;
+    setDragOver(true);
+  };
+
+  const handleVncDragOver = (event) => {
+    if (!live || !canSshUpload) return;
+    event.preventDefault();
+  };
+
+  const handleVncDragLeave = () => {
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+    if (dragDepthRef.current === 0) setDragOver(false);
+  };
+
+  const handleVncDrop = (event) => {
+    dragDepthRef.current = 0;
+    setDragOver(false);
+    if (!live || !canSshUpload) return;
+    event.preventDefault();
+    const files = Array.from(event.dataTransfer?.files || []);
+    if (files.length > 0) uploadFilesToVncSsh(files);
+  };
+
+  const subtitleText = `${session.profile.useSsh ? `${session.profile.sshUsername}@${session.profile.host}:${session.profile.sshPort || 22} → :${session.profile.port}` : destination(session.profile)}${canvasSize ? ` · ${canvasSize.width}×${canvasSize.height}` : ''}${desktopName ? ' · ' + desktopName : ''}${session.profile.viewOnly ? ' · View-only' : ''}${zoom !== DEFAULT_ZOOM ? ` · Zoom ${zoom}%` : ''}`;
+
   return <section className="session" hidden={!visible}>
     <div className="session-bar">
-      <div>
+      <div className="session-meta" title={subtitleText}>
         <strong>{session.profile.name} <span className="proto-badge vnc">{session.profile.useSsh ? 'VNC+SSH' : 'VNC'}</span></strong>
-        <span>{session.profile.useSsh ? `${session.profile.sshUsername}@${session.profile.host}:${session.profile.sshPort || 22} → :${session.profile.port}` : destination(session.profile)}{desktopName ? ' · ' + desktopName : ''}{session.profile.viewOnly ? ' · View-only' : ''}{zoom !== DEFAULT_ZOOM ? ` · Zoom ${zoom}%` : ''}</span>
+        <span>{subtitleText}</span>
       </div>
       <div className="actions">
+        <select className="session-select" aria-label="Resolusi VNC" title="Pilih resolusi layar VPS" disabled={!live || session.profile.viewOnly} value={vncResolution} onChange={event => handleResolutionChange(event.target.value)}>
+          {VNC_RESOLUTIONS.map(({ value, label }) => (
+            <option key={value} value={value}>{label}</option>
+          ))}
+        </select>
         <select className="session-select" aria-label="Mode tampilan VNC" disabled={!live} value={scaleMode} onChange={event => setScaleMode(event.target.value)}>
           <option value="fit">Auto Fit</option>
           <option value="real">1:1 Asli</option>
         </select>
         <ZoomControl zoom={zoom} onChange={handleZoomChange} disabled={!live}/>
+        <button type="button" disabled={!live || session.profile.viewOnly} onClick={() => syncLocalClipboardToVnc({ autoPaste: true, manual: true })} title={canSshUpload ? 'Tempel teks clipboard ke VNC (atau kirim file clipboard ke ~/Downloads VPS)' : 'Tempel teks clipboard komputer ini ke VNC'}>
+          <ClipboardPaste size={15}/> <span>Paste</span>
+        </button>
+        {canSshUpload && (
+          <>
+            <input
+              ref={fileInputRef}
+              type="file"
+              multiple
+              hidden
+              onChange={(event) => {
+                const files = Array.from(event.target.files || []);
+                event.target.value = '';
+                if (files.length > 0) uploadFilesToVncSsh(files);
+              }}
+            />
+            <button type="button" disabled={!live} onClick={() => fileInputRef.current?.click()} title="Kirim file dari komputer ini ke folder ~/Downloads di VPS lewat SSH">
+              <Paperclip size={15}/> <span>File</span>
+            </button>
+          </>
+        )}
         <button type="button" disabled={!live || session.profile.viewOnly} onClick={() => rfbRef.current?.sendCtrlAltDel()}>Ctrl + Alt + Del</button>
+        <button type="button" className={focusMode ? 'active-btn' : ''} onClick={onToggleFocus} aria-pressed={focusMode} aria-label={focusMode ? 'Keluar mode fokus' : 'Mode fokus penuh'} title={focusMode ? 'Tampilkan header dan tab' : 'Mode fokus (sembunyikan header agar layar lebih penuh)'}>
+          {focusMode ? <Minimize2 size={15}/> : <Maximize2 size={15}/>}
+        </button>
         <button type="button" disabled={!live} onClick={() => surfaceWrap.current.requestFullscreen().catch(error => setDetail(error.message))} aria-label="Layar penuh" title="Layar penuh"><Expand size={16}/></button>
       </div>
     </div>
-    <div className="surface-wrap" ref={surfaceWrap}>
+    {transferBanner && (
+      <div className={'transfer-bar ' + transferBanner.kind} role="status">
+        <span>{transferBanner.text}</span>
+        <div className="transfer-bar-actions">
+          <button type="button" className="icon-btn" aria-label="Tutup notifikasi" onClick={() => setTransferBanner(null)}>
+            <X size={14}/>
+          </button>
+        </div>
+      </div>
+    )}
+    <div
+      className={'surface-wrap' + (dragOver ? ' drag-over' : '')}
+      ref={surfaceWrap}
+      onDragEnter={handleVncDragEnter}
+      onDragOver={handleVncDragOver}
+      onDragLeave={handleVncDragLeave}
+      onDrop={handleVncDrop}
+    >
       <div className="surface-viewport" ref={viewportRef}>
         <div className="vnc-surface" ref={surface}></div>
       </div>
+      {dragOver && (
+        <div className="drop-overlay" aria-hidden="true">
+          <Upload size={34}/>
+          <strong>Lepaskan file untuk dikirim ke VPS (~/Downloads)</strong>
+          <span>File akan langsung diunggah lewat koneksi SSH.</span>
+        </div>
+      )}
       {!live && <div className="session-message overlay"><Cable size={28}/><h2>{status}</h2><p>{detail || 'Menunggu desktop VNC.'}</p></div>}
     </div>
     {live && detail && <p className="form-error">{detail}</p>}
   </section>;
 }
 
-function RemoteSession({ session, visible, update, onZoomChange }) {
+function RemoteSession({ session, visible, update, onZoomChange, onVncResolutionChange, focusMode, onToggleFocus }) {
   if (protocolOf(session.profile) === 'vnc') {
-    return <VncSession session={session} visible={visible} update={update} onZoomChange={onZoomChange}/>;
+    return <VncSession session={session} visible={visible} update={update} onZoomChange={onZoomChange} onVncResolutionChange={onVncResolutionChange} focusMode={focusMode} onToggleFocus={onToggleFocus}/>;
   }
-  return <RdpSession session={session} visible={visible} update={update} onZoomChange={onZoomChange}/>;
+  return <RdpSession session={session} visible={visible} update={update} onZoomChange={onZoomChange} focusMode={focusMode} onToggleFocus={onToggleFocus}/>;
 }
 
 function Dialog({ title, subtitle, children, close }) {
@@ -1171,6 +1462,7 @@ function ProfileForm({ profile, save, remove, close }) {
         username,
         domain: isVnc ? '' : form.domain.trim(),
         fingerprint: isVnc ? '' : form.fingerprint.replace(/[: ]/g, '').toLowerCase(),
+        vncResolution: isVnc ? (form.vncResolution || 'auto') : 'auto',
         zoom: normalizeZoom(form.zoom),
         resolutionPinned: true,
         viewOnly: isVnc ? Boolean(form.viewOnly) : false,
@@ -1200,6 +1492,13 @@ function ProfileForm({ profile, save, remove, close }) {
           <label>Fingerprint SSH <small>opsional</small><input placeholder="SHA256:... (kosongkan untuk otomatis)" {...field('sshFingerprint')}/></label>
         </div>}
         <label>Username VNC <small>opsional</small><input placeholder="opsional" {...field('username')}/></label>
+        <label>Resolusi VNC
+          <select value={form.vncResolution || 'auto'} onChange={event => setForm(previous => ({ ...previous, vncResolution: event.target.value }))}>
+            {VNC_RESOLUTIONS.map(({ value, label }) => (
+              <option key={value} value={value}>{label}</option>
+            ))}
+          </select>
+        </label>
         <label className="checkbox-field"><input type="checkbox" checked={Boolean(form.viewOnly)} onChange={event => setForm({ ...form, viewOnly: event.target.checked })}/><span>Mode lihat saja (View-only)</span></label>
       </> : <>
         <div className="fields"><label>Username<input required placeholder="administrator" {...field('username')}/></label>
@@ -1300,6 +1599,7 @@ function App() {
   const [dialog, setDialog] = useState(null);
   const [storageError, setStorageError] = useState('');
   const [sidebarHidden, setSidebarHidden] = useState(false);
+  const [focusMode, setFocusMode] = useState(false);
   const [appearance, setAppearance] = useState(loadAppearance);
   const saveRevisionRef = useRef(0);
   const update = React.useCallback((id, status) => setStatuses(previous => ({ ...previous, [id]: status })), []);
@@ -1436,6 +1736,27 @@ function App() {
     });
   }, []);
 
+  const saveProfileVncResolution = React.useCallback((profileId, nextResolution) => {
+    if (!profileId) return;
+    const value = String(nextResolution || 'auto');
+    setProfiles((current) => {
+      let changed = false;
+      const next = current.map((item) => {
+        if (item.id === profileId && (item.vncResolution || 'auto') !== value) {
+          changed = true;
+          return { ...item, vncResolution: value };
+        }
+        return item;
+      });
+      if (!changed) return current;
+      saveRevisionRef.current += 1;
+      writeProfilesCache(next);
+      try { localStorage.setItem(profilesMigratedKey, '1'); } catch {}
+      saveSharedProfiles(next).catch(() => {});
+      return next;
+    });
+  }, []);
+
   function start(profile, password, sshPassword = '', remember = false) {
     let activeProfile = profile;
     const shouldUpdateSaved = remember || profile.savePassword || profile.savedPassword || profile.savedSshPassword;
@@ -1453,16 +1774,24 @@ function App() {
   }
 
   function closeSession(id) {
-    setSessions(previous => previous.filter(session => session.id !== id));
+    const remaining = sessions.filter(session => session.id !== id);
+    setSessions(remaining);
     setStatuses(previous => { const next = { ...previous }; delete next[id]; return next; });
-    if (selected === id) setSelected(sessions.filter(session => session.id !== id).at(-1)?.id ?? null);
+    if (selected === id) {
+      const nextSelected = remaining.at(-1)?.id ?? null;
+      setSelected(nextSelected);
+      if (nextSelected === null) setFocusMode(false);
+    }
   }
 
-  return <div className={'layout' + (sidebarHidden ? ' sidebar-hidden' : '')}>
-    <header className="header">
+  const effectiveFocus = focusMode && selected !== null;
+
+  return <div className={'layout' + (sidebarHidden || effectiveFocus ? ' sidebar-hidden' : '') + (effectiveFocus ? ' focus-mode' : '')}>
+    <header className="header" hidden={effectiveFocus}>
       <div className="brand"><span className="logo"><Monitor size={21} aria-hidden="true"/></span><span>RDP Workspace</span></div>
       <div className="header-actions">
         <WebModeControl/>
+        <UpdateNotice/>
         <button type="button" className="sidebar-toggle" onClick={() => setDialog({ type: 'appearance' })} title="Ubah tema tampilan">
           <Palette size={15} aria-hidden="true"/>
           <span>Tema</span>
@@ -1474,7 +1803,7 @@ function App() {
         <span className="local" title="Hanya mendengarkan di antarmuka lokal (127.0.0.1)"><i/> {isTauri() ? 'Lokal' : 'Web · Lokal'}</span>
       </div>
     </header>
-    <aside id="connections-sidebar" className="sidebar" hidden={sidebarHidden}>
+    <aside id="connections-sidebar" className="sidebar" hidden={sidebarHidden || effectiveFocus}>
       <div className="side-title">
         <h2>Koneksi</h2>
         <div className="side-actions">
@@ -1498,8 +1827,8 @@ function App() {
       <div className="side-foot"><Cable size={15}/> RDP &amp; VNC</div>
     </aside>
     <main className="workspace">
-      <nav className="tabs" aria-label="Sesi remote">
-        <button className={selected === null ? 'active' : ''} onClick={() => setSelected(null)}><Laptop size={16}/> Workspace</button>
+      <nav className="tabs" aria-label="Sesi remote" hidden={effectiveFocus}>
+        <button className={selected === null ? 'active' : ''} onClick={() => { setSelected(null); setFocusMode(false); }}><Laptop size={16}/> Workspace</button>
         {sessions.map(({ id, profile }) => <div className={'tab ' + (selected === id ? 'active' : '')} key={id}>
           <button onClick={() => setSelected(id)}><i className={statuses[id] === 'Terhubung' ? 'online' : ''}/>{profile.name}</button>
           <button className="tab-close" aria-label={'Tutup sesi ' + profile.name} onClick={() => closeSession(id)}><X size={15}/></button>
@@ -1511,12 +1840,11 @@ function App() {
         <p>{profiles.length ? 'Pilih koneksi di sidebar untuk membuka sesi RDP atau VNC.' : 'Tambahkan koneksi RDP atau VNC untuk membuka desktop dari aplikasi ini.'}</p>
         <button className="primary" onClick={() => setDialog({ type: 'profile' })}><Plus size={17}/> Koneksi baru</button>
       </div>}
-      {sessions.map(session => <RemoteSession key={session.id} session={session} visible={selected === session.id} update={update} onZoomChange={saveProfileZoom}/>)}
+      {sessions.map(session => <RemoteSession key={session.id} session={session} visible={selected === session.id} update={update} onZoomChange={saveProfileZoom} onVncResolutionChange={saveProfileVncResolution} focusMode={effectiveFocus} onToggleFocus={() => setFocusMode(active => !active)}/>)}
     </main>
     {dialog?.type === 'profile' && <ProfileForm profile={dialog.profile} close={() => setDialog(null)} remove={() => persist(profiles.filter(profile => profile.id !== dialog.profile.id))} save={profile => persist(dialog.profile ? profiles.map(previous => previous.id === profile.id ? profile : previous) : [...profiles, profile])}/>}
     {dialog?.type === 'connect' && <ConnectForm profile={dialog.profile} start={start} close={() => setDialog(null)}/>}
     {dialog?.type === 'appearance' && <AppearanceDialog appearance={appearance} setAppearance={updateAppearance} close={() => setDialog(null)}/>}
-    <UpdateNotice/>
   </div>;
 }
 

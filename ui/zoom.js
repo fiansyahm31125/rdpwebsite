@@ -3,6 +3,16 @@ export const DEFAULT_ZOOM = 100;
 export const MIN_ZOOM = ZOOM_LEVELS[0];
 export const MAX_ZOOM = ZOOM_LEVELS[ZOOM_LEVELS.length - 1];
 
+export const VNC_RESOLUTIONS = [
+  { value: 'auto', label: 'Resolusi Auto' },
+  { value: '1920x1080', label: '1920 × 1080 (Full HD)' },
+  { value: '1600x900', label: '1600 × 900 (HD+)' },
+  { value: '1366x768', label: '1366 × 768' },
+  { value: '1280x720', label: '1280 × 720 (HD)' },
+  { value: '2560x1440', label: '2560 × 1440 (2K)' },
+  { value: 'server', label: 'Bawaan server' },
+];
+
 export function normalizeZoom(raw) {
   const num = Number(raw);
   if (!Number.isFinite(num)) return DEFAULT_ZOOM;
@@ -16,6 +26,27 @@ export function stepZoom(current, direction) {
   const index = ZOOM_LEVELS.indexOf(level);
   const nextIndex = Math.max(0, Math.min(ZOOM_LEVELS.length - 1, index + (direction >= 0 ? 1 : -1)));
   return ZOOM_LEVELS[nextIndex];
+}
+
+export function computeVncTargetResolution(resolution, viewportWidth, viewportHeight) {
+  const mode = String(resolution || 'auto').trim();
+  if (mode === 'server') return null;
+
+  if (mode !== 'auto') {
+    const [rawW, rawH] = mode.split('x').map(Number);
+    if (Number.isFinite(rawW) && Number.isFinite(rawH) && rawW >= 640 && rawH >= 480) {
+      return { width: Math.round(rawW) & ~1, height: Math.round(rawH) & ~1 };
+    }
+  }
+
+  const vpW = Math.max(320, Number(viewportWidth) || 1280);
+  const vpH = Math.max(240, Number(viewportHeight) || 720);
+  const minW = 1280;
+  const minH = 720;
+  const scaleUp = Math.max(1, minW / vpW, minH / vpH);
+  const width = Math.max(640, Math.min(3840, Math.round(vpW * scaleUp) & ~1));
+  const height = Math.max(480, Math.min(2160, Math.round(vpH * scaleUp) & ~1));
+  return { width, height };
 }
 
 export function computeZoomedSize({ viewportWidth, viewportHeight, contentWidth, contentHeight, scaleMode, zoom }) {

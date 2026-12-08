@@ -156,10 +156,10 @@ export function UpdateNotice() {
     (availableVersion ? ' has-update' : checkState === 'error' ? ' warn' : '');
 
   return (
-    <>
+    <div className="update-anchor">
       <button
         type="button"
-        className={'update-pill' + (available ? ' has-update' : '')}
+        className={'sidebar-toggle update-pill' + (available ? ' has-update' : '')}
         onClick={() => {
           setOpen(true);
           checkUpdate(true);
@@ -246,6 +246,6 @@ export function UpdateNotice() {
           </div>
         </div>
       )}
-    </>
+    </div>
   );
 }

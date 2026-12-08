@@ -9,8 +9,9 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use axum::{
     Json, Router,
+    body::Bytes,
     extract::{
-        Query, State, WebSocketUpgrade,
+        DefaultBodyLimit, Query, State, WebSocketUpgrade,
         ws::{CloseFrame, Message, WebSocket},
     },
     http::{HeaderMap, HeaderValue, StatusCode, header},
@@ -735,6 +736,12 @@ pub fn gateway_router_with_store(
             post(vnc_tunnel).options(api_preflight),
         )
         .route(
+            "/api/ssh-upload",
+            post(ssh_upload)
+                .options(api_preflight)
+                .layer(DefaultBodyLimit::max(100 * 1024 * 1024)),
+        )
+        .route(
             "/api/fingerprint",
             post(fingerprint).options(api_preflight),
         )
@@ -1145,19 +1152,73 @@ async fn sweep_expired_tunnels(state: &AppState) {
     }
 }
 
-async fn open_ssh_vnc_tunnel(
+#[derive(Deserialize)]
+struct SshUploadMeta {
+    ssh_host: String,
+    ssh_port: u16,
+    ssh_username: String,
+    ssh_password: String,
+    #[serde(default)]
+    ssh_fingerprint: String,
+    file_name: String,
+}
+
+#[derive(Serialize)]
+struct SshUploadResponse {
+    remote_path: String,
+    size: usize,
+}
+
+fn sanitize_remote_filename(raw: &str) -> Option<String> {
+    let base = raw
+        .trim()
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    let cleaned: String = base
+        .chars()
+        .filter(|ch| !ch.is_control() && *ch != '\0' && *ch != '/' && *ch != '\\')
+        .take(200)
+        .collect();
+    let cleaned = cleaned.trim().to_string();
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+        return None;
+    }
+    Some(cleaned)
+}
+
+fn shell_single_quote(value: &str) -> String {
+    let mut quoted = String::with_capacity(value.len() + 2);
+    quoted.push('\'');
+    for ch in value.chars() {
+        if ch == '\'' {
+            quoted.push_str("'\\''");
+        } else {
+            quoted.push(ch);
+        }
+    }
+    quoted.push('\'');
+    quoted
+}
+
+fn parse_ssh_upload_envelope(body: &[u8]) -> Result<(SshUploadMeta, &[u8])> {
+    ensure!(body.len() >= 4, "Payload upload tidak lengkap.");
+    let meta_len = u32::from_be_bytes([body[0], body[1], body[2], body[3]]) as usize;
+    ensure!(meta_len > 0 && meta_len <= 64 * 1024, "Header upload tidak valid.");
+    ensure!(body.len() >= 4 + meta_len, "Payload upload terpotong.");
+    let meta: SshUploadMeta =
+        serde_json::from_slice(&body[4..4 + meta_len]).context("Metadata upload tidak valid.")?;
+    Ok((meta, &body[4 + meta_len..]))
+}
+
+async fn open_ssh_client(
     ssh_host: &str,
     ssh_port: u16,
     ssh_username: &str,
     ssh_password: &str,
     ssh_fingerprint: &str,
-    vnc_host: &str,
-    vnc_port: u16,
-) -> Result<(
-    russh::client::Handle<SshClientHandler>,
-    russh::Channel<russh::client::Msg>,
-    String,
-)> {
+) -> Result<(russh::client::Handle<SshClientHandler>, String)> {
     let expected = strip_sha256_prefix(ssh_fingerprint);
     let expected_fingerprint = (!expected.is_empty()).then(|| expected.to_string());
     let observed = Arc::new(std::sync::Mutex::new(None));
@@ -1257,6 +1318,37 @@ async fn open_ssh_vnc_tunnel(
         }
     }
 
+    let fingerprint = observed
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone())
+        .unwrap_or_default();
+
+    Ok((handle, fingerprint))
+}
+
+async fn open_ssh_vnc_tunnel(
+    ssh_host: &str,
+    ssh_port: u16,
+    ssh_username: &str,
+    ssh_password: &str,
+    ssh_fingerprint: &str,
+    vnc_host: &str,
+    vnc_port: u16,
+) -> Result<(
+    russh::client::Handle<SshClientHandler>,
+    russh::Channel<russh::client::Msg>,
+    String,
+)> {
+    let (handle, fingerprint) = open_ssh_client(
+        ssh_host,
+        ssh_port,
+        ssh_username,
+        ssh_password,
+        ssh_fingerprint,
+    )
+    .await?;
+
     let channel = match timeout(
         Duration::from_secs(12),
         handle.channel_open_direct_tcpip(vnc_host, u32::from(vnc_port), "127.0.0.1", 0),
@@ -1282,13 +1374,163 @@ async fn open_ssh_vnc_tunnel(
         }
     };
 
-    let fingerprint = observed
-        .lock()
-        .ok()
-        .and_then(|guard| guard.clone())
-        .unwrap_or_default();
-
     Ok((handle, channel, fingerprint))
+}
+
+async fn upload_file_over_ssh(
+    ssh_host: &str,
+    ssh_port: u16,
+    ssh_username: &str,
+    ssh_password: &str,
+    ssh_fingerprint: &str,
+    safe_name: &str,
+    data: &[u8],
+) -> Result<String> {
+    let (handle, _) = open_ssh_client(
+        ssh_host,
+        ssh_port,
+        ssh_username,
+        ssh_password,
+        ssh_fingerprint,
+    )
+    .await?;
+
+    let result = async {
+        let mut channel = timeout(Duration::from_secs(12), handle.channel_open_session())
+            .await
+            .map_err(|_| {
+                anyhow::Error::new(SshTunnelFailure::Timeout(
+                    "Membuka sesi SSH untuk upload file timeout.",
+                ))
+            })?
+            .map_err(|error| {
+                anyhow::Error::new(error).context(SshTunnelFailure::BadGateway(
+                    "Gagal membuka channel SSH untuk mengirim file.",
+                ))
+            })?;
+
+        let quoted = shell_single_quote(safe_name);
+        let cmd = format!("mkdir -p \"$HOME/Downloads\" && cat > \"$HOME/Downloads/\"{quoted}");
+        channel.exec(true, cmd).await.map_err(|error| {
+            anyhow::Error::new(error).context(SshTunnelFailure::BadGateway(
+                "Gagal memulai perintah upload file di server SSH.",
+            ))
+        })?;
+
+        for chunk in data.chunks(64 * 1024) {
+            channel.data(chunk).await.map_err(|error| {
+                anyhow::Error::new(error).context(SshTunnelFailure::BadGateway(
+                    "Pengiriman data file lewat SSH terputus.",
+                ))
+            })?;
+        }
+        channel.eof().await.map_err(|error| {
+            anyhow::Error::new(error).context(SshTunnelFailure::BadGateway(
+                "Gagal menyelesaikan stream upload SSH.",
+            ))
+        })?;
+
+        let mut exit_status: Option<u32> = None;
+        let wait_result = timeout(Duration::from_secs(30), async {
+            while let Some(msg) = channel.wait().await {
+                if let russh::ChannelMsg::ExitStatus { exit_status: code } = msg {
+                    exit_status = Some(code);
+                    break;
+                }
+            }
+        })
+        .await;
+
+        if wait_result.is_err() {
+            return Err(anyhow::Error::new(SshTunnelFailure::Timeout(
+                "Menunggu konfirmasi penyimpanan file di VPS timeout.",
+            )));
+        }
+        if exit_status.unwrap_or(1) != 0 {
+            return Err(anyhow::Error::new(SshTunnelFailure::BadGateway(
+                "Server VPS menolak atau gagal menyimpan file di ~/Downloads.",
+            )));
+        }
+
+        Ok(format!("~/Downloads/{safe_name}"))
+    }
+    .await;
+
+    let _ = handle
+        .disconnect(russh::Disconnect::ByApplication, "", "en")
+        .await;
+
+    result
+}
+
+async fn ssh_upload(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let Some(origin) = validated_origin(&state, &headers) else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    let origin = origin.to_owned();
+
+    let (meta, file_bytes) = match parse_ssh_upload_envelope(&body) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            return with_cors(
+                (StatusCode::BAD_REQUEST, format!("{error:#}")).into_response(),
+                &origin,
+            );
+        }
+    };
+
+    let Some(ssh_host) = normalize_host(&meta.ssh_host).map(str::to_owned) else {
+        return with_cors(
+            (StatusCode::BAD_REQUEST, "Host SSH tidak valid.").into_response(),
+            &origin,
+        );
+    };
+    let ssh_username = meta.ssh_username.trim();
+    if meta.ssh_port == 0 || ssh_username.is_empty() {
+        return with_cors(
+            (StatusCode::BAD_REQUEST, "Username atau port SSH tidak valid.").into_response(),
+            &origin,
+        );
+    }
+    let Some(safe_name) = sanitize_remote_filename(&meta.file_name) else {
+        return with_cors(
+            (StatusCode::BAD_REQUEST, "Nama file tidak valid.").into_response(),
+            &origin,
+        );
+    };
+
+    let response = match upload_file_over_ssh(
+        &ssh_host,
+        meta.ssh_port,
+        ssh_username,
+        &meta.ssh_password,
+        &meta.ssh_fingerprint,
+        &safe_name,
+        file_bytes,
+    )
+    .await
+    {
+        Ok(remote_path) => Json(SshUploadResponse {
+            remote_path,
+            size: file_bytes.len(),
+        })
+        .into_response(),
+        Err(error) => {
+            eprintln!("SSH file upload failed for {ssh_host}:{}: {error:#}", meta.ssh_port);
+            if let Some(failure) = error.downcast_ref::<SshTunnelFailure>() {
+                let (status, message) = failure.status_and_message();
+                (status, message).into_response()
+            } else {
+                (StatusCode::BAD_GATEWAY, "Gagal mengirim file lewat SSH.").into_response()
+            }
+        }
+    };
+
+    with_cors(response, &origin)
 }
 
 async fn vnc_tunnel(
@@ -1772,7 +2014,8 @@ mod tests {
     use super::{
         AppState, WorkspaceStore, expand_clipboard_paths, fingerprint_matches,
         is_allowed_loopback_host, normalize_host, open_ssh_vnc_tunnel, parse_file_uri_list,
-        validated_origin, validated_read_origin,
+        parse_ssh_upload_envelope, sanitize_remote_filename, shell_single_quote, validated_origin,
+        validated_read_origin,
     };
 
     #[test]
@@ -1910,6 +2153,27 @@ mod tests {
         assert_eq!(decoded[1], std::path::PathBuf::from("/var/a.bin"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ssh_upload_helpers_sanitize_filenames_and_parse_envelope() {
+        assert_eq!(
+            sanitize_remote_filename("C:\\Users\\test\\foto liburan.jpg").as_deref(),
+            Some("foto liburan.jpg")
+        );
+        assert_eq!(sanitize_remote_filename("../../etc/passwd").as_deref(), Some("passwd"));
+        assert_eq!(sanitize_remote_filename(".."), None);
+        assert_eq!(sanitize_remote_filename("   "), None);
+        assert_eq!(shell_single_quote("it's ok.txt"), "'it'\\''s ok.txt'");
+
+        let meta_json = br#"{"ssh_host":"127.0.0.1","ssh_port":22,"ssh_username":"ubuntu","ssh_password":"pw","file_name":"a.txt"}"#;
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&(meta_json.len() as u32).to_be_bytes());
+        buf.extend_from_slice(meta_json);
+        buf.extend_from_slice(b"hello-vps");
+        let (meta, payload) = parse_ssh_upload_envelope(&buf).unwrap();
+        assert_eq!(meta.file_name, "a.txt");
+        assert_eq!(payload, b"hello-vps");
     }
 
     #[test]
