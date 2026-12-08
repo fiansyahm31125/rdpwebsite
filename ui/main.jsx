@@ -1,17 +1,28 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
-import { ArrowUpRight, Cable, Expand, Laptop, Monitor, Pencil, Plus, Search, Trash2, X } from 'lucide-react';
+import { ArrowUpRight, Cable, ChevronUp, Expand, Laptop, Monitor, Palette, PanelLeftClose, PanelLeftOpen, Pencil, Plus, Search, Trash2, X } from 'lucide-react';
 import './style.css';
+import { UpdateNotice } from './UpdateNotice';
+import { APPEARANCE_KEY, COLOR_MODES, STYLES, applyAppearance, getSystemMode, loadAppearance, resolveEffectiveMode, saveAppearance } from './themes';
 
 const storageKey = 'rdpworkspace.profiles.v1';
-const defaults = { name: '', host: '', port: '3389', username: '', domain: '', fingerprint: '', resolution: '1600x900' };
+const defaults = { protocol: 'rdp', name: '', host: '', port: '3389', username: '', domain: '', fingerprint: '', resolution: 'auto', viewOnly: false, useSsh: false, sshPort: '22', sshUsername: '', sshFingerprint: '', savePassword: false, savedPassword: '', savedSshPassword: '' };
 let remoteModules;
 
 function readProfiles() {
   try {
     const stored = JSON.parse(localStorage.getItem(storageKey));
-    return Array.isArray(stored) ? stored : [];
+    if (!Array.isArray(stored)) return [];
+    return stored.map(profile => (
+      profile && profile.resolution === '1600x900' && profile.resolutionPinned !== true
+        ? { ...profile, resolution: 'auto' }
+        : profile
+    ));
   } catch { return []; }
+}
+
+function protocolOf(profile) {
+  return profile?.protocol === 'vnc' ? 'vnc' : 'rdp';
 }
 
 function destination(profile) {
@@ -19,9 +30,42 @@ function destination(profile) {
   return host + ':' + profile.port;
 }
 
-function RemoteSession({ session, visible, update }) {
+const RDP_SCALE_STEPS = [100, 125, 150, 175, 200, 225, 250, 300, 350, 400, 450, 500];
+
+function nearestScalePercent(dpr) {
+  const target = Math.max(100, Math.min(500, Math.round((dpr || 1) * 100)));
+  return RDP_SCALE_STEPS.reduce((best, step) =>
+    Math.abs(step - target) < Math.abs(best - target) ? step : best, 100);
+}
+
+function computeAutoDesktop(element) {
+  const rect = element?.getBoundingClientRect();
+  const dpr = Math.min(window.devicePixelRatio || 1, 3);
+  const cssW = rect && rect.width >= 200 ? rect.width : Math.max(800, window.innerWidth);
+  const cssH = rect && rect.height >= 200 ? rect.height : Math.max(600, window.innerHeight - 100);
+  const width = Math.max(320, Math.min(8192, Math.round(cssW * dpr) & ~1));
+  const height = Math.max(240, Math.min(8192, Math.round(cssH * dpr) & ~1));
+  return { width, height, scaleFactor: nearestScalePercent(dpr) };
+}
+
+function parseDesktopSize(resolution, element) {
+  if (!resolution || resolution === 'auto') return computeAutoDesktop(element);
+  const [rawW, rawH] = resolution.split('x').map(Number);
+  if (Number.isFinite(rawW) && Number.isFinite(rawH) && rawW >= 320 && rawH >= 240) {
+    return { width: Math.round(rawW) & ~1, height: Math.round(rawH) & ~1, scaleFactor: 100 };
+  }
+  return computeAutoDesktop(element);
+}
+
+function RdpSession({ session, visible, update }) {
+  const surfaceWrap = useRef(null);
   const surface = useRef(null);
   const interaction = useRef(null);
+  const lastSizeRef = useRef(null);
+  const [scaleMode, setScaleMode] = useState(() => (!session.profile.resolution || session.profile.resolution === 'auto') ? 'auto' : 'fit');
+  const scaleModeRef = useRef(scaleMode);
+  scaleModeRef.current = scaleMode;
+  const [activeSize, setActiveSize] = useState(null);
   const [status, setStatus] = useState('Menghubungkan');
   const [detail, setDetail] = useState('');
   const live = status === 'Terhubung';
@@ -54,33 +98,47 @@ function RemoteSession({ session, visible, update }) {
           import('@devolutions/iron-remote-desktop-rdp')
         ]).then(async ([, rdp]) => {
           await rdp.init('OFF');
-          return rdp.Backend;
+          return {
+            Backend: rdp.Backend,
+            colorDepth: rdp.colorDepth,
+            desktopScaleFactor: rdp.desktopScaleFactor,
+            displayControl: rdp.displayControl,
+          };
         }).catch(error => { remoteModules = undefined; throw error; });
-        const Backend = await remoteModules;
+        const rdp = await remoteModules;
         if (cancelled) return;
         desktop = document.createElement('iron-remote-desktop');
         desktop.className = 'remote-desktop';
         desktop.scale = 'fit';
         desktop.flexcenter = 'true';
-        desktop.module = Backend;
+        desktop.module = rdp.Backend;
         desktop.addEventListener('ready', async ({ detail: event }) => {
           if (cancelled) return;
           const ui = event.irgUserInteraction;
           interaction.current = ui;
           try {
             const { profile } = session;
-            const url = new URL('/gateway', location.href);
-            url.protocol = 'ws:';
+            const url = new URL('/gateway', window.__RDP_GATEWAY__ || location.href);
+            url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
             if (profile.fingerprint) url.searchParams.set('fingerprint', profile.fingerprint);
-            const [width, height] = profile.resolution.split('x').map(Number);
+            const initial = parseDesktopSize(profile.resolution, surface.current);
+            lastSizeRef.current = initial;
+            if (!cancelled) setActiveSize(initial);
             const builder = ui.configBuilder()
               .withDestination(destination(profile)).withProxyAddress(url.href)
               .withAuthToken('local').withUsername(profile.username)
-              .withPassword(session.password).withDesktopSize({ width, height });
+              .withPassword(session.password)
+              .withDesktopSize({ width: initial.width, height: initial.height })
+              .withExtension(rdp.colorDepth(32))
+              .withExtension(rdp.displayControl(true));
+            if (initial.scaleFactor > 100) {
+              builder.withExtension(rdp.desktopScaleFactor(initial.scaleFactor));
+            }
             if (profile.domain) builder.withServerDomain(profile.domain);
             const connection = await ui.connect(builder.build());
             if (cancelled) { ui.shutdown(); return; }
             ui.setVisibility(true);
+            ui.setScale(scaleModeRef.current === 'real' ? 3 : 1);
             show('Terhubung');
             const end = await connection.run();
             show('Terputus', end?.reason?.() || 'Sesi berakhir.');
@@ -99,18 +157,260 @@ function RemoteSession({ session, visible, update }) {
     };
   }, [session, update]);
 
+  useEffect(() => {
+    if (!live || !visible || !interaction.current || !surface.current) return;
+    let timer = null;
+    let raf = null;
+
+    const applyDisplay = () => {
+      const ui = interaction.current;
+      const el = surface.current;
+      if (!ui || !el) return;
+      if (scaleMode === 'auto') {
+        const next = computeAutoDesktop(el);
+        const prev = lastSizeRef.current;
+        if (!prev || next.width !== prev.width || next.height !== prev.height || next.scaleFactor !== prev.scaleFactor) {
+          lastSizeRef.current = next;
+          setActiveSize(next);
+          try {
+            ui.resize(next.width, next.height, next.scaleFactor);
+          } catch {}
+        }
+        ui.setScale(1);
+      } else {
+        ui.setScale(scaleMode === 'real' ? 3 : 1);
+      }
+    };
+
+    applyDisplay();
+
+    const scheduleResize = () => {
+      if (scaleMode === 'auto') {
+        clearTimeout(timer);
+        timer = setTimeout(applyDisplay, 220);
+      } else {
+        cancelAnimationFrame(raf);
+        raf = requestAnimationFrame(applyDisplay);
+      }
+    };
+
+    const observer = new ResizeObserver(scheduleResize);
+    observer.observe(surface.current);
+    document.addEventListener('fullscreenchange', scheduleResize);
+    return () => {
+      clearTimeout(timer);
+      cancelAnimationFrame(raf);
+      observer.disconnect();
+      document.removeEventListener('fullscreenchange', scheduleResize);
+    };
+  }, [live, visible, scaleMode]);
+
   return <section className="session" hidden={!visible}>
     <div className="session-bar">
-      <div><strong>{session.profile.name}</strong><span>{destination(session.profile)}</span></div>
+      <div>
+        <strong>{session.profile.name} <span className="proto-badge rdp">RDP</span></strong>
+        <span>{destination(session.profile)}{activeSize ? ` · ${activeSize.width}×${activeSize.height}${activeSize.scaleFactor > 100 ? ` (${activeSize.scaleFactor}%)` : ''} · 32-bit` : ''}</span>
+      </div>
       <div className="actions">
-        <button disabled={!live} onClick={() => interaction.current?.ctrlAltDel()}>Ctrl + Alt + Del</button>
-        <button disabled={!live} onClick={() => surface.current.requestFullscreen().catch(error => setDetail(error.message))} aria-label="Layar penuh" title="Layar penuh"><Expand size={16}/></button>
+        <select className="session-select" aria-label="Mode tampilan RDP" disabled={!live} value={scaleMode} onChange={event => setScaleMode(event.target.value)}>
+          <option value="auto">Auto HD</option>
+          <option value="fit">Fit</option>
+          <option value="real">1:1 Asli</option>
+        </select>
+        <button type="button" disabled={!live} onClick={() => interaction.current?.ctrlAltDel()}>Ctrl + Alt + Del</button>
+        <button type="button" disabled={!live} onClick={() => surfaceWrap.current.requestFullscreen().catch(error => setDetail(error.message))} aria-label="Layar penuh" title="Layar penuh"><Expand size={16}/></button>
       </div>
     </div>
-    <div className="surface" ref={surface} hidden={!live}></div>
-    {!live && <div className="session-message"><Cable size={28}/><h2>{status}</h2><p>{detail || 'Menunggu desktop RDP.'}</p></div>}
+    <div className="surface-wrap" ref={surfaceWrap}>
+      <div className="surface" ref={surface}></div>
+      {!live && <div className="session-message overlay"><Cable size={28}/><h2>{status}</h2><p>{detail || 'Menunggu desktop RDP.'}</p></div>}
+    </div>
     {live && detail && <p className="form-error">{detail}</p>}
   </section>;
+}
+
+function VncSession({ session, visible, update }) {
+  const surfaceWrap = useRef(null);
+  const surface = useRef(null);
+  const rfbRef = useRef(null);
+  const [status, setStatus] = useState('Menghubungkan');
+  const [detail, setDetail] = useState('');
+  const [desktopName, setDesktopName] = useState('');
+  const [scaleMode, setScaleMode] = useState('fit');
+  const live = status === 'Terhubung';
+
+  useEffect(() => {
+    if (visible && live) {
+      rfbRef.current?.focus();
+    }
+  }, [visible, live]);
+
+  useEffect(() => {
+    if (!live || !rfbRef.current) return;
+    rfbRef.current.scaleViewport = scaleMode === 'fit';
+    rfbRef.current.clipViewport = scaleMode === 'real';
+  }, [scaleMode, live]);
+
+  useEffect(() => {
+    let cancelled = false;
+    let rfb;
+    let wasConnected = false;
+    let sentCredentials = false;
+    let failureReason = '';
+    const controller = new AbortController();
+
+    const show = (next, message = '') => {
+      if (cancelled) return;
+      setStatus(next);
+      setDetail(message);
+      update(session.id, next);
+    };
+
+    async function connect() {
+      try {
+        const [{ default: RFB }] = await Promise.all([import('@novnc/novnc')]);
+        if (cancelled || !surface.current) return;
+
+        const { profile } = session;
+        const url = new URL('/vnc', window.__RDP_GATEWAY__ || location.href);
+        url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
+
+        if (profile.useSsh) {
+          const sshPort = Number(profile.sshPort || 22);
+          show('Membuka SSH…', `Menghubungkan SSH ke ${profile.host}:${sshPort}`);
+          const response = await fetch(new URL('/api/vnc-tunnel', window.__RDP_GATEWAY__ || location.href), {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              ssh_host: profile.host,
+              ssh_port: sshPort,
+              ssh_username: profile.sshUsername || '',
+              ssh_password: session.sshPassword || '',
+              ssh_fingerprint: profile.sshFingerprint || '',
+              vnc_host: '127.0.0.1',
+              vnc_port: Number(profile.port),
+            }),
+            signal: controller.signal,
+          });
+          if (!response.ok) {
+            const msg = (await response.text()).trim() || 'Gagal membuat SSH tunnel VNC.';
+            show('Gagal terhubung', msg);
+            return;
+          }
+          const { token } = await response.json();
+          if (cancelled || !surface.current) return;
+          show('Menghubungkan VNC…');
+          url.searchParams.set('token', token);
+        } else {
+          url.searchParams.set('host', profile.host);
+          url.searchParams.set('port', String(profile.port));
+        }
+
+        const credentials = {};
+        if (session.password) credentials.password = session.password;
+        if (profile.username) credentials.username = profile.username;
+
+        rfb = new RFB(surface.current, url.href, {
+          credentials,
+          wsProtocols: ['binary'],
+        });
+        rfbRef.current = rfb;
+        rfb.scaleViewport = true;
+        rfb.resizeSession = true;
+        rfb.qualityLevel = 9;
+        rfb.compressionLevel = 1;
+        rfb.viewOnly = Boolean(profile.viewOnly);
+        rfb.background = '#0a0d12';
+
+        rfb.addEventListener('connect', () => {
+          wasConnected = true;
+          show('Terhubung');
+          rfb.focus();
+        });
+
+        rfb.addEventListener('desktopname', (event) => {
+          if (!cancelled && event.detail?.name) {
+            setDesktopName(event.detail.name);
+          }
+        });
+
+        rfb.addEventListener('credentialsrequired', () => {
+          if (!sentCredentials && (credentials.password || credentials.username)) {
+            sentCredentials = true;
+            rfb.sendCredentials(credentials);
+            return;
+          }
+          failureReason = 'Server VNC meminta autentikasi. Periksa username atau password VNC lalu hubungkan ulang.';
+          try { rfb.disconnect(); } catch {}
+        });
+
+        rfb.addEventListener('securityfailure', (event) => {
+          const reason = event.detail?.reason;
+          failureReason = reason ? `Autentikasi VNC ditolak: ${reason}` : 'Autentikasi VNC gagal.';
+        });
+
+        rfb.addEventListener('clipboard', (event) => {
+          if (event.detail?.text) {
+            navigator.clipboard?.writeText(event.detail.text).catch(() => {});
+          }
+        });
+
+        rfb.addEventListener('disconnect', (event) => {
+          rfbRef.current = null;
+          if (failureReason) {
+            show('Gagal terhubung', failureReason);
+          } else if (event.detail?.clean) {
+            show('Terputus', 'Sesi VNC berakhir.');
+          } else if (wasConnected) {
+            show('Terputus', 'Koneksi VNC terputus.');
+          } else {
+            show('Gagal terhubung', 'Host VNC tidak dapat dijangkau atau menolak koneksi. Periksa alamat, port (biasanya 5900), dan server VNC.');
+          }
+        });
+      } catch (error) {
+        if (cancelled || error?.name === 'AbortError') return;
+        const reason = error?.message || String(error);
+        show('Gagal terhubung', reason);
+      }
+    }
+
+    connect();
+    return () => {
+      cancelled = true;
+      controller.abort();
+      rfbRef.current = null;
+      try { rfb?.disconnect(); } catch {}
+    };
+  }, [session, update]);
+
+  return <section className="session" hidden={!visible}>
+    <div className="session-bar">
+      <div>
+        <strong>{session.profile.name} <span className="proto-badge vnc">{session.profile.useSsh ? 'VNC+SSH' : 'VNC'}</span></strong>
+        <span>{session.profile.useSsh ? `${session.profile.sshUsername}@${session.profile.host}:${session.profile.sshPort || 22} → :${session.profile.port}` : destination(session.profile)}{desktopName ? ' · ' + desktopName : ''}{session.profile.viewOnly ? ' · View-only' : ''}</span>
+      </div>
+      <div className="actions">
+        <select className="session-select" aria-label="Mode tampilan VNC" disabled={!live} value={scaleMode} onChange={event => setScaleMode(event.target.value)}>
+          <option value="fit">Auto Fit</option>
+          <option value="real">1:1 Asli</option>
+        </select>
+        <button type="button" disabled={!live || session.profile.viewOnly} onClick={() => rfbRef.current?.sendCtrlAltDel()}>Ctrl + Alt + Del</button>
+        <button type="button" disabled={!live} onClick={() => surfaceWrap.current.requestFullscreen().catch(error => setDetail(error.message))} aria-label="Layar penuh" title="Layar penuh"><Expand size={16}/></button>
+      </div>
+    </div>
+    <div className="surface-wrap" ref={surfaceWrap}>
+      <div className="vnc-surface" ref={surface}></div>
+      {!live && <div className="session-message overlay"><Cable size={28}/><h2>{status}</h2><p>{detail || 'Menunggu desktop VNC.'}</p></div>}
+    </div>
+    {live && detail && <p className="form-error">{detail}</p>}
+  </section>;
+}
+
+function RemoteSession({ session, visible, update }) {
+  if (protocolOf(session.profile) === 'vnc') {
+    return <VncSession session={session} visible={visible} update={update}/>;
+  }
+  return <RdpSession session={session} visible={visible} update={update}/>;
 }
 
 function Dialog({ title, subtitle, children, close }) {
@@ -123,14 +423,61 @@ function Dialog({ title, subtitle, children, close }) {
   </dialog>;
 }
 
+function AppearanceDialog({ appearance, setAppearance, close }) {
+  const systemLabel = getSystemMode() === 'dark' ? 'Gelap' : 'Terang';
+  const effectiveMode = resolveEffectiveMode(appearance.mode);
+  return <Dialog title="Tema" subtitle="Atur mode warna dan gaya tampilan aplikasi." close={close}>
+    <div className="appearance-dialog">
+      <fieldset className="appearance-section">
+        <legend>Mode warna</legend>
+        <div className="mode-group">
+          {COLOR_MODES.map(({ value, label }) => <label key={value} className="mode-choice">
+            <input type="radio" name="color-mode" value={value} checked={appearance.mode === value} onChange={() => setAppearance(current => ({ ...current, mode: value }))}/>
+            <span>{value === 'system' ? `${label} (${systemLabel})` : label}</span>
+          </label>)}
+        </div>
+      </fieldset>
+      <fieldset className="appearance-section">
+        <legend>Gaya tema</legend>
+        <div className="style-grid">
+          {STYLES.map(({ value, label }) => <label key={value} className="appearance-choice">
+            <span className="theme-preview" data-mode={effectiveMode} data-style={value} aria-hidden="true">
+              <span className="theme-preview-sidebar"/>
+              <span className="theme-preview-editor"><i/><i/><i/></span>
+            </span>
+            <span className="appearance-choice-foot">
+              <span>{label}</span>
+              <input type="radio" name="appearance-style" value={value} checked={appearance.style === value} onChange={() => setAppearance(current => ({ ...current, style: value }))}/>
+            </span>
+          </label>)}
+        </div>
+      </fieldset>
+      <footer><button type="button" className="primary" onClick={close}>Selesai</button></footer>
+    </div>
+  </Dialog>;
+}
+
 function ProfileForm({ profile, save, remove, close }) {
-  const [form, setForm] = useState({ ...defaults, ...profile });
+  const [form, setForm] = useState({ ...defaults, ...profile, protocol: protocolOf(profile) });
   const [error, setError] = useState('');
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [probe, setProbe] = useState(null);
   const request = useRef(null);
+  const isVnc = form.protocol === 'vnc';
 
   useEffect(() => () => request.current?.abort(), []);
+
+  const switchProtocol = (nextProtocol) => {
+    if (form.protocol === nextProtocol) return;
+    request.current?.abort();
+    setProbe(null);
+    setError('');
+    const currentPort = String(form.port || '').trim();
+    const defaultPort = nextProtocol === 'vnc' ? '5900' : '3389';
+    const otherDefault = nextProtocol === 'vnc' ? '3389' : '5900';
+    const nextPort = !currentPort || currentPort === otherDefault ? defaultPort : currentPort;
+    setForm(previous => ({ ...previous, protocol: nextProtocol, port: nextPort }));
+  };
 
   const field = (key) => ({
     value: form[key],
@@ -150,7 +497,7 @@ function ProfileForm({ profile, save, remove, close }) {
     request.current = controller;
     setProbe({ pending: true });
     try {
-      const response = await fetch('/api/fingerprint', {
+      const response = await fetch(new URL('/api/fingerprint', window.__RDP_GATEWAY__ || location.href), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ host: form.host.trim(), port: Number(form.port) }),
@@ -163,47 +510,138 @@ function ProfileForm({ profile, save, remove, close }) {
       if (!controller.signal.aborted) setProbe({ error: failure.message });
     }
   }
-  return <Dialog title={profile?.id ? 'Edit koneksi' : 'Koneksi baru'} subtitle="Atur host Remote Desktop yang ingin dibuka." close={close}>
+  return <Dialog title={profile?.id ? 'Edit koneksi' : 'Koneksi baru'} subtitle="Atur host RDP atau VNC yang ingin dibuka." close={close}>
     <form onSubmit={event => {
       event.preventDefault();
-      if (![form.name, form.host, form.username].every(value => value.trim()) || /[\s/\\?#@]/.test(form.host.trim())) {
-        setError('Isi nama, host RDP, dan username dengan benar.');
+      const host = form.host.trim();
+      const name = form.name.trim();
+      const username = form.username.trim();
+      const sshUsername = form.sshUsername.trim();
+      const sshPortNum = Number(form.sshPort || 22);
+      if (!name || !host || /[\s/\\?#@]/.test(host) || (!isVnc && !username)) {
+        setError(isVnc ? 'Isi nama dan host VNC dengan benar.' : 'Isi nama, host RDP, dan username dengan benar.');
         return;
       }
-      save({ ...form, id: profile?.id || crypto.randomUUID(), host: form.host.trim(), name: form.name.trim(), username: form.username.trim(), domain: form.domain.trim(), fingerprint: form.fingerprint.replace(/[: ]/g, '').toLowerCase() });
+      if (isVnc && form.useSsh && (!sshUsername || !Number.isInteger(sshPortNum) || sshPortNum < 1 || sshPortNum > 65535)) {
+        setError('Isi Username SSH dan Port SSH (1–65535) dengan benar.');
+        return;
+      }
+      save({
+        ...form,
+        protocol: isVnc ? 'vnc' : 'rdp',
+        id: profile?.id || crypto.randomUUID(),
+        host,
+        name,
+        username,
+        domain: isVnc ? '' : form.domain.trim(),
+        fingerprint: isVnc ? '' : form.fingerprint.replace(/[: ]/g, '').toLowerCase(),
+        resolutionPinned: true,
+        viewOnly: isVnc ? Boolean(form.viewOnly) : false,
+        useSsh: isVnc ? Boolean(form.useSsh) : false,
+        sshPort: isVnc && form.useSsh ? String(sshPortNum) : '22',
+        sshUsername: isVnc && form.useSsh ? sshUsername : '',
+        sshFingerprint: isVnc && form.useSsh ? form.sshFingerprint.trim() : '',
+        savePassword: Boolean(form.savePassword),
+        savedPassword: form.savePassword ? (form.savedPassword || '') : '',
+        savedSshPassword: form.savePassword && isVnc && form.useSsh ? (form.savedSshPassword || '') : '',
+      });
     }}>
-      <label>Nama koneksi<input required placeholder="PC kantor" autoFocus {...field('name')}/></label>
-      <div className="fields host-fields"><label>Host atau IP<input required placeholder="192.168.1.20" {...field('host')}/></label>
-        <label>Port<input required type="number" min="1" max="65535" {...field('port')}/></label></div>
-      <div className="fields"><label>Username<input required placeholder="administrator" {...field('username')}/></label>
-        <label>Domain <small>opsional</small><input placeholder="OFFICE" {...field('domain')}/></label></div>
-      <label>Resolusi<select {...field('resolution')}><option value="1280x720">1280 × 720</option><option value="1600x900">1600 × 900</option><option value="1920x1080">1920 × 1080</option></select></label>
-      <label>Fingerprint SHA-256 <small>opsional</small><input pattern="(?=(?:[: ]*[0-9a-fA-F]){64}[: ]*$)[0-9a-fA-F: ]+" title="64 digit heksadesimal, pemisah titik dua atau spasi diperbolehkan" placeholder="Untuk sertifikat self-signed" {...field('fingerprint')}/></label>
-      {error && <p role="alert" className="form-error">{error}</p>}
-      <div className="fingerprint-tools">
-        <button type="button" onClick={fetchFingerprint} disabled={probe?.pending || !form.host.trim() || !Number.isInteger(Number(form.port)) || Number(form.port) < 1 || Number(form.port) > 65535}>
-          {probe?.pending ? 'Membaca sertifikat…' : 'Ambil fingerprint dari host'}
-        </button>
-        {probe?.error && <p role="alert" className="form-error">{probe.error}</p>}
-        {probe?.sha256 && <div className="fingerprint-review">
-          <code tabIndex="0">{probe.sha256}</code>
-          <p>Cocokkan dengan fingerprint dari komputer tujuan atau admin sebelum dipakai.</p>
-          <button type="button" onClick={() => {
-            setForm(previous => ({ ...previous, fingerprint: probe.sha256 }));
-            setProbe(null);
-          }}>Gunakan fingerprint ini</button>
-        </div>}
+      <div className="protocol-switch" role="group" aria-label="Protokol koneksi">
+        <button type="button" className={!isVnc ? 'active' : ''} aria-pressed={!isVnc} onClick={() => switchProtocol('rdp')}>RDP (Windows)</button>
+        <button type="button" className={isVnc ? 'active' : ''} aria-pressed={isVnc} onClick={() => switchProtocol('vnc')}>VNC</button>
       </div>
+      <label>Nama koneksi<input required placeholder={isVnc ? 'Server VNC' : 'PC kantor'} autoFocus {...field('name')}/></label>
+      <div className="fields host-fields"><label>Host atau IP<input required placeholder="192.168.1.20" {...field('host')}/></label>
+        <label>{isVnc && form.useSsh ? <>Port VNC <small>server</small></> : 'Port'}<input required type="number" min="1" max="65535" placeholder={isVnc ? '5900 / 5901' : '3389'} {...field('port')}/></label></div>
+      {isVnc ? <>
+        <label className="checkbox-field"><input type="checkbox" checked={Boolean(form.useSsh)} onChange={event => setForm({ ...form, useSsh: event.target.checked, sshPort: form.sshPort || '22' })}/><span>Lewat SSH Tunnel (tanpa PuTTY)</span></label>
+        {form.useSsh && <div className="ssh-box">
+          <div className="fields host-fields">
+            <label>Username SSH<input required placeholder="root / ubuntu" {...field('sshUsername')}/></label>
+            <label>Port SSH<input required type="number" min="1" max="65535" {...field('sshPort')}/></label>
+          </div>
+          <label>Fingerprint SSH <small>opsional</small><input placeholder="SHA256:... (kosongkan untuk otomatis)" {...field('sshFingerprint')}/></label>
+        </div>}
+        <label>Username VNC <small>opsional</small><input placeholder="opsional" {...field('username')}/></label>
+        <label className="checkbox-field"><input type="checkbox" checked={Boolean(form.viewOnly)} onChange={event => setForm({ ...form, viewOnly: event.target.checked })}/><span>Mode lihat saja (View-only)</span></label>
+      </> : <>
+        <div className="fields"><label>Username<input required placeholder="administrator" {...field('username')}/></label>
+          <label>Domain <small>opsional</small><input placeholder="OFFICE" {...field('domain')}/></label></div>
+        <label>Resolusi<select {...field('resolution')}>
+          <option value="auto">Otomatis · HD (sesuai layar)</option>
+          <option value="1920x1080">1920 × 1080 (Full HD)</option>
+          <option value="2560x1440">2560 × 1440 (2K QHD)</option>
+          <option value="3840x2160">3840 × 2160 (4K UHD)</option>
+          <option value="1600x900">1600 × 900 (HD+)</option>
+          <option value="1280x720">1280 × 720 (HD)</option>
+        </select></label>
+        <label>Fingerprint SHA-256 <small>opsional</small><input pattern="(?=(?:[: ]*[0-9a-fA-F]){64}[: ]*$)[0-9a-fA-F: ]+" title="64 digit heksadesimal, pemisah titik dua atau spasi diperbolehkan" placeholder="Untuk sertifikat self-signed" {...field('fingerprint')}/></label>
+        <div className="fingerprint-tools">
+          <button type="button" onClick={fetchFingerprint} disabled={probe?.pending || !form.host.trim() || !Number.isInteger(Number(form.port)) || Number(form.port) < 1 || Number(form.port) > 65535}>
+            {probe?.pending ? 'Membaca sertifikat…' : 'Ambil fingerprint dari host'}
+          </button>
+          {probe?.error && <p role="alert" className="form-error">{probe.error}</p>}
+          {probe?.sha256 && <div className="fingerprint-review">
+            <code tabIndex="0">{probe.sha256}</code>
+            <p>Cocokkan dengan fingerprint dari komputer tujuan atau admin sebelum dipakai.</p>
+            <button type="button" onClick={() => {
+              setForm(previous => ({ ...previous, fingerprint: probe.sha256 }));
+              setProbe(null);
+            }}>Gunakan fingerprint ini</button>
+          </div>}
+        </div>
+      </>}
+      <label className="checkbox-field">
+        <input type="checkbox" checked={Boolean(form.savePassword)} onChange={event => {
+          const checked = event.target.checked;
+          setForm(previous => ({
+            ...previous,
+            savePassword: checked,
+            ...(checked ? {} : { savedPassword: '', savedSshPassword: '' }),
+          }));
+        }}/>
+        <span>Simpan password di perangkat ini <small>opsional</small></span>
+      </label>
+      {form.savePassword && <div className="ssh-box">
+        {isVnc && form.useSsh ? <>
+          <label>Password SSH <small>opsional</small><input type="password" autoComplete="off" placeholder="Biarkan kosong jika diisi saat konek" {...field('savedSshPassword')}/></label>
+          <label>Password VNC <small>opsional</small><input type="password" autoComplete="off" placeholder="Opsional" {...field('savedPassword')}/></label>
+        </> : isVnc ? (
+          <label>Password VNC <small>opsional</small><input type="password" autoComplete="off" placeholder="Opsional" {...field('savedPassword')}/></label>
+        ) : (
+          <label>Password RDP <small>opsional</small><input type="password" autoComplete="off" placeholder="Biarkan kosong jika diisi saat konek" {...field('savedPassword')}/></label>
+        )}
+        <small>Password disimpan di penyimpanan lokal perangkat ini saja.</small>
+      </div>}
+      {error && <p role="alert" className="form-error">{error}</p>}
       <footer>{profile?.id && <button type="button" className="danger" onClick={() => confirmDelete ? remove() : setConfirmDelete(true)}><Trash2 size={16}/> {confirmDelete ? 'Konfirmasi hapus' : 'Hapus'}</button>}<button type="button" onClick={close}>Batal</button><button type="submit" className="primary">Simpan koneksi</button></footer>
     </form>
   </Dialog>;
 }
 
 function ConnectForm({ profile, start, close }) {
-  const [password, setPassword] = useState('');
-  return <Dialog title={'Hubungkan ke ' + profile.name} subtitle={profile.username + ' · ' + destination(profile)} close={close}>
-    <form onSubmit={event => { event.preventDefault(); start(profile, password); }}>
-      <label>Password RDP<input type="password" autoComplete="off" required autoFocus value={password} onChange={event => setPassword(event.target.value)}/></label>
+  const [password, setPassword] = useState(() => (profile.savePassword ? (profile.savedPassword || '') : ''));
+  const [sshPassword, setSshPassword] = useState(() => (profile.savePassword ? (profile.savedSshPassword || '') : ''));
+  const [remember, setRemember] = useState(() => Boolean(profile.savePassword));
+  const isVnc = protocolOf(profile) === 'vnc';
+  const viaSsh = isVnc && Boolean(profile.useSsh);
+  const subtitle = viaSsh
+    ? `SSH ${profile.sshUsername}@${profile.host}:${profile.sshPort || 22} → VNC :${profile.port}`
+    : (profile.username ? profile.username + ' · ' : '') + (isVnc ? 'VNC · ' : '') + destination(profile);
+  return <Dialog title={'Hubungkan ke ' + profile.name} subtitle={subtitle} close={close}>
+    <form onSubmit={event => { event.preventDefault(); start(profile, password, sshPassword, remember); }}>
+      {viaSsh && <label>
+        Password SSH
+        <input type="password" autoComplete="off" required autoFocus value={sshPassword} onChange={event => setSshPassword(event.target.value)}/>
+      </label>}
+      <label>
+        {isVnc ? <>Password VNC <small>opsional jika tanpa password</small></> : 'Password RDP'}
+        <input type="password" autoComplete="off" required={!isVnc} autoFocus={!viaSsh} value={password} onChange={event => setPassword(event.target.value)}/>
+      </label>
+      <label className="checkbox-field">
+        <input type="checkbox" checked={remember} onChange={event => setRemember(event.target.checked)}/>
+        <span>Simpan password di perangkat ini</span>
+      </label>
       <footer><button type="button" onClick={close}>Batal</button><button type="submit" className="primary"><ArrowUpRight size={16}/> Hubungkan</button></footer>
     </form>
   </Dialog>;
@@ -217,8 +655,31 @@ function App() {
   const [query, setQuery] = useState('');
   const [dialog, setDialog] = useState(null);
   const [storageError, setStorageError] = useState('');
+  const [sidebarHidden, setSidebarHidden] = useState(false);
+  const [appearance, setAppearance] = useState(loadAppearance);
   const update = React.useCallback((id, status) => setStatuses(previous => ({ ...previous, [id]: status })), []);
-  const filtered = profiles.filter(profile => [profile.name, profile.host, profile.username].some(value => value.toLowerCase().includes(query.trim().toLowerCase())));
+  const filtered = profiles.filter(profile => [profile.name, profile.host, profile.username || '', profile.sshUsername || '', protocolOf(profile), profile.useSsh ? 'ssh' : ''].some(value => value.toLowerCase().includes(query.trim().toLowerCase())));
+
+  useLayoutEffect(() => {
+    applyAppearance(appearance);
+    saveAppearance(appearance);
+  }, [appearance]);
+
+  useEffect(() => {
+    const media = window.matchMedia?.('(prefers-color-scheme: dark)');
+    const onSchemeChange = () => {
+      if (appearance.mode === 'system') applyAppearance(appearance);
+    };
+    const onStorage = (event) => {
+      if (event.key === APPEARANCE_KEY) setAppearance(loadAppearance());
+    };
+    media?.addEventListener?.('change', onSchemeChange);
+    window.addEventListener('storage', onStorage);
+    return () => {
+      media?.removeEventListener?.('change', onSchemeChange);
+      window.removeEventListener('storage', onStorage);
+    };
+  }, [appearance]);
 
   function persist(next) {
     try { localStorage.setItem(storageKey, JSON.stringify(next)); setStorageError(''); }
@@ -227,9 +688,20 @@ function App() {
     setDialog(null);
   }
 
-  function start(profile, password) {
+  function start(profile, password, sshPassword = '', remember = false) {
+    let activeProfile = profile;
+    const shouldUpdateSaved = remember || profile.savePassword || profile.savedPassword || profile.savedSshPassword;
+    if (shouldUpdateSaved) {
+      activeProfile = remember
+        ? { ...profile, savePassword: true, savedPassword: password, savedSshPassword: profile.useSsh ? sshPassword : '' }
+        : { ...profile, savePassword: false, savedPassword: '', savedSshPassword: '' };
+      const nextProfiles = profiles.map(previous => previous.id === profile.id ? activeProfile : previous);
+      try { localStorage.setItem(storageKey, JSON.stringify(nextProfiles)); setStorageError(''); }
+      catch { setStorageError('Penyimpanan browser tidak tersedia. Perubahan berlaku sampai halaman dimuat ulang.'); }
+      setProfiles(nextProfiles);
+    }
     const id = crypto.randomUUID();
-    setSessions(previous => [...previous, { id, profile, password }]);
+    setSessions(previous => [...previous, { id, profile: activeProfile, password, sshPassword }]);
     setSelected(id);
     setDialog(null);
   }
@@ -240,23 +712,46 @@ function App() {
     if (selected === id) setSelected(sessions.filter(session => session.id !== id).at(-1)?.id ?? null);
   }
 
-  return <div className="layout">
-    <header className="header"><div className="brand"><span className="logo"><Monitor size={21}/></span><span>RDP Workspace</span></div><span className="local"><i/> Lokal</span></header>
-    <aside className="sidebar">
-      <div className="side-title"><h2>Koneksi</h2><button className="icon-btn" aria-label="Koneksi baru" title="Koneksi baru" onClick={() => setDialog({ type: 'profile' })}><Plus size={19}/></button></div>
+  return <div className={'layout' + (sidebarHidden ? ' sidebar-hidden' : '')}>
+    <header className="header">
+      <div className="brand"><span className="logo"><Monitor size={21} aria-hidden="true"/></span><span>RDP Workspace</span></div>
+      <div className="header-actions">
+        <button type="button" className="sidebar-toggle" onClick={() => setDialog({ type: 'appearance' })} title="Ubah tema tampilan">
+          <Palette size={15} aria-hidden="true"/>
+          <span>Tema</span>
+        </button>
+        <button type="button" className={'sidebar-toggle' + (sidebarHidden ? ' active' : '')} aria-expanded={!sidebarHidden} aria-controls="connections-sidebar" aria-label="Panel koneksi" title={sidebarHidden ? 'Tampilkan panel koneksi' : 'Sembunyikan panel koneksi'} onClick={() => setSidebarHidden(hidden => !hidden)}>
+          {sidebarHidden ? <PanelLeftOpen size={16} aria-hidden="true"/> : <PanelLeftClose size={16} aria-hidden="true"/>}
+          <span>Koneksi</span>
+        </button>
+        <span className="local"><i/> Lokal</span>
+      </div>
+    </header>
+    <aside id="connections-sidebar" className="sidebar" hidden={sidebarHidden}>
+      <div className="side-title">
+        <h2>Koneksi</h2>
+        <div className="side-actions">
+          <button type="button" className="icon-btn" aria-label="Koneksi baru" title="Koneksi baru" onClick={() => setDialog({ type: 'profile' })}><Plus size={19} aria-hidden="true"/></button>
+          <button type="button" className="icon-btn" aria-label="Sembunyikan panel koneksi" title="Sembunyikan panel koneksi" onClick={() => setSidebarHidden(true)}><ChevronUp size={18} className="hide-icon-narrow" aria-hidden="true"/><PanelLeftClose size={17} className="hide-icon-wide" aria-hidden="true"/></button>
+        </div>
+      </div>
       <label className="search"><Search size={16}/><input aria-label="Cari koneksi" placeholder="Cari koneksi…" value={query} onChange={event => setQuery(event.target.value)}/></label>
       {storageError && <p role="alert" className="form-error">{storageError}</p>}
-      <div className="profiles">{filtered.map(profile => <div className="profile" key={profile.id}>
-        <button className="profile-open" onClick={() => setDialog({ type: 'connect', profile })} title={'Hubungkan ke ' + profile.name}>
-          <Monitor size={17}/><span><strong>{profile.name}</strong><small>{destination(profile)}</small></span>
-        </button>
-        <button className="icon-btn edit" title="Edit koneksi" aria-label={'Edit ' + profile.name} onClick={() => setDialog({ type: 'profile', profile })}><Pencil size={14}/></button>
-      </div>)}</div>
+      <div className="profiles">{filtered.map(profile => {
+        const proto = protocolOf(profile);
+        const badge = proto === 'vnc' && profile.useSsh ? 'VNC+SSH' : proto.toUpperCase();
+        return <div className="profile" key={profile.id}>
+          <button className="profile-open" onClick={() => setDialog({ type: 'connect', profile })} title={'Hubungkan ke ' + profile.name}>
+            <Monitor size={17}/><span><strong>{profile.name} <span className={'proto-badge ' + proto}>{badge}</span></strong><small>{destination(profile)}</small></span>
+          </button>
+          <button className="icon-btn edit" title="Edit koneksi" aria-label={'Edit ' + profile.name} onClick={() => setDialog({ type: 'profile', profile })}><Pencil size={14}/></button>
+        </div>;
+      })}</div>
       {filtered.length === 0 && <p className="side-empty">{profiles.length ? 'Koneksi tidak ditemukan.' : 'Belum ada koneksi tersimpan.'}</p>}
-      <div className="side-foot"><Cable size={15}/> Remote Desktop Protocol</div>
+      <div className="side-foot"><Cable size={15}/> RDP &amp; VNC</div>
     </aside>
     <main className="workspace">
-      <nav className="tabs" aria-label="Sesi RDP">
+      <nav className="tabs" aria-label="Sesi remote">
         <button className={selected === null ? 'active' : ''} onClick={() => setSelected(null)}><Laptop size={16}/> Workspace</button>
         {sessions.map(({ id, profile }) => <div className={'tab ' + (selected === id ? 'active' : '')} key={id}>
           <button onClick={() => setSelected(id)}><i className={statuses[id] === 'Terhubung' ? 'online' : ''}/>{profile.name}</button>
@@ -266,14 +761,17 @@ function App() {
       {selected === null && <div className="welcome">
         <div className="welcome-icon"><Monitor size={40} strokeWidth={1.4}/><span/></div>
         <h1>Remote Desktop</h1>
-        <p>{profiles.length ? 'Pilih koneksi di sidebar untuk membuka sesi RDP.' : 'Tambahkan koneksi RDP untuk membuka desktop dari browser ini.'}</p>
+        <p>{profiles.length ? 'Pilih koneksi di sidebar untuk membuka sesi RDP atau VNC.' : 'Tambahkan koneksi RDP atau VNC untuk membuka desktop dari aplikasi ini.'}</p>
         <button className="primary" onClick={() => setDialog({ type: 'profile' })}><Plus size={17}/> Koneksi baru</button>
       </div>}
       {sessions.map(session => <RemoteSession key={session.id} session={session} visible={selected === session.id} update={update}/>)}
     </main>
     {dialog?.type === 'profile' && <ProfileForm profile={dialog.profile} close={() => setDialog(null)} remove={() => persist(profiles.filter(profile => profile.id !== dialog.profile.id))} save={profile => persist(dialog.profile ? profiles.map(previous => previous.id === profile.id ? profile : previous) : [...profiles, profile])}/>}
     {dialog?.type === 'connect' && <ConnectForm profile={dialog.profile} start={start} close={() => setDialog(null)}/>}
+    {dialog?.type === 'appearance' && <AppearanceDialog appearance={appearance} setAppearance={setAppearance} close={() => setDialog(null)}/>}
+    <UpdateNotice/>
   </div>;
 }
 
+applyAppearance(loadAppearance());
 createRoot(document.getElementById('root')).render(<App/>);

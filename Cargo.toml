@@ -8,6 +8,8 @@ anyhow = "1"
 axum = { version = "0.8", features = ["ws"] }
 ironrdp-rdcleanpath = "0.3"
 native-tls = "0.2"
+rand = "0.10"
+russh = { version = "0.66", default-features = false, features = ["ring", "flate2", "cipher-aes-cbc", "cipher-aes-ctr", "cipher-aes-gcm", "kex-dh", "kex-ecdh", "key-ecdsa", "key-rsa", "hash-sha1"] }
 tokio-native-tls = "0.3"
 sha2 = "0.10"
 serde = { version = "1", features = ["derive"] }
