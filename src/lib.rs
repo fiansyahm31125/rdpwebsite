@@ -182,6 +182,448 @@ struct AppState {
     sessions: Arc<Semaphore>,
     tunnels: Arc<Mutex<HashMap<String, PendingTunnel>>>,
     store: Arc<WorkspaceStore>,
+    clipboard_snapshot: Arc<Mutex<Option<ClipboardSnapshot>>>,
+}
+
+struct ClipboardSnapshot {
+    token: String,
+    paths: Vec<Option<PathBuf>>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ClipboardFileEntry {
+    index: usize,
+    name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    path: Option<String>,
+    size: u64,
+    last_modified: u64,
+    is_directory: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LocalClipboardResponse {
+    sequence: String,
+    kind: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    token: Option<String>,
+    total_bytes: u64,
+    truncated: bool,
+    files: Vec<ClipboardFileEntry>,
+}
+
+#[derive(Deserialize)]
+struct ClipboardFileQuery {
+    token: String,
+    index: usize,
+}
+
+enum OsClipboardContent {
+    Empty { sequence: String },
+    Text { sequence: String, text: String },
+    Files { sequence: String, paths: Vec<PathBuf> },
+}
+
+const MAX_CLIPBOARD_TEXT_BYTES: usize = 2 * 1024 * 1024;
+const MAX_CLIPBOARD_FILE_ENTRIES: usize = 500;
+const MAX_CLIPBOARD_DIR_DEPTH: usize = 12;
+const MAX_CLIPBOARD_SINGLE_FILE_BYTES: u64 = 256 * 1024 * 1024;
+
+#[cfg(target_os = "windows")]
+mod os_clipboard {
+    use std::{
+        ffi::{OsString, c_void},
+        os::windows::ffi::OsStringExt,
+        path::PathBuf,
+        ptr::null_mut,
+        time::Duration,
+    };
+
+    use super::{MAX_CLIPBOARD_TEXT_BYTES, OsClipboardContent};
+
+    const CF_UNICODETEXT: u32 = 13;
+    const CF_HDROP: u32 = 15;
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn OpenClipboard(h_wnd_new_owner: *mut c_void) -> i32;
+        fn CloseClipboard() -> i32;
+        fn IsClipboardFormatAvailable(format: u32) -> i32;
+        fn GetClipboardData(u_format: u32) -> *mut c_void;
+        fn GetClipboardSequenceNumber() -> u32;
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GlobalLock(h_mem: *mut c_void) -> *mut c_void;
+        fn GlobalUnlock(h_mem: *mut c_void) -> i32;
+    }
+
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn DragQueryFileW(h_drop: *mut c_void, i_file: u32, lpsz_file: *mut u16, cch: u32) -> u32;
+    }
+
+    struct ClipboardGuard;
+    impl Drop for ClipboardGuard {
+        fn drop(&mut self) {
+            unsafe {
+                CloseClipboard();
+            }
+        }
+    }
+
+    pub fn read_os_clipboard() -> OsClipboardContent {
+        let sequence = unsafe { GetClipboardSequenceNumber() }.to_string();
+        let mut opened = false;
+        for _ in 0..5 {
+            if unsafe { OpenClipboard(null_mut()) } != 0 {
+                opened = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if !opened {
+            return OsClipboardContent::Empty { sequence };
+        }
+        let _guard = ClipboardGuard;
+
+        if unsafe { IsClipboardFormatAvailable(CF_HDROP) } != 0 {
+            let handle = unsafe { GetClipboardData(CF_HDROP) };
+            if !handle.is_null() {
+                let count = unsafe { DragQueryFileW(handle, u32::MAX, null_mut(), 0) };
+                let mut paths = Vec::with_capacity(count as usize);
+                for i in 0..count {
+                    let len = unsafe { DragQueryFileW(handle, i, null_mut(), 0) };
+                    if len == 0 || len > 32_768 {
+                        continue;
+                    }
+                    let mut buf = vec![0u16; (len as usize) + 1];
+                    let written =
+                        unsafe { DragQueryFileW(handle, i, buf.as_mut_ptr(), buf.len() as u32) };
+                    if written > 0 {
+                        buf.truncate(written as usize);
+                        paths.push(PathBuf::from(OsString::from_wide(&buf)));
+                    }
+                }
+                if !paths.is_empty() {
+                    return OsClipboardContent::Files { sequence, paths };
+                }
+            }
+        }
+
+        if unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT) } != 0 {
+            let handle = unsafe { GetClipboardData(CF_UNICODETEXT) };
+            if !handle.is_null() {
+                let ptr = unsafe { GlobalLock(handle) } as *const u16;
+                if !ptr.is_null() {
+                    let max_units = MAX_CLIPBOARD_TEXT_BYTES / 2;
+                    let mut len = 0usize;
+                    while len < max_units {
+                        if unsafe { *ptr.add(len) } == 0 {
+                            break;
+                        }
+                        len += 1;
+                    }
+                    let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
+                    let text = String::from_utf16_lossy(slice);
+                    unsafe {
+                        GlobalUnlock(handle);
+                    }
+                    if !text.is_empty() {
+                        return OsClipboardContent::Text { sequence, text };
+                    }
+                }
+            }
+        }
+
+        OsClipboardContent::Empty { sequence }
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod os_clipboard {
+    use std::{path::PathBuf, process::Command};
+
+    use super::{MAX_CLIPBOARD_TEXT_BYTES, OsClipboardContent};
+
+    pub fn read_os_clipboard() -> OsClipboardContent {
+        let jxa = r#"
+ObjC.import('AppKit');
+const pb = $.NSPasteboard.generalPasteboard;
+const seq = String(pb.changeCount);
+const classes = $.NSArray.arrayWithObject($.NSURL);
+const urls = pb.readObjectsForClassesOptions(classes, $.NSDictionary.dictionaryWithObjectForKey(true, $.NSPasteboardURLReadingFileURLsOnlyKey));
+const files = [];
+if (urls && urls.count > 0) {
+  for (let i = 0; i < urls.count; i++) {
+    const p = ObjC.unwrap(urls.objectAtIndex(i).path);
+    if (p) files.push(p);
+  }
+}
+if (files.length > 0) {
+  JSON.stringify({ sequence: seq, kind: 'files', files });
+} else {
+  const txt = pb.stringForType($.NSPasteboardTypeString);
+  const str = txt ? ObjC.unwrap(txt) : '';
+  JSON.stringify({ sequence: seq, kind: str ? 'text' : 'empty', text: str });
+}
+"#;
+        if let Ok(output) = Command::new("osascript")
+            .args(["-l", "JavaScript", "-e", jxa])
+            .output()
+            && output.status.success()
+            && let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(&output.stdout)
+        {
+            let sequence = parsed["sequence"]
+                .as_str()
+                .unwrap_or("0")
+                .to_string();
+            match parsed["kind"].as_str() {
+                Some("files") => {
+                    let paths: Vec<PathBuf> = parsed["files"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|v| v.as_str().map(PathBuf::from))
+                        .collect();
+                    if !paths.is_empty() {
+                        return OsClipboardContent::Files { sequence, paths };
+                    }
+                }
+                Some("text") => {
+                    if let Some(text) = parsed["text"].as_str()
+                        && !text.is_empty()
+                    {
+                        let clipped = text.chars().take(MAX_CLIPBOARD_TEXT_BYTES).collect();
+                        return OsClipboardContent::Text {
+                            sequence,
+                            text: clipped,
+                        };
+                    }
+                }
+                _ => return OsClipboardContent::Empty { sequence },
+            }
+        }
+        OsClipboardContent::Empty {
+            sequence: "0".to_string(),
+        }
+    }
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+mod os_clipboard {
+    use std::process::Command;
+
+    use sha2::{Digest, Sha256};
+
+    use super::{MAX_CLIPBOARD_TEXT_BYTES, OsClipboardContent, parse_file_uri_list};
+
+    fn run_clip_cmd(cmd: &str, args: &[&str]) -> Option<Vec<u8>> {
+        let output = Command::new(cmd).args(args).output().ok()?;
+        if output.status.success() && !output.stdout.is_empty() {
+            Some(output.stdout)
+        } else {
+            None
+        }
+    }
+
+    fn hash_sequence(prefix: &str, bytes: &[u8]) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(prefix.as_bytes());
+        hasher.update(bytes);
+        let digest = hasher.finalize();
+        format!("{:x}", digest)[..16].to_string()
+    }
+
+    pub fn read_os_clipboard() -> OsClipboardContent {
+        let uri_bytes = run_clip_cmd("wl-paste", &["-t", "text/uri-list"])
+            .or_else(|| run_clip_cmd("xclip", &["-o", "-selection", "clipboard", "-t", "text/uri-list"]));
+        if let Some(raw) = uri_bytes {
+            let text = String::from_utf8_lossy(&raw);
+            let paths = parse_file_uri_list(&text);
+            if !paths.is_empty() {
+                return OsClipboardContent::Files {
+                    sequence: hash_sequence("files:", &raw),
+                    paths,
+                };
+            }
+        }
+
+        let text_bytes = run_clip_cmd("wl-paste", &["--no-newline"])
+            .or_else(|| run_clip_cmd("xclip", &["-o", "-selection", "clipboard"]))
+            .or_else(|| run_clip_cmd("xsel", &["-ob"]));
+        if let Some(raw) = text_bytes {
+            let limited = &raw[..raw.len().min(MAX_CLIPBOARD_TEXT_BYTES)];
+            let text = String::from_utf8_lossy(limited).into_owned();
+            if !text.is_empty() {
+                return OsClipboardContent::Text {
+                    sequence: hash_sequence("text:", limited),
+                    text,
+                };
+            }
+        }
+
+        OsClipboardContent::Empty {
+            sequence: "empty".to_string(),
+        }
+    }
+}
+
+#[allow(dead_code)]
+fn percent_decode_uri_path(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            )
+        {
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[allow(dead_code)]
+fn parse_file_uri_list(raw: &str) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some(rest) = trimmed
+            .strip_prefix("file://localhost")
+            .or_else(|| trimmed.strip_prefix("file://"))
+        {
+            let decoded = percent_decode_uri_path(rest);
+            if !decoded.is_empty() {
+                paths.push(PathBuf::from(decoded));
+            }
+        }
+    }
+    paths
+}
+
+fn modified_millis(metadata: &std::fs::Metadata) -> u64 {
+    metadata
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis().min(u64::MAX as u128) as u64)
+        .unwrap_or(0)
+}
+
+fn expand_clipboard_paths(
+    roots: &[PathBuf],
+) -> (Vec<ClipboardFileEntry>, Vec<Option<PathBuf>>, u64, bool) {
+    let mut entries = Vec::new();
+    let mut paths = Vec::new();
+    let mut total_bytes: u64 = 0;
+    let mut truncated = false;
+
+    fn visit(
+        path: &Path,
+        rel_dir: Option<&str>,
+        depth: usize,
+        entries: &mut Vec<ClipboardFileEntry>,
+        paths: &mut Vec<Option<PathBuf>>,
+        total_bytes: &mut u64,
+        truncated: &mut bool,
+    ) {
+        if entries.len() >= MAX_CLIPBOARD_FILE_ENTRIES || depth > MAX_CLIPBOARD_DIR_DEPTH {
+            *truncated = true;
+            return;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(path) else {
+            return;
+        };
+        if meta.file_type().is_symlink() {
+            return;
+        }
+        let Some(name_os) = path.file_name() else {
+            return;
+        };
+        let name = name_os.to_string_lossy().into_owned();
+        if name.is_empty() {
+            return;
+        }
+        let last_modified = modified_millis(&meta);
+        if meta.is_dir() {
+            let index = entries.len();
+            entries.push(ClipboardFileEntry {
+                index,
+                name: name.clone(),
+                path: rel_dir.map(str::to_owned),
+                size: 0,
+                last_modified,
+                is_directory: true,
+            });
+            paths.push(None);
+
+            let child_rel = match rel_dir {
+                Some(parent) => format!("{parent}\\{name}"),
+                None => name,
+            };
+            if let Ok(read_dir) = std::fs::read_dir(path) {
+                let mut children: Vec<PathBuf> = read_dir
+                    .filter_map(|entry| entry.ok().map(|e| e.path()))
+                    .collect();
+                children.sort();
+                for child in children {
+                    visit(
+                        &child,
+                        Some(&child_rel),
+                        depth + 1,
+                        entries,
+                        paths,
+                        total_bytes,
+                        truncated,
+                    );
+                }
+            }
+        } else if meta.is_file() {
+            let size = meta.len();
+            let index = entries.len();
+            entries.push(ClipboardFileEntry {
+                index,
+                name,
+                path: rel_dir.map(str::to_owned),
+                size,
+                last_modified,
+                is_directory: false,
+            });
+            paths.push(Some(path.to_path_buf()));
+            *total_bytes = total_bytes.saturating_add(size);
+        }
+    }
+
+    for root in roots {
+        visit(
+            root,
+            None,
+            0,
+            &mut entries,
+            &mut paths,
+            &mut total_bytes,
+            &mut truncated,
+        );
+    }
+
+    (entries, paths, total_bytes, truncated)
 }
 
 struct PendingTunnel {
@@ -306,6 +748,14 @@ pub fn gateway_router_with_store(
                 .put(put_appearance)
                 .options(api_preflight),
         )
+        .route(
+            "/api/clipboard/local",
+            get(get_local_clipboard).options(api_preflight),
+        )
+        .route(
+            "/api/clipboard/file",
+            get(get_local_clipboard_file).options(api_preflight),
+        )
         .layer(SetResponseHeaderLayer::overriding(
             header::X_CONTENT_TYPE_OPTIONS,
             HeaderValue::from_static("nosniff"),
@@ -316,6 +766,7 @@ pub fn gateway_router_with_store(
             sessions: Arc::new(Semaphore::new(12)),
             tunnels: Arc::new(Mutex::new(HashMap::new())),
             store,
+            clipboard_snapshot: Arc::new(Mutex::new(None)),
         })
 }
 
@@ -497,6 +948,146 @@ async fn put_appearance(
         }
     };
     with_cors(response, &origin)
+}
+
+async fn get_local_clipboard(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let origin = match validated_read_origin(&state, &headers) {
+        Ok(origin) => origin.map(str::to_owned),
+        Err(status) => return status.into_response(),
+    };
+
+    let content = tokio::task::spawn_blocking(os_clipboard::read_os_clipboard)
+        .await
+        .unwrap_or_else(|_| OsClipboardContent::Empty {
+            sequence: "0".to_string(),
+        });
+
+    let payload = match content {
+        OsClipboardContent::Files { sequence, paths } => {
+            let expanded = tokio::task::spawn_blocking(move || expand_clipboard_paths(&paths))
+                .await
+                .unwrap_or_else(|_| (Vec::new(), Vec::new(), 0, false));
+            let (files, file_paths, total_bytes, truncated) = expanded;
+            if files.is_empty() {
+                *state.clipboard_snapshot.lock().await = None;
+                LocalClipboardResponse {
+                    sequence,
+                    kind: "empty",
+                    text: None,
+                    token: None,
+                    total_bytes: 0,
+                    truncated: false,
+                    files: Vec::new(),
+                }
+            } else {
+                let token = format!(
+                    "{:016x}{:016x}",
+                    rand::random::<u64>(),
+                    rand::random::<u64>()
+                );
+                *state.clipboard_snapshot.lock().await = Some(ClipboardSnapshot {
+                    token: token.clone(),
+                    paths: file_paths,
+                });
+                LocalClipboardResponse {
+                    sequence,
+                    kind: "files",
+                    text: None,
+                    token: Some(token),
+                    total_bytes,
+                    truncated,
+                    files,
+                }
+            }
+        }
+        OsClipboardContent::Text { sequence, text } => {
+            *state.clipboard_snapshot.lock().await = None;
+            LocalClipboardResponse {
+                sequence,
+                kind: "text",
+                text: Some(text),
+                token: None,
+                total_bytes: 0,
+                truncated: false,
+                files: Vec::new(),
+            }
+        }
+        OsClipboardContent::Empty { sequence } => {
+            *state.clipboard_snapshot.lock().await = None;
+            LocalClipboardResponse {
+                sequence,
+                kind: "empty",
+                text: None,
+                token: None,
+                total_bytes: 0,
+                truncated: false,
+                files: Vec::new(),
+            }
+        }
+    };
+
+    let response = with_no_store(Json(payload).into_response());
+    match origin {
+        Some(origin) => with_cors(response, &origin),
+        None => response,
+    }
+}
+
+async fn get_local_clipboard_file(
+    State(state): State<AppState>,
+    Query(query): Query<ClipboardFileQuery>,
+    headers: HeaderMap,
+) -> Response {
+    let origin = match validated_read_origin(&state, &headers) {
+        Ok(origin) => origin.map(str::to_owned),
+        Err(status) => return status.into_response(),
+    };
+
+    let path = {
+        let guard = state.clipboard_snapshot.lock().await;
+        match guard.as_ref() {
+            Some(snapshot) if snapshot.token == query.token => {
+                snapshot.paths.get(query.index).cloned().flatten()
+            }
+            _ => None,
+        }
+    };
+
+    let Some(path) = path else {
+        let resp = StatusCode::NOT_FOUND.into_response();
+        return match origin {
+            Some(origin) => with_cors(resp, &origin),
+            None => resp,
+        };
+    };
+
+    let read_result = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
+        let meta = std::fs::metadata(&path)?;
+        ensure!(
+            meta.len() <= MAX_CLIPBOARD_SINGLE_FILE_BYTES,
+            "File terlalu besar untuk transfer clipboard (> 256 MB)"
+        );
+        Ok(std::fs::read(&path)?)
+    })
+    .await;
+
+    let response = match read_result {
+        Ok(Ok(bytes)) => {
+            let mut resp = with_no_store((StatusCode::OK, bytes).into_response());
+            resp.headers_mut().insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/octet-stream"),
+            );
+            resp
+        }
+        Ok(Err(error)) => (StatusCode::BAD_REQUEST, format!("{error:#}")).into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    };
+
+    match origin {
+        Some(origin) => with_cors(response, &origin),
+        None => response,
+    }
 }
 
 async fn api_preflight(State(state): State<AppState>, headers: HeaderMap) -> Response {
@@ -1179,8 +1770,9 @@ mod tests {
     use tokio::net::{TcpListener, TcpStream};
 
     use super::{
-        AppState, WorkspaceStore, fingerprint_matches, is_allowed_loopback_host, normalize_host,
-        open_ssh_vnc_tunnel, validated_origin, validated_read_origin,
+        AppState, WorkspaceStore, expand_clipboard_paths, fingerprint_matches,
+        is_allowed_loopback_host, normalize_host, open_ssh_vnc_tunnel, parse_file_uri_list,
+        validated_origin, validated_read_origin,
     };
 
     #[test]
@@ -1204,6 +1796,7 @@ mod tests {
             sessions: Arc::new(tokio::sync::Semaphore::new(1)),
             tunnels: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
             store: WorkspaceStore::open(temp_store_path),
+            clipboard_snapshot: Arc::new(tokio::sync::Mutex::new(None)),
         };
 
         let mut ok_localhost = axum::http::HeaderMap::new();
@@ -1277,6 +1870,45 @@ mod tests {
             reopened.appearance().await,
             Some(serde_json::json!({ "mode": "dark", "style": "terminal" }))
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clipboard_paths_expand_nested_files_and_decode_uris() {
+        let dir = std::env::temp_dir().join(format!(
+            "rdpwebsite-clip-test-{}",
+            rand::random::<u64>()
+        ));
+        let sub = dir.join("docs").join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let root_file = dir.join("hello.txt");
+        let nested_file = sub.join("note.txt");
+        std::fs::write(&root_file, b"hello").unwrap();
+        std::fs::write(&nested_file, b"nested-content").unwrap();
+
+        let (entries, paths, total_bytes, truncated) =
+            expand_clipboard_paths(&[root_file.clone(), dir.join("docs")]);
+        assert!(!truncated);
+        assert_eq!(total_bytes, 19);
+        assert_eq!(entries.len(), 4);
+        assert_eq!(entries[0].name, "hello.txt");
+        assert_eq!(entries[0].path, None);
+        assert!(!entries[0].is_directory);
+        assert_eq!(paths[0].as_deref(), Some(root_file.as_path()));
+        assert_eq!(entries[1].name, "docs");
+        assert!(entries[1].is_directory);
+        assert_eq!(entries[2].name, "sub");
+        assert_eq!(entries[2].path.as_deref(), Some("docs"));
+        assert!(entries[2].is_directory);
+        assert_eq!(entries[3].name, "note.txt");
+        assert_eq!(entries[3].path.as_deref(), Some("docs\\sub"));
+        assert_eq!(paths[3].as_deref(), Some(nested_file.as_path()));
+
+        let decoded = parse_file_uri_list("# comment\nfile:///tmp/my%20file.txt\nfile://localhost/var/a.bin\n");
+        assert_eq!(decoded.len(), 2);
+        assert_eq!(decoded[0], std::path::PathBuf::from("/tmp/my file.txt"));
+        assert_eq!(decoded[1], std::path::PathBuf::from("/var/a.bin"));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 

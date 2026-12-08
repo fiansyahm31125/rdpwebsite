@@ -25,10 +25,10 @@ use tokio::{
 
 const DEFAULT_WEB_MODE_PORT: u16 = 4175;
 const FALLBACK_PORT_SPAN: u16 = 20;
-const GITHUB_REPO: &str = "fiansyahm31125/rdpwebsite";
-const GITHUB_RELEASES_URL: &str = "https://github.com/fiansyahm31125/rdpwebsite/releases";
+const GITHUB_REPO: &str = "fiansyahm31125/rdpwebsite-releases";
+const GITHUB_RELEASES_URL: &str = "https://github.com/fiansyahm31125/rdpwebsite-releases/releases";
 const GITHUB_LATEST_API_URL: &str =
-    "https://api.github.com/repos/fiansyahm31125/rdpwebsite/releases/latest";
+    "https://api.github.com/repos/fiansyahm31125/rdpwebsite-releases/releases/latest";
 
 #[derive(Clone, Serialize)]
 struct WebModeStatus {
@@ -744,7 +744,7 @@ async fn check_app_update(
         Err(tauri_plugin_updater::Error::ReleaseNotFound) => {
             *state.pending.lock().await = None;
             Ok(UpdateCheckResult {
-                status: "private_repo",
+                status: "up_to_date",
                 current_version,
                 version: None,
                 body: None,
@@ -752,7 +752,7 @@ async fn check_app_update(
                 releases_url: GITHUB_RELEASES_URL.to_string(),
                 has_token: false,
                 message: Some(
-                    "Repository GitHub bersifat Private. Masukkan GitHub Token (opsional, izin Contents: Read) untuk pembaruan otomatis, atau buka halaman Releases di browser."
+                    "Belum ada rilis publik yang lebih baru. Silakan cek halaman Releases jika diperlukan."
                         .to_string(),
                 ),
             })
@@ -804,8 +804,13 @@ async fn install_app_update(
     app.restart();
 }
 
-fn main() {
+#[allow(deprecated)]
+fn install_rustls_provider() {
     let _ = rustls::crypto::ring::default_provider().install_default();
+}
+
+fn main() {
+    install_rustls_provider();
     let shared_store = rdpwebsite::WorkspaceStore::open_default();
     let web_mode_manager = WebModeManager::new(shared_store.clone());
 

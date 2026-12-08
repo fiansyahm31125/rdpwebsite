@@ -472,14 +472,35 @@ button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px s
 .session-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 14px; padding: 9px 15px; background: var(--ui-surface); border-bottom: 1px solid var(--ui-border); }
 .session-bar > div > span { display: block; color: var(--ui-muted); font-size: 12px; }
 .session-bar strong { display: inline-flex; align-items: center; gap: 6px; }
-.actions { display: flex; gap: 7px; }
+.actions { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; }
 .session-select { min-block-size: 34px; padding: 5px 9px; border-radius: 8px; color: inherit; background: var(--ui-elevated); border: 1px solid var(--ui-border-strong); font-size: 12px; cursor: pointer; }
 .session-select:hover:not(:disabled) { background: var(--ui-hover); }
 .session-select:disabled { opacity: .45; cursor: default; }
 
-.surface-wrap { position: relative; flex: 1; min-height: 0; display: flex; flex-direction: column; background: #0a0d12; }
+.zoom-control { display: inline-flex; align-items: center; gap: 2px; padding: 2px; border-radius: 8px; background: var(--ui-elevated); border: 1px solid var(--ui-border-strong); }
+.zoom-control.zoomed { border-color: var(--ui-accent); background: color-mix(in srgb, var(--ui-accent) 12%, var(--ui-elevated)); }
+.zoom-btn { min-block-size: 28px; min-inline-size: 28px; padding: 4px 6px; border: 0; border-radius: 6px; background: transparent; color: var(--ui-ink); }
+.zoom-btn:hover:not(:disabled) { background: var(--ui-hover); }
+.zoom-select { min-block-size: 28px; padding: 2px 6px; border: 0; border-radius: 6px; background: transparent; color: var(--ui-ink); font: 600 12px/1 var(--font-mono); cursor: pointer; }
+.zoom-select:hover:not(:disabled) { background: var(--ui-hover); }
+.zoom-select:disabled { opacity: .45; cursor: default; }
+.zoom-reset { color: var(--ui-accent); }
+
+.transfer-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding: 7px 15px; font-size: 12px; background: var(--ui-surface); border-bottom: 1px solid var(--ui-border); color: var(--ui-secondary); }
+.transfer-bar.ready { background: color-mix(in srgb, var(--ui-accent) 10%, var(--ui-surface)); color: var(--ui-ink); }
+.transfer-bar.done { background: color-mix(in srgb, var(--ui-green) 12%, var(--ui-surface)); color: var(--ui-ink); }
+.transfer-bar.error { background: color-mix(in srgb, var(--ui-danger) 12%, var(--ui-surface)); color: var(--ui-danger); }
+.transfer-bar-actions { display: flex; align-items: center; gap: 6px; }
+.transfer-bar-actions button { padding: 4px 9px; font-size: 12px; border-radius: 7px; }
+
+.surface-wrap { position: relative; flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; background: #0a0d12; }
+.surface-wrap.drag-over { outline: 2px dashed var(--ui-accent); outline-offset: -4px; }
+.surface-viewport { flex: 1; min-height: 0; width: 100%; height: 100%; overflow: auto; display: flex; background: #0a0d12; }
 .surface, .vnc-surface { width: 100%; height: 100%; flex: 1; min-height: 0; overflow: hidden; background: #0a0d12; }
 .remote-desktop { display: block; width: 100%; height: 100%; overflow: hidden; }
+.drop-overlay { position: absolute; inset: 0; z-index: 4; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; text-align: center; padding: 24px; background: color-mix(in srgb, var(--ui-canvas) 84%, transparent); backdrop-filter: blur(4px); color: var(--ui-ink); pointer-events: none; }
+.drop-overlay svg { color: var(--ui-accent); }
+.drop-overlay span { color: var(--ui-secondary); font-size: 12.5px; }
 .session-message svg { color: var(--ui-accent); }
 .session-message.overlay { position: absolute; inset: 0; z-index: 2; background: var(--ui-canvas); }
 

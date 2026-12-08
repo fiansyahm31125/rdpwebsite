@@ -132,6 +132,7 @@ jobs:
       contents: write
     env:
       VERSION: ${{ needs.version.outputs.number }}
+      RELEASE_REPO: fiansyahm31125/rdpwebsite-releases
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -142,7 +143,7 @@ jobs:
         run: zip -q -r "rdp-workspace-$VERSION.zip" "version/$VERSION"
       - name: Create updater manifest
         env:
-          REPO: ${{ github.repository }}
+          REPO: ${{ env.RELEASE_REPO }}
         run: |
           python3 - <<'PY'
           import datetime, glob, json, os
@@ -172,10 +173,14 @@ jobs:
           }
           Path("latest.json").write_text(json.dumps(manifest, indent=2))
           PY
-      - name: Publish GitHub Release
+      - name: Publish Public GitHub Release
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.RELEASE_REPO_TOKEN }}
         run: |
+          if [[ -z "${GH_TOKEN}" ]]; then
+            echo "::error::Missing repository secret: RELEASE_REPO_TOKEN"
+            exit 1
+          fi
           gh release create "v$VERSION" \
             "version/$VERSION/rdp-workspace-windows-x64-$VERSION.exe" \
             "version/$VERSION/rdp-workspace-linux-x64-$VERSION.deb" \
@@ -184,7 +189,6 @@ jobs:
             version/$VERSION/update-* \
             latest.json \
             "rdp-workspace-$VERSION.zip" \
-            --repo "$GITHUB_REPOSITORY" \
-            --target "$GITHUB_SHA" \
+            --repo "$RELEASE_REPO" \
             --title "RDP Workspace v$VERSION" \
-            --generate-notes
+            --notes "Rilis otomatis RDP Workspace v$VERSION untuk Windows, Linux, dan macOS."

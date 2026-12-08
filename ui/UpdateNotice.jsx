@@ -1,11 +1,11 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { Channel, invoke, isTauri } from '@tauri-apps/api/core';
 import { getVersion } from '@tauri-apps/api/app';
-import { Download, ExternalLink, KeyRound, RefreshCw, X } from 'lucide-react';
+import { Download, ExternalLink, RefreshCw, X } from 'lucide-react';
 import pkg from '../package.json';
 
-const GITHUB_RELEASES_URL = 'https://github.com/fiansyahm31125/rdpwebsite/releases';
-const GITHUB_RELEASES_API = 'https://api.github.com/repos/fiansyahm31125/rdpwebsite/releases/latest';
+const GITHUB_RELEASES_URL = 'https://github.com/fiansyahm31125/rdpwebsite-releases/releases';
+const GITHUB_RELEASES_API = 'https://api.github.com/repos/fiansyahm31125/rdpwebsite-releases/releases/latest';
 
 function normalizeVersion(raw = '') {
   return String(raw).trim().replace(/^v/i, '');
@@ -22,14 +22,10 @@ async function fetchLatestGitHubRelease() {
   const response = await fetch(GITHUB_RELEASES_API, {
     headers: { Accept: 'application/vnd.github+json' },
   });
-  if (response.status === 404) {
-    return { privateRepo: true };
-  }
   if (!response.ok) return null;
   const data = await response.json();
   if (!data || data.draft) return null;
   return {
-    privateRepo: false,
     version: normalizeVersion(data.tag_name || ''),
     body: data.body || '',
     url: data.html_url || GITHUB_RELEASES_URL,
@@ -40,12 +36,9 @@ async function fetchLatestGitHubRelease() {
 export function UpdateNotice() {
   const desktop = isTauri();
   const [version, setVersion] = useState(() => (desktop ? '' : pkg.version));
-  const [checkState, setCheckState] = useState('idle'); // idle | up_to_date | available | private_repo | auth_error | error
+  const [checkState, setCheckState] = useState('idle'); // idle | up_to_date | available | error
   const [available, setAvailable] = useState(null);
   const [releasesUrl, setReleasesUrl] = useState(GITHUB_RELEASES_URL);
-  const [hasToken, setHasToken] = useState(false);
-  const [showTokenForm, setShowTokenForm] = useState(false);
-  const [tokenInput, setTokenInput] = useState('');
   const [status, setStatus] = useState('');
   const [busy, setBusy] = useState(false);
   const [open, setOpen] = useState(false);
@@ -56,13 +49,7 @@ export function UpdateNotice() {
     try {
       if (!desktop) {
         const latest = await fetchLatestGitHubRelease().catch(() => null);
-        if (latest?.privateRepo) {
-          setAvailable(null);
-          setCheckState('private_repo');
-          setReleasesUrl(GITHUB_RELEASES_URL);
-          setStatus('Repository GitHub bersifat Private. Buka halaman Releases di GitHub atau gunakan aplikasi desktop untuk memeriksa pembaruan.');
-          if (showResult) setOpen(true);
-        } else if (latest && isNewerVersion(latest.version, pkg.version)) {
+        if (latest && isNewerVersion(latest.version, pkg.version)) {
           setAvailable(latest);
           setCheckState('available');
           setReleasesUrl(latest.url || GITHUB_RELEASES_URL);
@@ -80,7 +67,6 @@ export function UpdateNotice() {
 
       const result = await invoke('check_app_update');
       if (result?.currentVersion) setVersion(result.currentVersion);
-      setHasToken(Boolean(result?.hasToken));
       setReleasesUrl(result?.releasesUrl || GITHUB_RELEASES_URL);
 
       if (result?.status === 'available' && result.version) {
@@ -94,21 +80,7 @@ export function UpdateNotice() {
         setCheckState('available');
         setStatus(`RDP Workspace v${normalizeVersion(result.version)} tersedia.`);
         setOpen(true);
-      } else if (result?.status === 'private_repo') {
-        setAvailable(null);
-        setCheckState('private_repo');
-        setStatus(
-          result.message ||
-            'Repository GitHub bersifat Private. Masukkan GitHub Token (opsional, izin Contents: Read) untuk cek pembaruan otomatis, atau buka halaman Releases.',
-        );
-        if (showResult) setOpen(true);
-      } else if (result?.status === 'auth_error') {
-        setAvailable(null);
-        setCheckState('auth_error');
-        setShowTokenForm(true);
-        setStatus(result.message || 'GitHub Token ditolak atau tidak memiliki izin membaca repository.');
-        if (showResult) setOpen(true);
-      } else if (result?.status === 'error') {
+      } else if (result?.status === 'error' || result?.status === 'auth_error') {
         setAvailable(null);
         setCheckState('error');
         setStatus(result.message || 'Gagal memeriksa pembaruan.');
@@ -116,7 +88,7 @@ export function UpdateNotice() {
       } else {
         setAvailable(null);
         setCheckState('up_to_date');
-        setStatus('RDP Workspace sudah versi terbaru.');
+        setStatus(result?.message || 'RDP Workspace sudah versi terbaru.');
         if (showResult) setOpen(true);
       }
     } catch (error) {
@@ -166,37 +138,6 @@ export function UpdateNotice() {
     }
   }, [desktop, available]);
 
-  const saveToken = useCallback(async (event) => {
-    event.preventDefault();
-    if (!desktop || busy) return;
-    setBusy(true);
-    try {
-      const saved = await invoke('set_updater_token', { token: tokenInput });
-      setHasToken(Boolean(saved));
-      setTokenInput('');
-      setShowTokenForm(false);
-      await checkUpdate(true);
-    } catch (error) {
-      setStatus(`Gagal menyimpan GitHub Token: ${String(error?.message || error)}`);
-      setBusy(false);
-    }
-  }, [desktop, busy, tokenInput, checkUpdate]);
-
-  const clearToken = useCallback(async () => {
-    if (!desktop || busy) return;
-    setBusy(true);
-    try {
-      await invoke('set_updater_token', { token: '' });
-      setHasToken(false);
-      setTokenInput('');
-      setShowTokenForm(false);
-      await checkUpdate(true);
-    } catch (error) {
-      setStatus(`Gagal menghapus GitHub Token: ${String(error?.message || error)}`);
-      setBusy(false);
-    }
-  }, [desktop, busy, checkUpdate]);
-
   const openReleases = useCallback(() => {
     if (desktop) {
       invoke('open_releases_page').catch(() => {});
@@ -207,22 +148,12 @@ export function UpdateNotice() {
   const buttonLabel = availableVersion ? `Update v${availableVersion}` : `v${version || '…'}`;
   const badgeText = availableVersion
     ? `v${availableVersion} tersedia`
-    : checkState === 'private_repo'
-      ? 'Repo Private'
-      : checkState === 'auth_error'
-        ? 'Token diperlukan'
-        : checkState === 'error'
-          ? 'Gagal cek'
-          : 'Terbaru';
+    : checkState === 'error'
+      ? 'Gagal cek'
+      : 'Terbaru';
   const badgeClass =
     'update-badge' +
-    (availableVersion
-      ? ' has-update'
-      : checkState === 'private_repo'
-        ? ' muted'
-        : checkState === 'auth_error' || checkState === 'error'
-          ? ' warn'
-          : '');
+    (availableVersion ? ' has-update' : checkState === 'error' ? ' warn' : '');
 
   return (
     <>
@@ -269,31 +200,6 @@ export function UpdateNotice() {
             </div>
           )}
 
-          {desktop && showTokenForm && (
-            <form className="update-token-form" onSubmit={saveToken}>
-              <input
-                type="password"
-                autoComplete="off"
-                placeholder="GitHub Token (izin Contents: Read)"
-                value={tokenInput}
-                onChange={(event) => setTokenInput(event.target.value)}
-              />
-              <div className="update-token-actions">
-                <button type="submit" className="primary" disabled={busy || !tokenInput.trim()}>
-                  Simpan &amp; cek
-                </button>
-                {hasToken && (
-                  <button type="button" className="danger" disabled={busy} onClick={clearToken}>
-                    Hapus token
-                  </button>
-                )}
-                <button type="button" disabled={busy} onClick={() => setShowTokenForm(false)}>
-                  Batal
-                </button>
-              </div>
-            </form>
-          )}
-
           <div className="update-actions">
             <div className="update-actions-left">
               <button
@@ -304,17 +210,6 @@ export function UpdateNotice() {
                 <RefreshCw size={13} className={busy ? 'spin' : ''} />
                 <span>Cek ulang</span>
               </button>
-              {desktop && (checkState === 'private_repo' || checkState === 'auth_error' || hasToken) && !showTokenForm && (
-                <button
-                  type="button"
-                  disabled={busy}
-                  onClick={() => setShowTokenForm(true)}
-                  title="Atur GitHub Personal Access Token untuk cek update repo Private"
-                >
-                  <KeyRound size={13} />
-                  <span>{hasToken ? 'Token' : 'Atur token'}</span>
-                </button>
-              )}
             </div>
 
             <div className="update-actions-right">
@@ -329,7 +224,7 @@ export function UpdateNotice() {
                   <span>{busy ? 'Memperbarui…' : 'Update & restart'}</span>
                 </button>
               )}
-              {(!available?.canInstall) && (
+              {!available?.canInstall && (
                 desktop ? (
                   <button type="button" className="primary" onClick={openReleases}>
                     <ExternalLink size={13} />

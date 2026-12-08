@@ -1,16 +1,38 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { isTauri } from '@tauri-apps/api/core';
-import { ArrowUpRight, Cable, ChevronUp, Expand, Laptop, Monitor, Palette, PanelLeftClose, PanelLeftOpen, Pencil, Plus, Search, Trash2, X } from 'lucide-react';
+import { ArrowUpRight, Cable, ChevronUp, ClipboardCopy, ClipboardPaste, Download, Expand, Laptop, Monitor, Palette, PanelLeftClose, PanelLeftOpen, Paperclip, Pencil, Plus, Search, Trash2, Upload, X } from 'lucide-react';
 import './style.css';
 import { UpdateNotice } from './UpdateNotice';
 import { WebModeControl } from './WebModeControl';
+import { ZoomControl } from './ZoomControl';
+import { DEFAULT_ZOOM, ZOOM_LEVELS, computeZoomedSize, normalizeZoom } from './zoom';
 import { APPEARANCE_KEY, COLOR_MODES, STYLES, applyAppearance, getSystemMode, loadAppearance, resolveEffectiveMode, saveAppearance } from './themes';
 
 const storageKey = 'rdpworkspace.profiles.v1';
 const profilesMigratedKey = 'rdpworkspace.profiles.migrated.v1';
-const defaults = { protocol: 'rdp', name: '', host: '', port: '3389', username: '', domain: '', fingerprint: '', resolution: 'auto', viewOnly: false, useSsh: false, sshPort: '22', sshUsername: '', sshFingerprint: '', savePassword: false, savedPassword: '', savedSshPassword: '' };
+const AUTO_FILE_CLIPBOARD_LIMIT_BYTES = 150 * 1024 * 1024;
+const defaults = { protocol: 'rdp', name: '', host: '', port: '3389', username: '', domain: '', fingerprint: '', resolution: 'auto', zoom: DEFAULT_ZOOM, viewOnly: false, useSsh: false, sshPort: '22', sshUsername: '', sshFingerprint: '', savePassword: false, savedPassword: '', savedSshPassword: '' };
 let remoteModules;
+
+function formatBytes(bytes) {
+  const value = Number(bytes) || 0;
+  if (value < 1024) return `${value} B`;
+  if (value < 1024 * 1024) return `${(value / 1024).toFixed(1)} KB`;
+  if (value < 1024 * 1024 * 1024) return `${(value / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(value / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+function triggerBlobDownload(blob, fileName) {
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = fileName || 'download';
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 10_000);
+}
 
 function gatewayUrl(path) {
   return new URL(path, window.__RDP_GATEWAY__ || location.href);
@@ -110,22 +132,226 @@ function parseDesktopSize(resolution, element) {
   return computeAutoDesktop(element);
 }
 
-function RdpSession({ session, visible, update }) {
+function RdpSession({ session, visible, update, onZoomChange }) {
   const surfaceWrap = useRef(null);
+  const viewportRef = useRef(null);
   const surface = useRef(null);
+  const desktopRef = useRef(null);
   const interaction = useRef(null);
+  const rdpModuleRef = useRef(null);
+  const rdpSessionRef = useRef(null);
+  const fileTransferRef = useRef(null);
   const lastSizeRef = useRef(null);
+  const lastClipSeqRef = useRef('');
+  const pendingAutoPasteRef = useRef(false);
+  const syncInFlightRef = useRef(false);
+  const dragDepthRef = useRef(0);
+  const bannerTimerRef = useRef(null);
   const [scaleMode, setScaleMode] = useState(() => (!session.profile.resolution || session.profile.resolution === 'auto') ? 'auto' : 'fit');
   const scaleModeRef = useRef(scaleMode);
   scaleModeRef.current = scaleMode;
+  const [zoom, setZoom] = useState(() => normalizeZoom(session.profile.zoom));
   const [activeSize, setActiveSize] = useState(null);
   const [status, setStatus] = useState('Menghubungkan');
   const [detail, setDetail] = useState('');
+  const [transferBanner, setTransferBanner] = useState(null);
+  const [remoteFiles, setRemoteFiles] = useState([]);
+  const [hasRemoteClipboard, setHasRemoteClipboard] = useState(false);
+  const [dragOver, setDragOver] = useState(false);
   const live = status === 'Terhubung';
+
+  const showBanner = React.useCallback((next, autoHideMs = 0) => {
+    clearTimeout(bannerTimerRef.current);
+    setTransferBanner(next);
+    if (autoHideMs > 0) {
+      bannerTimerRef.current = setTimeout(() => setTransferBanner(null), autoHideMs);
+    }
+  }, []);
+
+  const handleZoomChange = React.useCallback((nextZoom) => {
+    const normalized = normalizeZoom(nextZoom);
+    setZoom(normalized);
+    onZoomChange?.(session.profile.id, normalized);
+  }, [onZoomChange, session.profile.id]);
+
+  const uploadClipboardSnapshotFiles = React.useCallback(async (snapshot, autoPaste) => {
+    const provider = fileTransferRef.current;
+    if (!provider || !snapshot?.token || !Array.isArray(snapshot.files) || snapshot.files.length === 0) return;
+    const fileEntries = snapshot.files.filter(entry => !entry.isDirectory);
+    showBanner({
+      kind: 'progress',
+      text: `Menyiapkan ${fileEntries.length || snapshot.files.length} file dari clipboard lokal…`,
+    });
+    const dropped = [];
+    for (const entry of snapshot.files) {
+      if (entry.isDirectory) {
+        dropped.push({
+          file: null,
+          name: entry.name,
+          size: 0,
+          lastModified: entry.lastModified || 0,
+          path: entry.path || undefined,
+          isDirectory: true,
+        });
+        continue;
+      }
+      const fileUrl = gatewayUrl('/api/clipboard/file');
+      fileUrl.searchParams.set('token', snapshot.token);
+      fileUrl.searchParams.set('index', String(entry.index));
+      const resp = await fetch(fileUrl, { cache: 'no-store' });
+      if (!resp.ok) {
+        throw new Error((await resp.text()).trim() || `Gagal membaca ${entry.name}`);
+      }
+      const blob = await resp.blob();
+      const file = new File([blob], entry.name, { lastModified: entry.lastModified || Date.now() });
+      dropped.push({
+        file,
+        name: entry.name,
+        size: file.size,
+        lastModified: file.lastModified,
+        path: entry.path || undefined,
+        isDirectory: false,
+      });
+    }
+    pendingAutoPasteRef.current = Boolean(autoPaste);
+    const { completion } = provider.uploadFiles(dropped);
+    completion.catch(() => {});
+    const count = fileEntries.length || dropped.length;
+    showBanner({
+      kind: 'ready',
+      text: `${count} file siap di clipboard RDP — tekan Ctrl+V di Explorer/Desktop RDP.`,
+    });
+  }, [showBanner]);
+
+  const syncLocalClipboard = React.useCallback(async ({ autoPaste = false, manual = false, forceFiles = false } = {}) => {
+    if (!live || syncInFlightRef.current) return;
+    syncInFlightRef.current = true;
+    try {
+      const response = await fetch(gatewayUrl('/api/clipboard/local'), { cache: 'no-store' }).catch(() => null);
+      if (response?.ok) {
+        const data = await response.json();
+        const unchanged = !manual && !forceFiles && data?.sequence && data.sequence === lastClipSeqRef.current;
+        if (unchanged) return;
+        if (data?.sequence) lastClipSeqRef.current = data.sequence;
+
+        if (data?.kind === 'files' && Array.isArray(data.files) && data.files.length > 0) {
+          const fileCount = data.files.filter(item => !item.isDirectory).length || data.files.length;
+          if (!manual && !forceFiles && (data.totalBytes || 0) > AUTO_FILE_CLIPBOARD_LIMIT_BYTES) {
+            showBanner({
+              kind: 'large-files',
+              text: `${fileCount} file di clipboard (${formatBytes(data.totalBytes)}) siap dikirim ke RDP.`,
+              largeSnapshot: data,
+            });
+            return;
+          }
+          await uploadClipboardSnapshotFiles(data, autoPaste);
+          return;
+        }
+
+        if (data?.kind === 'text' && typeof data.text === 'string' && data.text.length > 0) {
+          const liveSession = rdpSessionRef.current;
+          const ClipboardData = rdpModuleRef.current?.Backend?.ClipboardData;
+          if (liveSession && ClipboardData) {
+            const clip = new ClipboardData();
+            clip.addText('text/plain', data.text);
+            await liveSession.onClipboardPaste(clip);
+            if (autoPaste) {
+              setTimeout(() => interaction.current?.ctrlV(), 60);
+            }
+            if (manual) {
+              showBanner({ kind: 'done', text: 'Teks clipboard dikirim ke RDP.' }, 2600);
+            }
+            return;
+          }
+        }
+      }
+
+      if (manual && interaction.current) {
+        await interaction.current.sendClipboardData();
+        if (autoPaste) {
+          setTimeout(() => interaction.current?.ctrlV(), 60);
+        }
+        showBanner({ kind: 'done', text: 'Clipboard browser dikirim ke RDP.' }, 2600);
+      }
+    } catch (error) {
+      if (manual) {
+        showBanner({
+          kind: 'error',
+          text: `Gagal mengirim clipboard: ${String(error?.backtrace?.() || error?.message || error)}`,
+        }, 6000);
+      }
+    } finally {
+      syncInFlightRef.current = false;
+    }
+  }, [live, showBanner, uploadClipboardSnapshotFiles]);
+
+  const pickFilesForRdp = React.useCallback(async () => {
+    const provider = fileTransferRef.current;
+    if (!provider || !live) return;
+    try {
+      const files = await provider.showFilePicker({ multiple: true });
+      if (!files || files.length === 0) return;
+      pendingAutoPasteRef.current = false;
+      const { completion } = provider.uploadFiles(files);
+      completion.catch(() => {});
+      showBanner({
+        kind: 'ready',
+        text: `${files.length} file siap di clipboard RDP — klik folder/Desktop di RDP lalu tekan Ctrl+V.`,
+      });
+    } catch (error) {
+      showBanner({
+        kind: 'error',
+        text: `Gagal menyiapkan file: ${String(error?.message || error)}`,
+      }, 6000);
+    }
+  }, [live, showBanner]);
+
+  const downloadRemoteFiles = React.useCallback(async () => {
+    const provider = fileTransferRef.current;
+    if (!provider || remoteFiles.length === 0) return;
+    const filesToDownload = remoteFiles.filter(file => !file.isDirectory);
+    if (filesToDownload.length === 0) {
+      setRemoteFiles([]);
+      return;
+    }
+    try {
+      for (const file of filesToDownload) {
+        const index = remoteFiles.indexOf(file);
+        showBanner({ kind: 'progress', text: `Mengunduh ${file.name}…` });
+        const { completion } = provider.downloadFile(file, index);
+        const blob = await completion;
+        triggerBlobDownload(blob, file.name);
+      }
+      setRemoteFiles([]);
+      showBanner({
+        kind: 'done',
+        text: `${filesToDownload.length} file berhasil diunduh dari RDP.`,
+      }, 3500);
+    } catch (error) {
+      showBanner({
+        kind: 'error',
+        text: `Gagal mengunduh file dari RDP: ${String(error?.message || error)}`,
+      }, 6000);
+    }
+  }, [remoteFiles, showBanner]);
+
+  const saveRemoteClipboard = React.useCallback(async () => {
+    try {
+      await interaction.current?.saveRemoteClipboardData();
+      setHasRemoteClipboard(false);
+      showBanner({ kind: 'done', text: 'Clipboard RDP disalin ke komputer lokal.' }, 2500);
+    } catch (error) {
+      showBanner({
+        kind: 'error',
+        text: `Gagal menyalin clipboard RDP: ${String(error?.backtrace?.() || error?.message || error)}`,
+      }, 5000);
+    }
+  }, [showBanner]);
 
   useEffect(() => {
     let cancelled = false;
     let desktop;
+    let fileTransfer;
     const show = (next, message = '') => {
       if (cancelled) return;
       setStatus(next);
@@ -153,6 +379,7 @@ function RdpSession({ session, visible, update }) {
           await rdp.init('OFF');
           return {
             Backend: rdp.Backend,
+            RdpFileTransferProvider: rdp.RdpFileTransferProvider,
             colorDepth: rdp.colorDepth,
             desktopScaleFactor: rdp.desktopScaleFactor,
             displayControl: rdp.displayControl,
@@ -160,11 +387,13 @@ function RdpSession({ session, visible, update }) {
         }).catch(error => { remoteModules = undefined; throw error; });
         const rdp = await remoteModules;
         if (cancelled) return;
+        rdpModuleRef.current = rdp;
         desktop = document.createElement('iron-remote-desktop');
         desktop.className = 'remote-desktop';
         desktop.scale = 'fit';
         desktop.flexcenter = 'true';
         desktop.module = rdp.Backend;
+        desktopRef.current = desktop;
         desktop.addEventListener('ready', async ({ detail: event }) => {
           if (cancelled) return;
           const ui = event.irgUserInteraction;
@@ -174,7 +403,68 @@ function RdpSession({ session, visible, update }) {
             const url = new URL('/gateway', window.__RDP_GATEWAY__ || location.href);
             url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
             if (profile.fingerprint) url.searchParams.set('fingerprint', profile.fingerprint);
-            const initial = parseDesktopSize(profile.resolution, surface.current);
+
+            ui.setEnableClipboard(true);
+            ui.setEnableAutoClipboard(true);
+            ui.onClipboardRemoteUpdateCallback(() => {
+              if (!cancelled) setHasRemoteClipboard(true);
+            });
+
+            if (rdp.RdpFileTransferProvider) {
+              fileTransfer = new rdp.RdpFileTransferProvider({ chunkSize: 64 * 1024 });
+              const origSetSession = fileTransfer.setSession.bind(fileTransfer);
+              fileTransfer.setSession = (liveSession) => {
+                rdpSessionRef.current = liveSession;
+                origSetSession(liveSession);
+              };
+              fileTransfer.on('upload-progress', (progress) => {
+                if (cancelled) return;
+                showBanner({
+                  kind: 'progress',
+                  text: `Mengirim ${progress.fileName} (${Math.round(progress.percentage)}%)…`,
+                });
+              });
+              fileTransfer.on('upload-complete', (file) => {
+                if (cancelled) return;
+                showBanner({
+                  kind: 'done',
+                  text: `File selesai dikirim ke RDP: ${file.name}`,
+                }, 3500);
+              });
+              fileTransfer.on('download-progress', (progress) => {
+                if (cancelled) return;
+                showBanner({
+                  kind: 'progress',
+                  text: `Mengunduh ${progress.fileName} (${Math.round(progress.percentage)}%)…`,
+                });
+              });
+              fileTransfer.on('files-available', (files) => {
+                if (!cancelled && Array.isArray(files) && files.length > 0) {
+                  setRemoteFiles(files);
+                }
+              });
+              fileTransfer.on('format-list-response', (accepted) => {
+                if (cancelled) return;
+                if (accepted && pendingAutoPasteRef.current) {
+                  pendingAutoPasteRef.current = false;
+                  setTimeout(() => interaction.current?.ctrlV(), 40);
+                } else if (!accepted && pendingAutoPasteRef.current) {
+                  pendingAutoPasteRef.current = false;
+                }
+              });
+              fileTransfer.on('error', (err) => {
+                if (cancelled) return;
+                pendingAutoPasteRef.current = false;
+                showBanner({
+                  kind: 'error',
+                  text: `Transfer file gagal: ${err?.message || 'Terjadi kesalahan.'}`,
+                }, 6000);
+              });
+              ui.enableFileTransfer(fileTransfer);
+              fileTransferRef.current = fileTransfer;
+            }
+
+            const initial = parseDesktopSize(profile.resolution, viewportRef.current || surface.current);
             lastSizeRef.current = initial;
             if (!cancelled) setActiveSize(initial);
             const builder = ui.configBuilder()
@@ -204,41 +494,134 @@ function RdpSession({ session, visible, update }) {
     connect();
     return () => {
       cancelled = true;
+      clearTimeout(bannerTimerRef.current);
+      fileTransfer?.dispose();
+      fileTransferRef.current = null;
+      rdpSessionRef.current = null;
+      desktopRef.current = null;
       interaction.current?.shutdown();
       interaction.current = null;
       desktop?.remove();
     };
-  }, [session, update]);
+  }, [session, update, showBanner]);
 
   useEffect(() => {
-    if (!live || !visible || !interaction.current || !surface.current) return;
+    if (!live || !visible) return;
+    syncLocalClipboard({ autoPaste: false, manual: false });
+    const onFocusOrVisible = () => {
+      if (document.visibilityState === 'hidden') return;
+      syncLocalClipboard({ autoPaste: false, manual: false });
+    };
+    window.addEventListener('focus', onFocusOrVisible);
+    document.addEventListener('visibilitychange', onFocusOrVisible);
+    return () => {
+      window.removeEventListener('focus', onFocusOrVisible);
+      document.removeEventListener('visibilitychange', onFocusOrVisible);
+    };
+  }, [live, visible, syncLocalClipboard]);
+
+  useEffect(() => {
+    if (!live || !visible || !interaction.current || !surface.current || !viewportRef.current) return;
     let timer = null;
+    let postConnectTimer = null;
     let raf = null;
+
+    const resetShadowSizing = (desktop) => {
+      const shadow = desktop?.shadowRoot;
+      if (!shadow) return;
+      const wrapper = shadow.querySelector('.screen-wrapper');
+      const viewer = shadow.querySelector('.screen-viewer');
+      if (wrapper) {
+        wrapper.style.width = '';
+        wrapper.style.height = '';
+        wrapper.style.overflow = '';
+      }
+      if (viewer) {
+        viewer.style.width = '';
+        viewer.style.height = '';
+        viewer.style.minWidth = '';
+        viewer.style.maxWidth = '';
+        viewer.style.minHeight = '';
+        viewer.style.maxHeight = '';
+      }
+    };
 
     const applyDisplay = () => {
       const ui = interaction.current;
+      const vp = viewportRef.current;
       const el = surface.current;
-      if (!ui || !el) return;
-      if (scaleMode === 'auto') {
-        const next = computeAutoDesktop(el);
-        const prev = lastSizeRef.current;
-        if (!prev || next.width !== prev.width || next.height !== prev.height || next.scaleFactor !== prev.scaleFactor) {
-          lastSizeRef.current = next;
-          setActiveSize(next);
-          try {
-            ui.resize(next.width, next.height, next.scaleFactor);
-          } catch {}
+      const desktop = desktopRef.current;
+      if (!ui || !vp || !el) return;
+
+      if (zoom === DEFAULT_ZOOM) {
+        el.style.width = '';
+        el.style.height = '';
+        el.style.margin = '';
+        el.style.flex = '';
+        resetShadowSizing(desktop);
+        if (scaleMode === 'auto') {
+          const next = computeAutoDesktop(vp);
+          const prev = lastSizeRef.current;
+          if (!prev || next.width !== prev.width || next.height !== prev.height || next.scaleFactor !== prev.scaleFactor) {
+            lastSizeRef.current = next;
+            setActiveSize(next);
+            try {
+              ui.resize(next.width, next.height, next.scaleFactor);
+            } catch {}
+          }
+          ui.setScale(1);
+        } else {
+          ui.setScale(scaleMode === 'real' ? 3 : 1);
         }
-        ui.setScale(1);
-      } else {
-        ui.setScale(scaleMode === 'real' ? 3 : 1);
+        return;
+      }
+
+      const vpW = vp.clientWidth;
+      const vpH = vp.clientHeight;
+      if (vpW <= 0 || vpH <= 0) return;
+
+      const canvas = desktop?.shadowRoot?.querySelector('canvas');
+      const fbW = canvas?.width || lastSizeRef.current?.width || vpW;
+      const fbH = canvas?.height || lastSizeRef.current?.height || vpH;
+      const target = computeZoomedSize({
+        viewportWidth: vpW,
+        viewportHeight: vpH,
+        contentWidth: fbW,
+        contentHeight: fbH,
+        scaleMode,
+        zoom,
+      });
+
+      el.style.width = `${target.width}px`;
+      el.style.height = `${target.height}px`;
+      el.style.margin = 'auto';
+      el.style.flex = 'none';
+
+      const shadow = desktop?.shadowRoot;
+      if (shadow) {
+        const wrapper = shadow.querySelector('.screen-wrapper');
+        const viewer = shadow.querySelector('.screen-viewer');
+        if (wrapper) {
+          wrapper.style.width = `${target.width}px`;
+          wrapper.style.height = `${target.height}px`;
+          wrapper.style.overflow = 'visible';
+        }
+        if (viewer) {
+          viewer.style.width = `${target.width}px`;
+          viewer.style.height = `${target.height}px`;
+          viewer.style.minWidth = `${target.width}px`;
+          viewer.style.maxWidth = `${target.width}px`;
+          viewer.style.minHeight = `${target.height}px`;
+          viewer.style.maxHeight = `${target.height}px`;
+        }
       }
     };
 
     applyDisplay();
+    postConnectTimer = setTimeout(applyDisplay, 220);
 
     const scheduleResize = () => {
-      if (scaleMode === 'auto') {
+      if (zoom === DEFAULT_ZOOM && scaleMode === 'auto') {
         clearTimeout(timer);
         timer = setTimeout(applyDisplay, 220);
       } else {
@@ -248,21 +631,82 @@ function RdpSession({ session, visible, update }) {
     };
 
     const observer = new ResizeObserver(scheduleResize);
-    observer.observe(surface.current);
+    observer.observe(viewportRef.current);
+    window.addEventListener('resize', scheduleResize);
     document.addEventListener('fullscreenchange', scheduleResize);
     return () => {
       clearTimeout(timer);
+      clearTimeout(postConnectTimer);
       cancelAnimationFrame(raf);
       observer.disconnect();
+      window.removeEventListener('resize', scheduleResize);
       document.removeEventListener('fullscreenchange', scheduleResize);
     };
-  }, [live, visible, scaleMode]);
+  }, [live, visible, scaleMode, zoom, activeSize]);
+
+  const handleDragEnter = (event) => {
+    if (!live || !fileTransferRef.current) return;
+    if (event.dataTransfer?.types && !Array.from(event.dataTransfer.types).includes('Files')) return;
+    event.preventDefault();
+    dragDepthRef.current += 1;
+    setDragOver(true);
+  };
+
+  const handleDragOver = (event) => {
+    if (!live || !fileTransferRef.current) return;
+    fileTransferRef.current.handleDragOver(event);
+  };
+
+  const handleDragLeave = () => {
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+    if (dragDepthRef.current === 0) setDragOver(false);
+  };
+
+  const handleDrop = async (event) => {
+    dragDepthRef.current = 0;
+    setDragOver(false);
+    const provider = fileTransferRef.current;
+    if (!live || !provider) return;
+    event.preventDefault();
+    try {
+      const dropped = await provider.handleDrop(event);
+      if (!dropped || dropped.length === 0) return;
+      pendingAutoPasteRef.current = false;
+      const { completion } = provider.uploadFiles(dropped);
+      completion.catch(() => {});
+      const fileCount = dropped.filter(item => !item.isDirectory).length || dropped.length;
+      showBanner({
+        kind: 'ready',
+        text: `${fileCount} file siap di clipboard RDP — tekan Ctrl+V di Explorer/Desktop RDP.`,
+      });
+    } catch (error) {
+      showBanner({
+        kind: 'error',
+        text: `Gagal menerima file drag-and-drop: ${String(error?.message || error)}`,
+      }, 6000);
+    }
+  };
+
+  const handleBrowserPaste = async (event) => {
+    if (!live) return;
+    const files = Array.from(event.clipboardData?.files || []);
+    if (files.length > 0 && fileTransferRef.current) {
+      event.preventDefault();
+      pendingAutoPasteRef.current = true;
+      const { completion } = fileTransferRef.current.uploadFiles(files);
+      completion.catch(() => {});
+      showBanner({
+        kind: 'ready',
+        text: `${files.length} file disalin ke clipboard RDP — menempel…`,
+      });
+    }
+  };
 
   return <section className="session" hidden={!visible}>
     <div className="session-bar">
       <div>
         <strong>{session.profile.name} <span className="proto-badge rdp">RDP</span></strong>
-        <span>{destination(session.profile)}{activeSize ? ` · ${activeSize.width}×${activeSize.height}${activeSize.scaleFactor > 100 ? ` (${activeSize.scaleFactor}%)` : ''} · 32-bit` : ''}</span>
+        <span>{destination(session.profile)}{activeSize ? ` · ${activeSize.width}×${activeSize.height}${activeSize.scaleFactor > 100 ? ` (${activeSize.scaleFactor}%)` : ''} · 32-bit` : ''}{zoom !== DEFAULT_ZOOM ? ` · Zoom ${zoom}%` : ''}</span>
       </div>
       <div className="actions">
         <select className="session-select" aria-label="Mode tampilan RDP" disabled={!live} value={scaleMode} onChange={event => setScaleMode(event.target.value)}>
@@ -270,27 +714,97 @@ function RdpSession({ session, visible, update }) {
           <option value="fit">Fit</option>
           <option value="real">1:1 Asli</option>
         </select>
+        <ZoomControl zoom={zoom} onChange={handleZoomChange} disabled={!live}/>
+        <button type="button" disabled={!live} onClick={() => syncLocalClipboard({ autoPaste: true, manual: true })} title="Kirim teks atau file dari clipboard komputer ini ke RDP lalu tempel (Ctrl+V)">
+          <ClipboardPaste size={15}/> <span>Paste</span>
+        </button>
+        <button type="button" disabled={!live} onClick={pickFilesForRdp} title="Pilih file dari komputer ini untuk disalin ke clipboard RDP (bisa juga drag & drop ke layar RDP)">
+          <Paperclip size={15}/> <span>File</span>
+        </button>
+        {hasRemoteClipboard && (
+          <button type="button" disabled={!live} onClick={saveRemoteClipboard} title="Simpan clipboard yang disalin dari RDP ke komputer lokal">
+            <ClipboardCopy size={15}/> <span>Salin RDP</span>
+          </button>
+        )}
         <button type="button" disabled={!live} onClick={() => interaction.current?.ctrlAltDel()}>Ctrl + Alt + Del</button>
         <button type="button" disabled={!live} onClick={() => surfaceWrap.current.requestFullscreen().catch(error => setDetail(error.message))} aria-label="Layar penuh" title="Layar penuh"><Expand size={16}/></button>
       </div>
     </div>
-    <div className="surface-wrap" ref={surfaceWrap}>
-      <div className="surface" ref={surface}></div>
+    {transferBanner && (
+      <div className={'transfer-bar ' + transferBanner.kind} role="status">
+        <span>{transferBanner.text}</span>
+        <div className="transfer-bar-actions">
+          {transferBanner.kind === 'ready' && (
+            <button type="button" className="primary" onClick={() => interaction.current?.ctrlV()}>
+              <ClipboardPaste size={13}/> Tempel (Ctrl+V)
+            </button>
+          )}
+          {transferBanner.kind === 'large-files' && transferBanner.largeSnapshot && (
+            <button type="button" className="primary" onClick={() => uploadClipboardSnapshotFiles(transferBanner.largeSnapshot, false).catch(err => showBanner({ kind: 'error', text: String(err?.message || err) }, 6000))}>
+              <Upload size={13}/> Kirim ke RDP
+            </button>
+          )}
+          <button type="button" className="icon-btn" aria-label="Tutup notifikasi transfer" onClick={() => setTransferBanner(null)}>
+            <X size={14}/>
+          </button>
+        </div>
+      </div>
+    )}
+    {remoteFiles.length > 0 && (
+      <div className="transfer-bar ready" role="status">
+        <span>{remoteFiles.filter(f => !f.isDirectory).length || remoteFiles.length} file disalin dari RDP siap diunduh.</span>
+        <div className="transfer-bar-actions">
+          <button type="button" className="primary" onClick={downloadRemoteFiles}>
+            <Download size={13}/> Unduh ke PC
+          </button>
+          <button type="button" className="icon-btn" aria-label="Tutup notifikasi file RDP" onClick={() => setRemoteFiles([])}>
+            <X size={14}/>
+          </button>
+        </div>
+      </div>
+    )}
+    <div
+      className={'surface-wrap' + (dragOver ? ' drag-over' : '')}
+      ref={surfaceWrap}
+      onDragEnter={handleDragEnter}
+      onDragOver={handleDragOver}
+      onDragLeave={handleDragLeave}
+      onDrop={handleDrop}
+      onPaste={handleBrowserPaste}
+    >
+      <div className="surface-viewport" ref={viewportRef}>
+        <div className="surface" ref={surface}></div>
+      </div>
+      {dragOver && (
+        <div className="drop-overlay" aria-hidden="true">
+          <Upload size={34}/>
+          <strong>Lepaskan file atau folder untuk dikirim ke RDP</strong>
+          <span>Setelah terkirim ke clipboard RDP, tekan Ctrl+V di Explorer atau Desktop RDP.</span>
+        </div>
+      )}
       {!live && <div className="session-message overlay"><Cable size={28}/><h2>{status}</h2><p>{detail || 'Menunggu desktop RDP.'}</p></div>}
     </div>
     {live && detail && <p className="form-error">{detail}</p>}
   </section>;
 }
 
-function VncSession({ session, visible, update }) {
+function VncSession({ session, visible, update, onZoomChange }) {
   const surfaceWrap = useRef(null);
+  const viewportRef = useRef(null);
   const surface = useRef(null);
   const rfbRef = useRef(null);
   const [status, setStatus] = useState('Menghubungkan');
   const [detail, setDetail] = useState('');
   const [desktopName, setDesktopName] = useState('');
   const [scaleMode, setScaleMode] = useState('fit');
+  const [zoom, setZoom] = useState(() => normalizeZoom(session.profile.zoom));
   const live = status === 'Terhubung';
+
+  const handleZoomChange = React.useCallback((nextZoom) => {
+    const normalized = normalizeZoom(nextZoom);
+    setZoom(normalized);
+    onZoomChange?.(session.profile.id, normalized);
+  }, [onZoomChange, session.profile.id]);
 
   useEffect(() => {
     if (visible && live) {
@@ -299,10 +813,76 @@ function VncSession({ session, visible, update }) {
   }, [visible, live]);
 
   useEffect(() => {
-    if (!live || !rfbRef.current) return;
-    rfbRef.current.scaleViewport = scaleMode === 'fit';
-    rfbRef.current.clipViewport = scaleMode === 'real';
-  }, [scaleMode, live]);
+    if (!live || !visible || !rfbRef.current || !viewportRef.current || !surface.current) return;
+    let raf = null;
+
+    const applyVncLayout = () => {
+      const rfb = rfbRef.current;
+      const vp = viewportRef.current;
+      const el = surface.current;
+      if (!rfb || !vp || !el) return;
+
+      if (zoom === DEFAULT_ZOOM && scaleMode === 'fit') {
+        el.style.width = '';
+        el.style.height = '';
+        el.style.margin = '';
+        el.style.flex = '';
+        rfb.clipViewport = false;
+        rfb.resizeSession = true;
+        rfb.scaleViewport = true;
+        return;
+      }
+
+      const vpW = vp.clientWidth;
+      const vpH = vp.clientHeight;
+      if (vpW <= 0 || vpH <= 0) return;
+
+      const canvas = el.querySelector('canvas');
+      const fbW = canvas?.width || 0;
+      const fbH = canvas?.height || 0;
+      const target = computeZoomedSize({
+        viewportWidth: vpW,
+        viewportHeight: vpH,
+        contentWidth: fbW,
+        contentHeight: fbH,
+        scaleMode,
+        zoom,
+      });
+
+      rfb.resizeSession = false;
+      rfb.clipViewport = false;
+      el.style.width = `${target.width}px`;
+      el.style.height = `${target.height}px`;
+      el.style.margin = 'auto';
+      el.style.flex = 'none';
+      rfb.scaleViewport = true;
+    };
+
+    const scheduleLayout = () => {
+      cancelAnimationFrame(raf);
+      raf = requestAnimationFrame(applyVncLayout);
+    };
+
+    applyVncLayout();
+
+    const resizeObserver = new ResizeObserver(scheduleLayout);
+    resizeObserver.observe(viewportRef.current);
+
+    const mutationObserver = new MutationObserver(scheduleLayout);
+    mutationObserver.observe(surface.current, {
+      subtree: true,
+      attributes: true,
+      attributeFilter: ['width', 'height'],
+    });
+    document.addEventListener('fullscreenchange', scheduleLayout);
+
+    return () => {
+      cancelAnimationFrame(raf);
+      resizeObserver.disconnect();
+      mutationObserver.disconnect();
+      document.removeEventListener('fullscreenchange', scheduleLayout);
+    };
+  }, [live, visible, scaleMode, zoom, desktopName]);
 
   useEffect(() => {
     let cancelled = false;
@@ -369,7 +949,7 @@ function VncSession({ session, visible, update }) {
         });
         rfbRef.current = rfb;
         rfb.scaleViewport = true;
-        rfb.resizeSession = true;
+        rfb.resizeSession = normalizeZoom(profile.zoom) === DEFAULT_ZOOM;
         rfb.qualityLevel = 9;
         rfb.compressionLevel = 1;
         rfb.viewOnly = Boolean(profile.viewOnly);
@@ -440,30 +1020,33 @@ function VncSession({ session, visible, update }) {
     <div className="session-bar">
       <div>
         <strong>{session.profile.name} <span className="proto-badge vnc">{session.profile.useSsh ? 'VNC+SSH' : 'VNC'}</span></strong>
-        <span>{session.profile.useSsh ? `${session.profile.sshUsername}@${session.profile.host}:${session.profile.sshPort || 22} → :${session.profile.port}` : destination(session.profile)}{desktopName ? ' · ' + desktopName : ''}{session.profile.viewOnly ? ' · View-only' : ''}</span>
+        <span>{session.profile.useSsh ? `${session.profile.sshUsername}@${session.profile.host}:${session.profile.sshPort || 22} → :${session.profile.port}` : destination(session.profile)}{desktopName ? ' · ' + desktopName : ''}{session.profile.viewOnly ? ' · View-only' : ''}{zoom !== DEFAULT_ZOOM ? ` · Zoom ${zoom}%` : ''}</span>
       </div>
       <div className="actions">
         <select className="session-select" aria-label="Mode tampilan VNC" disabled={!live} value={scaleMode} onChange={event => setScaleMode(event.target.value)}>
           <option value="fit">Auto Fit</option>
           <option value="real">1:1 Asli</option>
         </select>
+        <ZoomControl zoom={zoom} onChange={handleZoomChange} disabled={!live}/>
         <button type="button" disabled={!live || session.profile.viewOnly} onClick={() => rfbRef.current?.sendCtrlAltDel()}>Ctrl + Alt + Del</button>
         <button type="button" disabled={!live} onClick={() => surfaceWrap.current.requestFullscreen().catch(error => setDetail(error.message))} aria-label="Layar penuh" title="Layar penuh"><Expand size={16}/></button>
       </div>
     </div>
     <div className="surface-wrap" ref={surfaceWrap}>
-      <div className="vnc-surface" ref={surface}></div>
+      <div className="surface-viewport" ref={viewportRef}>
+        <div className="vnc-surface" ref={surface}></div>
+      </div>
       {!live && <div className="session-message overlay"><Cable size={28}/><h2>{status}</h2><p>{detail || 'Menunggu desktop VNC.'}</p></div>}
     </div>
     {live && detail && <p className="form-error">{detail}</p>}
   </section>;
 }
 
-function RemoteSession({ session, visible, update }) {
+function RemoteSession({ session, visible, update, onZoomChange }) {
   if (protocolOf(session.profile) === 'vnc') {
-    return <VncSession session={session} visible={visible} update={update}/>;
+    return <VncSession session={session} visible={visible} update={update} onZoomChange={onZoomChange}/>;
   }
-  return <RdpSession session={session} visible={visible} update={update}/>;
+  return <RdpSession session={session} visible={visible} update={update} onZoomChange={onZoomChange}/>;
 }
 
 function Dialog({ title, subtitle, children, close }) {
@@ -588,6 +1171,7 @@ function ProfileForm({ profile, save, remove, close }) {
         username,
         domain: isVnc ? '' : form.domain.trim(),
         fingerprint: isVnc ? '' : form.fingerprint.replace(/[: ]/g, '').toLowerCase(),
+        zoom: normalizeZoom(form.zoom),
         resolutionPinned: true,
         viewOnly: isVnc ? Boolean(form.viewOnly) : false,
         useSsh: isVnc ? Boolean(form.useSsh) : false,
@@ -644,6 +1228,13 @@ function ProfileForm({ profile, save, remove, close }) {
           </div>}
         </div>
       </>}
+      <label>Zoom tampilan awal
+        <select value={normalizeZoom(form.zoom)} onChange={event => setForm(previous => ({ ...previous, zoom: normalizeZoom(event.target.value) }))}>
+          {ZOOM_LEVELS.map(step => (
+            <option key={step} value={step}>{step === DEFAULT_ZOOM ? '100% (Normal)' : `${step}%`}</option>
+          ))}
+        </select>
+      </label>
       <label className="checkbox-field">
         <input type="checkbox" checked={Boolean(form.savePassword)} onChange={event => {
           const checked = event.target.checked;
@@ -824,6 +1415,27 @@ function App() {
     setDialog(null);
   }
 
+  const saveProfileZoom = React.useCallback((profileId, nextZoom) => {
+    if (!profileId) return;
+    const normalized = normalizeZoom(nextZoom);
+    setProfiles((current) => {
+      let changed = false;
+      const next = current.map((item) => {
+        if (item.id === profileId && normalizeZoom(item.zoom) !== normalized) {
+          changed = true;
+          return { ...item, zoom: normalized };
+        }
+        return item;
+      });
+      if (!changed) return current;
+      saveRevisionRef.current += 1;
+      writeProfilesCache(next);
+      try { localStorage.setItem(profilesMigratedKey, '1'); } catch {}
+      saveSharedProfiles(next).catch(() => {});
+      return next;
+    });
+  }, []);
+
   function start(profile, password, sshPassword = '', remember = false) {
     let activeProfile = profile;
     const shouldUpdateSaved = remember || profile.savePassword || profile.savedPassword || profile.savedSshPassword;
@@ -899,7 +1511,7 @@ function App() {
         <p>{profiles.length ? 'Pilih koneksi di sidebar untuk membuka sesi RDP atau VNC.' : 'Tambahkan koneksi RDP atau VNC untuk membuka desktop dari aplikasi ini.'}</p>
         <button className="primary" onClick={() => setDialog({ type: 'profile' })}><Plus size={17}/> Koneksi baru</button>
       </div>}
-      {sessions.map(session => <RemoteSession key={session.id} session={session} visible={selected === session.id} update={update}/>)}
+      {sessions.map(session => <RemoteSession key={session.id} session={session} visible={selected === session.id} update={update} onZoomChange={saveProfileZoom}/>)}
     </main>
     {dialog?.type === 'profile' && <ProfileForm profile={dialog.profile} close={() => setDialog(null)} remove={() => persist(profiles.filter(profile => profile.id !== dialog.profile.id))} save={profile => persist(dialog.profile ? profiles.map(previous => previous.id === profile.id ? profile : previous) : [...profiles, profile])}/>}
     {dialog?.type === 'connect' && <ConnectForm profile={dialog.profile} start={start} close={() => setDialog(null)}/>}
