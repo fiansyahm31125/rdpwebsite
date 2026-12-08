@@ -1,7 +1,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::{
+    collections::HashMap,
     net::{SocketAddr, TcpListener},
+    path::PathBuf,
+    sync::Arc,
     time::Duration,
 };
 
@@ -12,8 +15,9 @@ use axum::{
     middleware::{self, Next},
     response::{IntoResponse, Response},
 };
-use serde::Serialize;
-use tauri::{AppHandle, Manager, RunEvent, WebviewUrl, WebviewWindowBuilder};
+use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, Manager, RunEvent, WebviewUrl, WebviewWindowBuilder, ipc::Channel};
+use tauri_plugin_updater::{Update, UpdaterExt};
 use tokio::{
     sync::{Mutex, watch},
     task::JoinHandle,
@@ -21,6 +25,10 @@ use tokio::{
 
 const DEFAULT_WEB_MODE_PORT: u16 = 4175;
 const FALLBACK_PORT_SPAN: u16 = 20;
+const GITHUB_REPO: &str = "fiansyahm31125/rdpwebsite";
+const GITHUB_RELEASES_URL: &str = "https://github.com/fiansyahm31125/rdpwebsite/releases";
+const GITHUB_LATEST_API_URL: &str =
+    "https://api.github.com/repos/fiansyahm31125/rdpwebsite/releases/latest";
 
 #[derive(Clone, Serialize)]
 struct WebModeStatus {
@@ -56,12 +64,19 @@ struct RunningWebMode {
     tasks: Vec<JoinHandle<()>>,
 }
 
-#[derive(Default)]
 struct WebModeManager {
+    store: Arc<rdpwebsite::WorkspaceStore>,
     running: Mutex<Option<RunningWebMode>>,
 }
 
 impl WebModeManager {
+    fn new(store: Arc<rdpwebsite::WorkspaceStore>) -> Self {
+        Self {
+            store,
+            running: Mutex::new(None),
+        }
+    }
+
     async fn status(&self) -> WebModeStatus {
         let guard = self.running.lock().await;
         match guard.as_ref() {
@@ -96,7 +111,7 @@ impl WebModeManager {
                 app: app.clone(),
                 port,
             });
-        let router = rdpwebsite::gateway_router(address, Vec::new())
+        let router = rdpwebsite::gateway_router_with_store(address, Vec::new(), self.store.clone())
             .fallback_service(asset_router)
             .layer(middleware::from_fn(require_loopback_peer));
 
@@ -157,6 +172,323 @@ impl WebModeManager {
             }
         }
         WebModeStatus::inactive()
+    }
+}
+
+#[derive(Default)]
+struct UpdaterState {
+    pending: Mutex<Option<Update>>,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateCheckResult {
+    status: &'static str,
+    current_version: String,
+    version: Option<String>,
+    body: Option<String>,
+    date: Option<String>,
+    releases_url: String,
+    has_token: bool,
+    message: Option<String>,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(tag = "event", content = "data")]
+enum UpdateDownloadEvent {
+    Started {
+        #[serde(rename = "contentLength")]
+        content_length: Option<u64>,
+    },
+    Progress {
+        #[serde(rename = "chunkLength")]
+        chunk_length: usize,
+    },
+    Finished,
+}
+
+#[derive(Deserialize)]
+struct GithubRelease {
+    #[serde(default)]
+    draft: bool,
+    #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
+    published_at: Option<String>,
+    #[serde(default)]
+    html_url: Option<String>,
+    #[serde(default)]
+    assets: Vec<GithubAsset>,
+}
+
+#[derive(Deserialize)]
+struct GithubAsset {
+    name: String,
+    url: String,
+}
+
+fn updater_token_path() -> PathBuf {
+    rdpwebsite::default_data_dir().join("updater-token.txt")
+}
+
+fn read_updater_token() -> Option<String> {
+    if let Ok(env_token) = std::env::var("RDPWEBSITE_GITHUB_TOKEN") {
+        let trimmed = env_token.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    let raw = std::fs::read_to_string(updater_token_path()).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn write_updater_token(token: &str) -> Result<bool, String> {
+    let trimmed = token.trim();
+    let path = updater_token_path();
+    if trimmed.is_empty() {
+        let _ = std::fs::remove_file(&path);
+        return Ok(false);
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|error| format!("Gagal membuat folder konfigurasi: {error}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+    std::fs::write(&path, trimmed)
+        .map_err(|error| format!("Gagal menyimpan GitHub Token: {error}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(true)
+}
+
+fn github_client() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .user_agent("rdp-workspace-updater")
+        .timeout(Duration::from_secs(20))
+        .build()
+        .map_err(|error| format!("Gagal menginisialisasi HTTP client: {error}"))
+}
+
+fn normalize_asset_lookup_key(name: &str) -> String {
+    name.trim().replace(' ', ".").to_ascii_lowercase()
+}
+
+fn rewrite_manifest_urls_for_github_api(
+    manifest: &mut serde_json::Value,
+    assets: &[GithubAsset],
+    release_body: Option<&str>,
+    published_at: Option<&str>,
+) {
+    let mut exact_map: HashMap<String, &str> = HashMap::new();
+    let mut normalized_map: HashMap<String, &str> = HashMap::new();
+    for asset in assets {
+        exact_map.insert(asset.name.clone(), asset.url.as_str());
+        normalized_map.insert(normalize_asset_lookup_key(&asset.name), asset.url.as_str());
+    }
+
+    if let Some(platforms) = manifest
+        .get_mut("platforms")
+        .and_then(|value| value.as_object_mut())
+    {
+        for entry in platforms.values_mut() {
+            let Some(raw_url) = entry.get("url").and_then(|value| value.as_str()) else {
+                continue;
+            };
+            let file_name = raw_url.rsplit('/').next().unwrap_or("");
+            let decoded_name = file_name.replace("%20", " ");
+            let matched = exact_map
+                .get(file_name)
+                .or_else(|| exact_map.get(&decoded_name))
+                .or_else(|| normalized_map.get(&normalize_asset_lookup_key(&decoded_name)));
+            if let Some(api_url) = matched {
+                entry["url"] = serde_json::Value::String((*api_url).to_string());
+            }
+        }
+    }
+
+    if manifest.get("notes").is_none()
+        && let Some(body) = release_body
+        && !body.trim().is_empty()
+    {
+        manifest["notes"] = serde_json::Value::String(body.to_string());
+    }
+    if manifest.get("pub_date").is_none()
+        && let Some(date) = published_at
+        && !date.trim().is_empty()
+    {
+        manifest["pub_date"] = serde_json::Value::String(date.to_string());
+    }
+}
+
+async fn check_update_with_github_token(
+    app: &AppHandle,
+    token: &str,
+    current_version: &str,
+) -> Result<(Option<Update>, UpdateCheckResult), String> {
+    let client = github_client()?;
+    let release_resp = client
+        .get(GITHUB_LATEST_API_URL)
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(header::ACCEPT, "application/vnd.github+json")
+        .send()
+        .await
+        .map_err(|error| format!("Tidak dapat menghubungi GitHub: {error}"))?;
+
+    if release_resp.status() == reqwest::StatusCode::UNAUTHORIZED
+        || release_resp.status() == reqwest::StatusCode::FORBIDDEN
+    {
+        return Ok((
+            None,
+            UpdateCheckResult {
+                status: "auth_error",
+                current_version: current_version.to_string(),
+                version: None,
+                body: None,
+                date: None,
+                releases_url: GITHUB_RELEASES_URL.to_string(),
+                has_token: true,
+                message: Some(
+                    "GitHub Token ditolak atau tidak memiliki izin membaca repository ini."
+                        .to_string(),
+                ),
+            },
+        ));
+    }
+
+    if release_resp.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok((
+            None,
+            UpdateCheckResult {
+                status: "auth_error",
+                current_version: current_version.to_string(),
+                version: None,
+                body: None,
+                date: None,
+                releases_url: GITHUB_RELEASES_URL.to_string(),
+                has_token: true,
+                message: Some(format!(
+                    "Release tidak ditemukan untuk {GITHUB_REPO}. Pastikan token memiliki izin Contents: Read."
+                )),
+            },
+        ));
+    }
+
+    if !release_resp.status().is_success() {
+        return Err(format!(
+            "GitHub API mengembalikan status HTTP {}.",
+            release_resp.status()
+        ));
+    }
+
+    let release: GithubRelease = release_resp
+        .json()
+        .await
+        .map_err(|error| format!("Gagal membaca metadata rilis GitHub: {error}"))?;
+
+    let releases_url = release
+        .html_url
+        .clone()
+        .unwrap_or_else(|| GITHUB_RELEASES_URL.to_string());
+
+    if release.draft {
+        return Ok((
+            None,
+            UpdateCheckResult {
+                status: "up_to_date",
+                current_version: current_version.to_string(),
+                version: None,
+                body: None,
+                date: None,
+                releases_url,
+                has_token: true,
+                message: None,
+            },
+        ));
+    }
+
+    let Some(latest_asset) = release.assets.iter().find(|asset| asset.name == "latest.json") else {
+        return Err("File manifest latest.json tidak ditemukan pada rilis terbaru.".to_string());
+    };
+
+    let manifest_resp = client
+        .get(&latest_asset.url)
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(header::ACCEPT, "application/octet-stream")
+        .send()
+        .await
+        .map_err(|error| format!("Gagal mengunduh latest.json: {error}"))?;
+
+    if !manifest_resp.status().is_success() {
+        return Err(format!(
+            "Gagal mengunduh latest.json (HTTP {}).",
+            manifest_resp.status()
+        ));
+    }
+
+    let mut manifest: serde_json::Value = manifest_resp
+        .json()
+        .await
+        .map_err(|error| format!("Format latest.json tidak valid: {error}"))?;
+
+    rewrite_manifest_urls_for_github_api(
+        &mut manifest,
+        &release.assets,
+        release.body.as_deref(),
+        release.published_at.as_deref(),
+    );
+
+    let updater = app
+        .updater_builder()
+        .header("Authorization", format!("Bearer {token}"))
+        .map_err(|error| format!("Header token tidak valid: {error}"))?
+        .build()
+        .map_err(|error| format!("Gagal menyiapkan updater: {error}"))?;
+
+    let update = updater
+        .restore_update(manifest)
+        .map_err(|error| format!("Gagal memverifikasi manifest rilis: {error}"))?;
+
+    if let Some(update) = update {
+        let result = UpdateCheckResult {
+            status: "available",
+            current_version: current_version.to_string(),
+            version: Some(update.version.clone()),
+            body: update.body.clone().or(release.body),
+            date: update
+                .date
+                .map(|date| date.to_string())
+                .or(release.published_at),
+            releases_url,
+            has_token: true,
+            message: None,
+        };
+        Ok((Some(update), result))
+    } else {
+        Ok((
+            None,
+            UpdateCheckResult {
+                status: "up_to_date",
+                current_version: current_version.to_string(),
+                version: None,
+                body: None,
+                date: None,
+                releases_url,
+                has_token: true,
+                message: None,
+            },
+        ))
     }
 }
 
@@ -346,17 +678,152 @@ async fn open_web_mode_url(state: tauri::State<'_, WebModeManager>) -> Result<()
     open_url_in_browser(&url)
 }
 
+#[tauri::command]
+async fn open_releases_page() -> Result<(), String> {
+    open_url_in_browser(GITHUB_RELEASES_URL)
+}
+
+#[tauri::command]
+async fn set_updater_token(
+    state: tauri::State<'_, UpdaterState>,
+    token: String,
+) -> Result<bool, String> {
+    let has_token = write_updater_token(&token)?;
+    *state.pending.lock().await = None;
+    Ok(has_token)
+}
+
+#[tauri::command]
+async fn check_app_update(
+    app: AppHandle,
+    state: tauri::State<'_, UpdaterState>,
+) -> Result<UpdateCheckResult, String> {
+    let current_version = app.package_info().version.to_string();
+    let token = read_updater_token();
+
+    if let Some(token) = token {
+        let (pending, result) =
+            check_update_with_github_token(&app, &token, &current_version).await?;
+        *state.pending.lock().await = pending;
+        return Ok(result);
+    }
+
+    let updater = app
+        .updater_builder()
+        .build()
+        .map_err(|error| format!("Gagal menyiapkan updater: {error}"))?;
+
+    match updater.check().await {
+        Ok(Some(update)) => {
+            let result = UpdateCheckResult {
+                status: "available",
+                current_version,
+                version: Some(update.version.clone()),
+                body: update.body.clone(),
+                date: update.date.map(|date| date.to_string()),
+                releases_url: GITHUB_RELEASES_URL.to_string(),
+                has_token: false,
+                message: None,
+            };
+            *state.pending.lock().await = Some(update);
+            Ok(result)
+        }
+        Ok(None) => {
+            *state.pending.lock().await = None;
+            Ok(UpdateCheckResult {
+                status: "up_to_date",
+                current_version,
+                version: None,
+                body: None,
+                date: None,
+                releases_url: GITHUB_RELEASES_URL.to_string(),
+                has_token: false,
+                message: None,
+            })
+        }
+        Err(tauri_plugin_updater::Error::ReleaseNotFound) => {
+            *state.pending.lock().await = None;
+            Ok(UpdateCheckResult {
+                status: "private_repo",
+                current_version,
+                version: None,
+                body: None,
+                date: None,
+                releases_url: GITHUB_RELEASES_URL.to_string(),
+                has_token: false,
+                message: Some(
+                    "Repository GitHub bersifat Private. Masukkan GitHub Token (opsional, izin Contents: Read) untuk pembaruan otomatis, atau buka halaman Releases di browser."
+                        .to_string(),
+                ),
+            })
+        }
+        Err(error) => {
+            *state.pending.lock().await = None;
+            Ok(UpdateCheckResult {
+                status: "error",
+                current_version,
+                version: None,
+                body: None,
+                date: None,
+                releases_url: GITHUB_RELEASES_URL.to_string(),
+                has_token: false,
+                message: Some(format!("Gagal memeriksa pembaruan: {error}")),
+            })
+        }
+    }
+}
+
+#[tauri::command]
+async fn install_app_update(
+    app: AppHandle,
+    state: tauri::State<'_, UpdaterState>,
+    on_event: Channel<UpdateDownloadEvent>,
+) -> Result<(), String> {
+    let update = state.pending.lock().await.take();
+    let Some(update) = update else {
+        return Err("Tidak ada pembaruan siap dipasang. Silakan cek pembaruan ulang.".to_string());
+    };
+
+    let mut started = false;
+    update
+        .download_and_install(
+            |chunk_length, content_length| {
+                if !started {
+                    started = true;
+                    let _ = on_event.send(UpdateDownloadEvent::Started { content_length });
+                }
+                let _ = on_event.send(UpdateDownloadEvent::Progress { chunk_length });
+            },
+            || {
+                let _ = on_event.send(UpdateDownloadEvent::Finished);
+            },
+        )
+        .await
+        .map_err(|error| format!("Pembaruan gagal dipasang: {error}"))?;
+
+    app.restart();
+}
+
 fn main() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let shared_store = rdpwebsite::WorkspaceStore::open_default();
+    let web_mode_manager = WebModeManager::new(shared_store.clone());
+
     let app = tauri::Builder::default()
-        .manage(WebModeManager::default())
+        .manage(web_mode_manager)
+        .manage(UpdaterState::default())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
         .invoke_handler(tauri::generate_handler![
             get_web_mode_status,
             set_web_mode,
             open_web_mode_url,
+            open_releases_page,
+            set_updater_token,
+            check_app_update,
+            install_app_update,
         ])
-        .setup(|app| {
+        .setup(move |app| {
             let std_listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))?;
             std_listener.set_nonblocking(true)?;
             let address = std_listener.local_addr()?;
@@ -366,7 +833,11 @@ fn main() {
                 "https://tauri.localhost".to_string(),
                 "tauri://localhost".to_string(),
             ];
-            let router = rdpwebsite::gateway_router(address, allowed_origins);
+            let router = rdpwebsite::gateway_router_with_store(
+                address,
+                allowed_origins,
+                shared_store.clone(),
+            );
 
             tauri::async_runtime::spawn(async move {
                 match tokio::net::TcpListener::from_std(std_listener) {
@@ -406,7 +877,10 @@ fn main() {
 mod tests {
     use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
 
-    use super::{bind_loopback_listeners, resolve_mime_type, sanitize_asset_path};
+    use super::{
+        GithubAsset, bind_loopback_listeners, resolve_mime_type,
+        rewrite_manifest_urls_for_github_api, sanitize_asset_path,
+    };
 
     #[test]
     fn loopback_binding_uses_only_loopback_and_falls_back_when_busy() {
@@ -446,5 +920,52 @@ mod tests {
             resolve_mime_type("index.html", "text/html"),
             "text/html; charset=utf-8"
         );
+    }
+
+    #[test]
+    fn rewrite_manifest_urls_matches_exact_and_space_sanitized_github_assets() {
+        let mut manifest = serde_json::json!({
+            "version": "0.1.2",
+            "platforms": {
+                "windows-x86_64": {
+                    "signature": "sig-win",
+                    "url": "https://github.com/fiansyahm31125/rdpwebsite/releases/download/v0.1.2/update-windows-x86_64-RDP Workspace_0.1.2_x64-setup.exe"
+                },
+                "linux-x86_64": {
+                    "signature": "sig-lin",
+                    "url": "https://github.com/fiansyahm31125/rdpwebsite/releases/download/v0.1.2/update-linux-x86_64-RDP-Workspace_0.1.2_amd64.AppImage"
+                }
+            }
+        });
+        let assets = vec![
+            GithubAsset {
+                name: "update-windows-x86_64-RDP.Workspace_0.1.2_x64-setup.exe".to_string(),
+                url: "https://api.github.com/repos/fiansyahm31125/rdpwebsite/releases/assets/101"
+                    .to_string(),
+            },
+            GithubAsset {
+                name: "update-linux-x86_64-RDP-Workspace_0.1.2_amd64.AppImage".to_string(),
+                url: "https://api.github.com/repos/fiansyahm31125/rdpwebsite/releases/assets/102"
+                    .to_string(),
+            },
+        ];
+
+        rewrite_manifest_urls_for_github_api(
+            &mut manifest,
+            &assets,
+            Some("Release notes"),
+            Some("2026-12-09T00:00:00Z"),
+        );
+
+        assert_eq!(
+            manifest["platforms"]["windows-x86_64"]["url"],
+            "https://api.github.com/repos/fiansyahm31125/rdpwebsite/releases/assets/101"
+        );
+        assert_eq!(
+            manifest["platforms"]["linux-x86_64"]["url"],
+            "https://api.github.com/repos/fiansyahm31125/rdpwebsite/releases/assets/102"
+        );
+        assert_eq!(manifest["notes"], "Release notes");
+        assert_eq!(manifest["pub_date"], "2026-12-09T00:00:00Z");
     }
 }

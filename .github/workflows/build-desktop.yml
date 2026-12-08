@@ -115,8 +115,9 @@ jobs:
             echo "::error::Expected one signed updater package for $UPDATE_TARGET."
             exit 1
           fi
-          cp "${updates[0]}" "staged/update-$UPDATE_TARGET-$(basename "${updates[0]}")"
-          cp "${updates[0]}.sig" "staged/update-$UPDATE_TARGET-$(basename "${updates[0]}").sig"
+          safe_name=$(basename "${updates[0]}" | tr ' ' '-')
+          cp "${updates[0]}" "staged/update-$UPDATE_TARGET-$safe_name"
+          cp "${updates[0]}.sig" "staged/update-$UPDATE_TARGET-$safe_name.sig"
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact }}
@@ -144,7 +145,7 @@ jobs:
           REPO: ${{ github.repository }}
         run: |
           python3 - <<'PY'
-          import glob, json, os
+          import datetime, glob, json, os
           from pathlib import Path
           version = os.environ["VERSION"]
           folder = Path("version") / version
@@ -157,11 +158,19 @@ jobs:
               package = Path(str(sig)[:-4])
               if not package.is_file():
                   raise RuntimeError(f"Missing updater package for {target}")
+              if any(ch.isspace() for ch in package.name):
+                  raise RuntimeError(f"Updater package name contains whitespace: {package.name}")
               platforms[target] = {
                   "signature": sig.read_text().strip(),
                   "url": f"https://github.com/{os.environ['REPO']}/releases/download/v{version}/{package.name}",
               }
-          Path("latest.json").write_text(json.dumps({"version": version, "platforms": platforms}, indent=2))
+          manifest = {
+              "version": version,
+              "notes": f"RDP Workspace v{version}",
+              "pub_date": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "platforms": platforms,
+          }
+          Path("latest.json").write_text(json.dumps(manifest, indent=2))
           PY
       - name: Publish GitHub Release
         env:

@@ -1391,7 +1391,7 @@ checksum = "63b8176103e19a2643978565ca18b50549f6101881c443590420e4dc998a3c69"
 
 [[package]]
 name = "rdpwebsite"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "axum",
@@ -1400,6 +1400,7 @@ dependencies = [
  "rand 0.10.4",
  "russh",
  "serde",
+ "serde_json",
  "sha2 0.10.9",
  "tokio",
  "tokio-native-tls",

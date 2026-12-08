@@ -1,6 +1,6 @@
 [package]
 name = "rdpwebsite"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 
 [dependencies]
@@ -13,5 +13,6 @@ russh = { version = "0.66", default-features = false, features = ["ring", "flate
 tokio-native-tls = "0.3"
 sha2 = "0.10"
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util", "time", "sync"] }
 tower-http = { version = "0.6", features = ["fs", "set-header"] }

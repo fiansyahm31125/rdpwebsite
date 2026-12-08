@@ -1,6 +1,7 @@
 use std::{
     collections::HashMap,
     net::SocketAddr,
+    path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -52,12 +53,135 @@ impl std::fmt::Display for NegotiationRejected {
 
 impl std::error::Error for NegotiationRejected {}
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct WorkspaceData {
+    #[serde(default)]
+    pub profiles: Vec<serde_json::Value>,
+    #[serde(default)]
+    pub appearance: Option<serde_json::Value>,
+}
+
+pub fn default_data_dir() -> PathBuf {
+    if let Some(custom) = std::env::var_os("RDPWEBSITE_DATA_DIR")
+        && !custom.is_empty()
+    {
+        return PathBuf::from(custom);
+    }
+    #[cfg(target_os = "windows")]
+    if let Some(appdata) = std::env::var_os("APPDATA")
+        && !appdata.is_empty()
+    {
+        return PathBuf::from(appdata).join("com.rdpworkspace.desktop");
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(home) = std::env::var_os("HOME")
+        && !home.is_empty()
+    {
+        return PathBuf::from(home)
+            .join("Library")
+            .join("Application Support")
+            .join("com.rdpworkspace.desktop");
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME")
+            && !xdg.is_empty()
+        {
+            return PathBuf::from(xdg).join("com.rdpworkspace.desktop");
+        }
+        if let Some(home) = std::env::var_os("HOME")
+            && !home.is_empty()
+        {
+            return PathBuf::from(home)
+                .join(".config")
+                .join("com.rdpworkspace.desktop");
+        }
+    }
+    std::env::temp_dir().join("com.rdpworkspace.desktop")
+}
+
+pub struct WorkspaceStore {
+    path: PathBuf,
+    data: Mutex<WorkspaceData>,
+}
+
+impl WorkspaceStore {
+    pub fn open_default() -> Arc<Self> {
+        Self::open(default_data_dir().join("workspace.json"))
+    }
+
+    pub fn open(path: PathBuf) -> Arc<Self> {
+        let initial = match std::fs::read_to_string(&path) {
+            Ok(raw) => serde_json::from_str::<WorkspaceData>(&raw).unwrap_or_else(|error| {
+                eprintln!(
+                    "Gagal membaca {}: {error}; menggunakan konfigurasi kosong.",
+                    path.display()
+                );
+                WorkspaceData::default()
+            }),
+            Err(_) => WorkspaceData::default(),
+        };
+        Arc::new(Self {
+            path,
+            data: Mutex::new(initial),
+        })
+    }
+
+    pub async fn profiles(&self) -> Vec<serde_json::Value> {
+        self.data.lock().await.profiles.clone()
+    }
+
+    pub async fn set_profiles(&self, profiles: Vec<serde_json::Value>) -> Result<()> {
+        let mut guard = self.data.lock().await;
+        guard.profiles = profiles;
+        write_workspace_file(&self.path, &guard)
+    }
+
+    pub async fn appearance(&self) -> Option<serde_json::Value> {
+        self.data.lock().await.appearance.clone()
+    }
+
+    pub async fn set_appearance(&self, appearance: Option<serde_json::Value>) -> Result<()> {
+        let mut guard = self.data.lock().await;
+        guard.appearance = appearance;
+        write_workspace_file(&self.path, &guard)
+    }
+}
+
+fn write_workspace_file(path: &Path, data: &WorkspaceData) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("Failed to create directory {}", parent.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+    let payload = serde_json::to_vec_pretty(data)?;
+    let tmp_path = path.with_extension("json.tmp");
+    std::fs::write(&tmp_path, &payload)
+        .with_context(|| format!("Failed to write temporary store {}", tmp_path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
+    }
+    if let Err(rename_err) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(path);
+        std::fs::rename(&tmp_path, path)
+            .with_context(|| format!("Failed to replace {}: {rename_err}", path.display()))?;
+    }
+    Ok(())
+}
+
 #[derive(Clone)]
 struct AppState {
     address: SocketAddr,
     allowed_origins: Arc<Vec<String>>,
     sessions: Arc<Semaphore>,
     tunnels: Arc<Mutex<HashMap<String, PendingTunnel>>>,
+    store: Arc<WorkspaceStore>,
 }
 
 struct PendingTunnel {
@@ -153,6 +277,14 @@ struct VncOptions {
 }
 
 pub fn gateway_router(address: SocketAddr, allowed_origins: Vec<String>) -> Router {
+    gateway_router_with_store(address, allowed_origins, WorkspaceStore::open_default())
+}
+
+pub fn gateway_router_with_store(
+    address: SocketAddr,
+    allowed_origins: Vec<String>,
+    store: Arc<WorkspaceStore>,
+) -> Router {
     Router::new()
         .route("/gateway", get(upgrade))
         .route("/vnc", get(vnc_upgrade))
@@ -164,6 +296,16 @@ pub fn gateway_router(address: SocketAddr, allowed_origins: Vec<String>) -> Rout
             "/api/fingerprint",
             post(fingerprint).options(api_preflight),
         )
+        .route(
+            "/api/profiles",
+            get(get_profiles).put(put_profiles).options(api_preflight),
+        )
+        .route(
+            "/api/appearance",
+            get(get_appearance)
+                .put(put_appearance)
+                .options(api_preflight),
+        )
         .layer(SetResponseHeaderLayer::overriding(
             header::X_CONTENT_TYPE_OPTIONS,
             HeaderValue::from_static("nosniff"),
@@ -173,6 +315,7 @@ pub fn gateway_router(address: SocketAddr, allowed_origins: Vec<String>) -> Rout
             allowed_origins: Arc::new(allowed_origins),
             sessions: Arc::new(Semaphore::new(12)),
             tunnels: Arc::new(Mutex::new(HashMap::new())),
+            store,
         })
 }
 
@@ -209,6 +352,15 @@ pub fn is_allowed_loopback_host(host: &str, port: u16) -> bool {
         && (host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "[::1]")
 }
 
+fn is_allowed_origin_value(state: &AppState, origin: &str) -> bool {
+    let port = state.address.port();
+    let is_local_origin = origin
+        .strip_prefix("http://")
+        .or_else(|| origin.strip_prefix("HTTP://"))
+        .is_some_and(|origin_host| is_allowed_loopback_host(origin_host, port));
+    is_local_origin || state.allowed_origins.iter().any(|allowed| allowed == origin)
+}
+
 fn validated_origin<'a>(state: &AppState, headers: &'a HeaderMap) -> Option<&'a str> {
     let port = state.address.port();
     let host = headers.get("host").and_then(|value| value.to_str().ok())?;
@@ -216,15 +368,38 @@ fn validated_origin<'a>(state: &AppState, headers: &'a HeaderMap) -> Option<&'a 
         return None;
     }
     let origin = headers.get("origin").and_then(|value| value.to_str().ok())?;
-    let is_local_origin = origin
-        .strip_prefix("http://")
-        .or_else(|| origin.strip_prefix("HTTP://"))
-        .is_some_and(|origin_host| is_allowed_loopback_host(origin_host, port));
-    if is_local_origin || state.allowed_origins.iter().any(|allowed| allowed == origin) {
+    if is_allowed_origin_value(state, origin) {
         Some(origin)
     } else {
         None
     }
+}
+
+fn validated_read_origin<'a>(
+    state: &AppState,
+    headers: &'a HeaderMap,
+) -> std::result::Result<Option<&'a str>, StatusCode> {
+    let port = state.address.port();
+    let Some(host) = headers.get("host").and_then(|value| value.to_str().ok()) else {
+        return Err(StatusCode::FORBIDDEN);
+    };
+    if !is_allowed_loopback_host(host, port) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    if let Some(origin) = headers.get("origin").and_then(|value| value.to_str().ok()) {
+        if is_allowed_origin_value(state, origin) {
+            return Ok(Some(origin));
+        }
+        return Err(StatusCode::FORBIDDEN);
+    }
+    if headers
+        .get("sec-fetch-site")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|site| site.eq_ignore_ascii_case("cross-site"))
+    {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    Ok(None)
 }
 
 fn with_cors(mut response: Response, origin: &str) -> Response {
@@ -233,7 +408,7 @@ fn with_cors(mut response: Response, origin: &str) -> Response {
         headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, value);
         headers.insert(
             header::ACCESS_CONTROL_ALLOW_METHODS,
-            HeaderValue::from_static("POST, OPTIONS"),
+            HeaderValue::from_static("GET, POST, PUT, OPTIONS"),
         );
         headers.insert(
             header::ACCESS_CONTROL_ALLOW_HEADERS,
@@ -242,6 +417,86 @@ fn with_cors(mut response: Response, origin: &str) -> Response {
         headers.insert(header::VARY, HeaderValue::from_static("Origin"));
     }
     response
+}
+
+fn with_no_store(mut response: Response) -> Response {
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store"),
+    );
+    response
+}
+
+async fn get_profiles(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let origin = match validated_read_origin(&state, &headers) {
+        Ok(origin) => origin.map(str::to_owned),
+        Err(status) => return status.into_response(),
+    };
+    let profiles = state.store.profiles().await;
+    let response = with_no_store(Json(profiles).into_response());
+    match origin {
+        Some(origin) => with_cors(response, &origin),
+        None => response,
+    }
+}
+
+async fn put_profiles(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(profiles): Json<Vec<serde_json::Value>>,
+) -> Response {
+    let Some(origin) = validated_origin(&state, &headers) else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    let origin = origin.to_owned();
+    let response = match state.store.set_profiles(profiles).await {
+        Ok(()) => with_no_store(StatusCode::NO_CONTENT.into_response()),
+        Err(error) => {
+            eprintln!("Failed to persist profiles: {error:#}");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Gagal menyimpan daftar koneksi di perangkat lokal.",
+            )
+                .into_response()
+        }
+    };
+    with_cors(response, &origin)
+}
+
+async fn get_appearance(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let origin = match validated_read_origin(&state, &headers) {
+        Ok(origin) => origin.map(str::to_owned),
+        Err(status) => return status.into_response(),
+    };
+    let appearance = state.store.appearance().await;
+    let response = with_no_store(Json(appearance).into_response());
+    match origin {
+        Some(origin) => with_cors(response, &origin),
+        None => response,
+    }
+}
+
+async fn put_appearance(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(appearance): Json<serde_json::Value>,
+) -> Response {
+    let Some(origin) = validated_origin(&state, &headers) else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    let origin = origin.to_owned();
+    let response = match state.store.set_appearance(Some(appearance)).await {
+        Ok(()) => with_no_store(StatusCode::NO_CONTENT.into_response()),
+        Err(error) => {
+            eprintln!("Failed to persist appearance: {error:#}");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Gagal menyimpan tema tampilan di perangkat lokal.",
+            )
+                .into_response()
+        }
+    };
+    with_cors(response, &origin)
 }
 
 async fn api_preflight(State(state): State<AppState>, headers: HeaderMap) -> Response {
@@ -924,8 +1179,8 @@ mod tests {
     use tokio::net::{TcpListener, TcpStream};
 
     use super::{
-        AppState, fingerprint_matches, is_allowed_loopback_host, normalize_host,
-        open_ssh_vnc_tunnel, validated_origin,
+        AppState, WorkspaceStore, fingerprint_matches, is_allowed_loopback_host, normalize_host,
+        open_ssh_vnc_tunnel, validated_origin, validated_read_origin,
     };
 
     #[test]
@@ -939,11 +1194,16 @@ mod tests {
         assert!(!is_allowed_loopback_host("evil.example:4175", 4175));
         assert!(!is_allowed_loopback_host("localhost:4176", 4175));
 
+        let temp_store_path = std::env::temp_dir().join(format!(
+            "rdpwebsite-test-state-{}.json",
+            rand::random::<u64>()
+        ));
         let state = AppState {
             address: std::net::SocketAddr::from(([127, 0, 0, 1], 4175)),
             allowed_origins: Arc::new(vec!["http://tauri.localhost".to_string()]),
             sessions: Arc::new(tokio::sync::Semaphore::new(1)),
             tunnels: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
+            store: WorkspaceStore::open(temp_store_path),
         };
 
         let mut ok_localhost = axum::http::HeaderMap::new();
@@ -970,6 +1230,16 @@ mod tests {
             Some("http://tauri.localhost")
         );
 
+        let mut same_origin_get = axum::http::HeaderMap::new();
+        same_origin_get.insert("host", "localhost:4175".parse().unwrap());
+        same_origin_get.insert("sec-fetch-site", "same-origin".parse().unwrap());
+        assert_eq!(validated_read_origin(&state, &same_origin_get), Ok(None));
+
+        let mut cross_site_get = axum::http::HeaderMap::new();
+        cross_site_get.insert("host", "localhost:4175".parse().unwrap());
+        cross_site_get.insert("sec-fetch-site", "cross-site".parse().unwrap());
+        assert!(validated_read_origin(&state, &cross_site_get).is_err());
+
         let mut bad_host = axum::http::HeaderMap::new();
         bad_host.insert("host", "203.0.113.10:4175".parse().unwrap());
         bad_host.insert("origin", "http://localhost:4175".parse().unwrap());
@@ -979,6 +1249,35 @@ mod tests {
         bad_origin.insert("host", "localhost:4175".parse().unwrap());
         bad_origin.insert("origin", "https://evil.example".parse().unwrap());
         assert_eq!(validated_origin(&state, &bad_origin), None);
+    }
+
+    #[tokio::test]
+    async fn workspace_store_persists_profiles_and_appearance() {
+        let dir = std::env::temp_dir().join(format!(
+            "rdpwebsite-store-test-{}",
+            rand::random::<u64>()
+        ));
+        let file = dir.join("workspace.json");
+        let store = WorkspaceStore::open(file.clone());
+        assert!(store.profiles().await.is_empty());
+
+        let profiles = vec![
+            serde_json::json!({ "id": "p1", "protocol": "rdp", "name": "PC 1", "host": "10.0.0.1", "port": "3389" }),
+            serde_json::json!({ "id": "p2", "protocol": "vnc", "name": "VPS VNC", "host": "10.0.0.2", "port": "5901" }),
+        ];
+        store.set_profiles(profiles.clone()).await.unwrap();
+        store
+            .set_appearance(Some(serde_json::json!({ "mode": "dark", "style": "terminal" })))
+            .await
+            .unwrap();
+
+        let reopened = WorkspaceStore::open(file.clone());
+        assert_eq!(reopened.profiles().await, profiles);
+        assert_eq!(
+            reopened.appearance().await,
+            Some(serde_json::json!({ "mode": "dark", "style": "terminal" }))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -8,19 +8,70 @@ import { WebModeControl } from './WebModeControl';
 import { APPEARANCE_KEY, COLOR_MODES, STYLES, applyAppearance, getSystemMode, loadAppearance, resolveEffectiveMode, saveAppearance } from './themes';
 
 const storageKey = 'rdpworkspace.profiles.v1';
+const profilesMigratedKey = 'rdpworkspace.profiles.migrated.v1';
 const defaults = { protocol: 'rdp', name: '', host: '', port: '3389', username: '', domain: '', fingerprint: '', resolution: 'auto', viewOnly: false, useSsh: false, sshPort: '22', sshUsername: '', sshFingerprint: '', savePassword: false, savedPassword: '', savedSshPassword: '' };
 let remoteModules;
 
-function readProfiles() {
-  try {
-    const stored = JSON.parse(localStorage.getItem(storageKey));
-    if (!Array.isArray(stored)) return [];
-    return stored.map(profile => (
-      profile && profile.resolution === '1600x900' && profile.resolutionPinned !== true
+function gatewayUrl(path) {
+  return new URL(path, window.__RDP_GATEWAY__ || location.href);
+}
+
+function normalizeProfiles(list) {
+  if (!Array.isArray(list)) return [];
+  return list
+    .filter(profile => profile && typeof profile === 'object')
+    .map(profile => (
+      profile.resolution === '1600x900' && profile.resolutionPinned !== true
         ? { ...profile, resolution: 'auto' }
         : profile
     ));
+}
+
+function readProfiles() {
+  try {
+    return normalizeProfiles(JSON.parse(localStorage.getItem(storageKey)));
   } catch { return []; }
+}
+
+function writeProfilesCache(next) {
+  try {
+    localStorage.setItem(storageKey, JSON.stringify(next));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function fetchSharedProfiles() {
+  const response = await fetch(gatewayUrl('/api/profiles'), { cache: 'no-store' });
+  if (!response.ok) return null;
+  return normalizeProfiles(await response.json());
+}
+
+async function saveSharedProfiles(next) {
+  const response = await fetch(gatewayUrl('/api/profiles'), {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(next),
+  });
+  if (!response.ok) {
+    throw new Error((await response.text()).trim() || 'Gagal menyimpan koneksi.');
+  }
+}
+
+async function fetchSharedAppearance() {
+  const response = await fetch(gatewayUrl('/api/appearance'), { cache: 'no-store' });
+  if (!response.ok) return null;
+  return response.json();
+}
+
+async function saveSharedAppearance(next) {
+  const response = await fetch(gatewayUrl('/api/appearance'), {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(next),
+  });
+  return response.ok;
 }
 
 function protocolOf(profile) {
@@ -659,6 +710,7 @@ function App() {
   const [storageError, setStorageError] = useState('');
   const [sidebarHidden, setSidebarHidden] = useState(false);
   const [appearance, setAppearance] = useState(loadAppearance);
+  const saveRevisionRef = useRef(0);
   const update = React.useCallback((id, status) => setStatuses(previous => ({ ...previous, [id]: status })), []);
   const filtered = profiles.filter(profile => [profile.name, profile.host, profile.username || '', profile.sshUsername || '', protocolOf(profile), profile.useSsh ? 'ssh' : ''].some(value => value.toLowerCase().includes(query.trim().toLowerCase())));
 
@@ -667,6 +719,75 @@ function App() {
     saveAppearance(appearance);
   }, [appearance]);
 
+  const updateAppearance = React.useCallback((updater) => {
+    setAppearance((current) => {
+      const next = typeof updater === 'function' ? updater(current) : updater;
+      saveSharedAppearance(next).catch(() => {});
+      return next;
+    });
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+
+    async function syncWorkspace() {
+      const revisionAtStart = saveRevisionRef.current;
+      try {
+        const remote = await fetchSharedProfiles();
+        if (!active || remote === null || saveRevisionRef.current !== revisionAtStart) return;
+
+        let migrated = false;
+        try {
+          migrated = localStorage.getItem(profilesMigratedKey) === '1';
+        } catch {}
+
+        let resolved = remote;
+        if (!migrated) {
+          const local = readProfiles();
+          const seenIds = new Set(remote.map(item => item.id).filter(Boolean));
+          const missingLocal = local.filter(item => !item.id || !seenIds.has(item.id));
+          if (missingLocal.length > 0) {
+            resolved = [...remote, ...missingLocal];
+            await saveSharedProfiles(resolved);
+          }
+          try { localStorage.setItem(profilesMigratedKey, '1'); } catch {}
+        }
+
+        if (!active || saveRevisionRef.current !== revisionAtStart) return;
+        writeProfilesCache(resolved);
+        setProfiles(resolved);
+      } catch {}
+
+      try {
+        const remoteAppearance = await fetchSharedAppearance();
+        if (!active) return;
+        if (remoteAppearance && typeof remoteAppearance === 'object' && remoteAppearance.mode && remoteAppearance.style) {
+          setAppearance((current) => (
+            current.mode === remoteAppearance.mode && current.style === remoteAppearance.style
+              ? current
+              : { mode: remoteAppearance.mode, style: remoteAppearance.style }
+          ));
+        } else {
+          saveSharedAppearance(loadAppearance()).catch(() => {});
+        }
+      } catch {}
+    }
+
+    syncWorkspace();
+
+    const onFocusOrVisible = () => {
+      if (document.visibilityState === 'hidden') return;
+      syncWorkspace();
+    };
+    window.addEventListener('focus', onFocusOrVisible);
+    document.addEventListener('visibilitychange', onFocusOrVisible);
+    return () => {
+      active = false;
+      window.removeEventListener('focus', onFocusOrVisible);
+      document.removeEventListener('visibilitychange', onFocusOrVisible);
+    };
+  }, []);
+
   useEffect(() => {
     const media = window.matchMedia?.('(prefers-color-scheme: dark)');
     const onSchemeChange = () => {
@@ -674,6 +795,7 @@ function App() {
     };
     const onStorage = (event) => {
       if (event.key === APPEARANCE_KEY) setAppearance(loadAppearance());
+      if (event.key === storageKey) setProfiles(readProfiles());
     };
     media?.addEventListener?.('change', onSchemeChange);
     window.addEventListener('storage', onStorage);
@@ -683,10 +805,22 @@ function App() {
     };
   }, [appearance]);
 
-  function persist(next) {
-    try { localStorage.setItem(storageKey, JSON.stringify(next)); setStorageError(''); }
-    catch { setStorageError('Penyimpanan browser tidak tersedia. Perubahan berlaku sampai halaman dimuat ulang.'); }
+  function commitProfiles(next) {
+    saveRevisionRef.current += 1;
+    const cached = writeProfilesCache(next);
+    try { localStorage.setItem(profilesMigratedKey, '1'); } catch {}
     setProfiles(next);
+    saveSharedProfiles(next)
+      .then(() => setStorageError(''))
+      .catch(() => {
+        if (!cached) {
+          setStorageError('Penyimpanan lokal tidak tersedia. Perubahan berlaku sampai halaman dimuat ulang.');
+        }
+      });
+  }
+
+  function persist(next) {
+    commitProfiles(next);
     setDialog(null);
   }
 
@@ -698,9 +832,7 @@ function App() {
         ? { ...profile, savePassword: true, savedPassword: password, savedSshPassword: profile.useSsh ? sshPassword : '' }
         : { ...profile, savePassword: false, savedPassword: '', savedSshPassword: '' };
       const nextProfiles = profiles.map(previous => previous.id === profile.id ? activeProfile : previous);
-      try { localStorage.setItem(storageKey, JSON.stringify(nextProfiles)); setStorageError(''); }
-      catch { setStorageError('Penyimpanan browser tidak tersedia. Perubahan berlaku sampai halaman dimuat ulang.'); }
-      setProfiles(nextProfiles);
+      commitProfiles(nextProfiles);
     }
     const id = crypto.randomUUID();
     setSessions(previous => [...previous, { id, profile: activeProfile, password, sshPassword }]);
@@ -771,7 +903,7 @@ function App() {
     </main>
     {dialog?.type === 'profile' && <ProfileForm profile={dialog.profile} close={() => setDialog(null)} remove={() => persist(profiles.filter(profile => profile.id !== dialog.profile.id))} save={profile => persist(dialog.profile ? profiles.map(previous => previous.id === profile.id ? profile : previous) : [...profiles, profile])}/>}
     {dialog?.type === 'connect' && <ConnectForm profile={dialog.profile} start={start} close={() => setDialog(null)}/>}
-    {dialog?.type === 'appearance' && <AppearanceDialog appearance={appearance} setAppearance={setAppearance} close={() => setDialog(null)}/>}
+    {dialog?.type === 'appearance' && <AppearanceDialog appearance={appearance} setAppearance={updateAppearance} close={() => setDialog(null)}/>}
     <UpdateNotice/>
   </div>;
 }
