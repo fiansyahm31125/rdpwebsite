@@ -26,7 +26,7 @@
   },
   "plugins": {
     "updater": {
-      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDhENDVFOUYxMDM2Q0ExQUEKUldTcW9Xd0Q4ZWxGamZ5TTVhUDZhQi9saTFRb016YzNReElLVUdyVnFjVzR4T3FEbzFxenRQTGgK",
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDEwNzQwMDY4MUUxNDlDQzEKUldUQm5CUWVhQUIwRUhXV0ZlSlFIZm1TTFZkcUJJZUZNNDJUMkNLRUxwMGpsVmU4SW45MG1KNWsK",
       "endpoints": [
         "https://github.com/fiansyahm31125/rdpwebsite/releases/latest/download/latest.json"
       ]
