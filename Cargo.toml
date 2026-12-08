@@ -1,0 +1,15 @@
+[package]
+name = "rdpwebsite"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1"
+axum = { version = "0.8", features = ["ws"] }
+ironrdp-rdcleanpath = "0.3"
+native-tls = "0.2"
+tokio-native-tls = "0.3"
+sha2 = "0.10"
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util", "time", "sync"] }
+tower-http = { version = "0.6", features = ["fs", "set-header"] }
