@@ -1,8 +1,13 @@
+mod virtual_clipboard;
+
 use std::{
     collections::HashMap,
     net::SocketAddr,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU32, AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -194,6 +199,7 @@ struct AppState {
     clipboard_snapshot: Arc<Mutex<Option<ClipboardSnapshot>>>,
     remote_staging: Arc<Mutex<HashMap<String, StagedRemoteClipboard>>>,
     active_remote_clipboard: Arc<Mutex<Option<StagedRemoteClipboard>>>,
+    active_virtual_sequence: Arc<Mutex<Option<String>>>,
 }
 
 struct ClipboardSnapshot {
@@ -1129,6 +1135,10 @@ pub fn gateway_router_with_store(
             post(remote_clipboard_abort).options(api_preflight),
         )
         .route(
+            "/api/clipboard/remote/channel",
+            get(remote_clipboard_channel_upgrade),
+        )
+        .route(
             "/api/vnc-ssh-clipboard-pull",
             post(vnc_ssh_clipboard_pull).options(api_preflight),
         )
@@ -1146,6 +1156,7 @@ pub fn gateway_router_with_store(
             clipboard_snapshot: Arc::new(Mutex::new(None)),
             remote_staging: Arc::new(Mutex::new(HashMap::new())),
             active_remote_clipboard: Arc::new(Mutex::new(None)),
+            active_virtual_sequence: Arc::new(Mutex::new(None)),
         })
 }
 
@@ -1350,7 +1361,9 @@ async fn get_local_clipboard(State(state): State<AppState>, headers: HeaderMap) 
                 .await
                 .as_ref()
                 .and_then(|entry| entry.sequence.clone());
+            let active_virt = state.active_virtual_sequence.lock().await.clone();
             let from_remote = active_seq.as_deref() == Some(sequence.as_str())
+                || active_virt.as_deref() == Some(sequence.as_str())
                 || (!paths.is_empty()
                     && paths
                         .iter()
@@ -1746,7 +1759,7 @@ async fn remote_clipboard_commit(
         return with_cors((StatusCode::BAD_REQUEST, "Batch clipboard tidak valid.").into_response(), &origin);
     }
 
-    let Some(mut batch) = state.remote_staging.lock().await.remove(&request.batch_id) else {
+    let Some(batch) = state.remote_staging.lock().await.remove(&request.batch_id) else {
         return with_cors((StatusCode::NOT_FOUND, "Batch clipboard tidak ditemukan.").into_response(), &origin);
     };
 
@@ -1755,11 +1768,16 @@ async fn remote_clipboard_commit(
 
     match commit_res {
         Ok(Ok((count, sequence))) => {
-            batch.sequence = Some(sequence.clone());
+            *state.active_virtual_sequence.lock().await = None;
             let prev_dir = {
                 let mut active = state.active_remote_clipboard.lock().await;
                 let prev = active.take().map(|old| old.dir);
-                *active = Some(batch);
+                *active = Some(StagedRemoteClipboard {
+                    dir: batch.dir,
+                    sequence: Some(sequence.clone()),
+                    bytes_written: batch.bytes_written,
+                    created_at: batch.created_at,
+                });
                 prev
             };
             if let Some(old_dir) = prev_dir {
@@ -1814,6 +1832,345 @@ async fn remote_clipboard_abort(
     }
 
     with_cors(with_no_store(StatusCode::NO_CONTENT.into_response()), &origin)
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+enum RemoteClipboardClientMsg {
+    Offer {
+        #[serde(rename = "offerId")]
+        offer_id: u64,
+        files: Vec<OfferedRemoteFile>,
+    },
+    End {
+        #[serde(rename = "transferId")]
+        transfer_id: u32,
+    },
+    Error {
+        #[serde(rename = "transferId")]
+        transfer_id: u32,
+        #[serde(default)]
+        message: String,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OfferedRemoteFile {
+    index: usize,
+    name: String,
+    #[serde(default)]
+    path: String,
+    #[serde(default)]
+    size: u64,
+    #[serde(default)]
+    last_modified: u64,
+    #[serde(default)]
+    is_directory: bool,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+enum RemoteClipboardServerMsg<'a> {
+    Hello {
+        mode: &'static str,
+    },
+    Offered {
+        #[serde(rename = "offerId")]
+        offer_id: u64,
+        sequence: String,
+        count: usize,
+    },
+    Fetch {
+        #[serde(rename = "offerId")]
+        offer_id: u64,
+        #[serde(rename = "transferId")]
+        transfer_id: u32,
+        #[serde(rename = "fileIndex")]
+        file_index: usize,
+    },
+    Cancel {
+        #[serde(rename = "transferId")]
+        transfer_id: u32,
+    },
+    OfferError {
+        #[serde(rename = "offerId")]
+        offer_id: u64,
+        message: &'a str,
+    },
+}
+
+struct WsVirtualBridge {
+    outgoing_tx: tokio::sync::mpsc::UnboundedSender<Message>,
+    transfers: std::sync::Mutex<HashMap<u32, tokio::sync::mpsc::Sender<virtual_clipboard::StreamChunk>>>,
+    next_transfer_id: AtomicU32,
+    current_offer_id: AtomicU64,
+}
+
+impl WsVirtualBridge {
+    fn new(outgoing_tx: tokio::sync::mpsc::UnboundedSender<Message>) -> Self {
+        Self {
+            outgoing_tx,
+            transfers: std::sync::Mutex::new(HashMap::new()),
+            next_transfer_id: AtomicU32::new(1),
+            current_offer_id: AtomicU64::new(0),
+        }
+    }
+
+    fn send_json(&self, msg: &RemoteClipboardServerMsg<'_>) {
+        if let Ok(text) = serde_json::to_string(msg) {
+            let _ = self.outgoing_tx.send(Message::Text(text.into()));
+        }
+    }
+
+    fn fail_all(&self, reason: &str) {
+        let senders: Vec<_> = {
+            let Ok(mut guard) = self.transfers.lock() else {
+                return;
+            };
+            guard.drain().map(|(_, tx)| tx).collect()
+        };
+        for tx in senders {
+            let _ = tx.try_send(virtual_clipboard::StreamChunk::Error(reason.to_string()));
+        }
+    }
+}
+
+struct WsOfferProvider {
+    bridge: Arc<WsVirtualBridge>,
+    offer_id: u64,
+    rdp_indices: Vec<usize>,
+}
+
+impl virtual_clipboard::VirtualFileProvider for WsOfferProvider {
+    fn open_stream(&self, desc_index: usize) -> Result<virtual_clipboard::VirtualFileStreamHandle> {
+        let rdp_index = *self
+            .rdp_indices
+            .get(desc_index)
+            .context("Indeks file RDP tidak valid.")?;
+        ensure!(
+            self.bridge.current_offer_id.load(Ordering::Acquire) == self.offer_id,
+            "Daftar file clipboard sudah diperbarui."
+        );
+        let transfer_id = self.bridge.next_transfer_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = tokio::sync::mpsc::channel(64);
+        {
+            let mut guard = self
+                .bridge
+                .transfers
+                .lock()
+                .map_err(|_| anyhow::anyhow!("Lock bridge clipboard terganggu."))?;
+            guard.insert(transfer_id, tx);
+        }
+        self.bridge.send_json(&RemoteClipboardServerMsg::Fetch {
+            offer_id: self.offer_id,
+            transfer_id,
+            file_index: rdp_index,
+        });
+
+        let bridge = Arc::clone(&self.bridge);
+        let cancel = Box::new(move || {
+            if let Ok(mut guard) = bridge.transfers.lock() {
+                guard.remove(&transfer_id);
+            }
+            bridge.send_json(&RemoteClipboardServerMsg::Cancel { transfer_id });
+        });
+        Ok(virtual_clipboard::VirtualFileStreamHandle {
+            rx,
+            cancel: Some(cancel),
+        })
+    }
+}
+
+async fn send_ws_or_reserve_chunk(
+    socket: &mut WebSocket,
+    outgoing_rx: &mut tokio::sync::mpsc::UnboundedReceiver<Message>,
+    tx: tokio::sync::mpsc::Sender<virtual_clipboard::StreamChunk>,
+    payload: Vec<u8>,
+) -> bool {
+    match tx.try_send(virtual_clipboard::StreamChunk::Data(payload)) {
+        Ok(()) => true,
+        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => true,
+        Err(tokio::sync::mpsc::error::TrySendError::Full(chunk)) => loop {
+            tokio::select! {
+                biased;
+                Some(out) = outgoing_rx.recv() => {
+                    if socket.send(out).await.is_err() {
+                        return false;
+                    }
+                }
+                permit_res = tx.reserve() => {
+                    if let Ok(permit) = permit_res {
+                        permit.send(chunk);
+                    }
+                    return true;
+                }
+            }
+        },
+    }
+}
+
+async fn clear_staged_clipboard(state: &AppState, new_virtual_sequence: String) {
+    *state.active_virtual_sequence.lock().await = Some(new_virtual_sequence);
+    let prev_dir = {
+        let mut active = state.active_remote_clipboard.lock().await;
+        active.take().map(|old| old.dir)
+    };
+    if let Some(dir) = prev_dir {
+        tokio::task::spawn_blocking(move || {
+            let _ = std::fs::remove_dir_all(dir);
+        });
+    }
+}
+
+async fn remote_clipboard_channel_upgrade(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    ws: WebSocketUpgrade,
+) -> Response {
+    if validated_origin(&state, &headers).is_none() {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    ws.max_message_size(16 * 1024 * 1024)
+        .on_upgrade(move |socket| handle_remote_clipboard_channel(socket, state))
+}
+
+async fn handle_remote_clipboard_channel(mut socket: WebSocket, state: AppState) {
+    let (outgoing_tx, mut outgoing_rx) = tokio::sync::mpsc::unbounded_channel::<Message>();
+    let bridge = Arc::new(WsVirtualBridge::new(outgoing_tx));
+
+    let mode = if virtual_clipboard::is_supported() {
+        "virtual"
+    } else {
+        "staged"
+    };
+    bridge.send_json(&RemoteClipboardServerMsg::Hello { mode });
+
+    loop {
+        tokio::select! {
+            biased;
+            Some(out) = outgoing_rx.recv() => {
+                if socket.send(out).await.is_err() {
+                    break;
+                }
+            }
+            incoming = socket.recv() => {
+                match incoming {
+                    Some(Ok(Message::Text(text))) => {
+                        let Ok(parsed) = serde_json::from_str::<RemoteClipboardClientMsg>(&text) else {
+                            continue;
+                        };
+                        match parsed {
+                            RemoteClipboardClientMsg::Offer { offer_id, files } => {
+                                if !virtual_clipboard::is_supported() {
+                                    continue;
+                                }
+                                let mut entries = Vec::with_capacity(files.len());
+                                let mut rdp_indices = Vec::with_capacity(files.len());
+                                for file in files.into_iter().take(MAX_CLIPBOARD_FILE_ENTRIES) {
+                                    let joined = if file.path.trim().is_empty() {
+                                        file.name
+                                    } else {
+                                        format!("{}\\{}", file.path, file.name)
+                                    };
+                                    let Some(clean_rel) = sanitize_relative_clipboard_path(&joined) else {
+                                        continue;
+                                    };
+                                    let rel_path = clean_rel.to_string_lossy().replace('/', "\\");
+                                    entries.push(virtual_clipboard::VirtualClipboardEntry {
+                                        rel_path,
+                                        size: file.size,
+                                        last_modified_ms: file.last_modified,
+                                        is_directory: file.is_directory,
+                                    });
+                                    rdp_indices.push(file.index);
+                                }
+                                if entries.is_empty() {
+                                    continue;
+                                }
+                                let count = entries.iter().filter(|e| !e.is_directory).count().max(entries.len());
+                                bridge.current_offer_id.store(offer_id, Ordering::Release);
+                                bridge.fail_all("Daftar file clipboard diperbarui.");
+                                let provider: Arc<dyn virtual_clipboard::VirtualFileProvider> = Arc::new(WsOfferProvider {
+                                    bridge: Arc::clone(&bridge),
+                                    offer_id,
+                                    rdp_indices,
+                                });
+                                match virtual_clipboard::set_virtual_clipboard_files(entries, provider) {
+                                    Ok(sequence) => {
+                                        clear_staged_clipboard(&state, sequence.clone()).await;
+                                        bridge.send_json(&RemoteClipboardServerMsg::Offered {
+                                            offer_id,
+                                            sequence,
+                                            count,
+                                        });
+                                    }
+                                    Err(error) => {
+                                        eprintln!("Virtual RDP clipboard error: {error:#}");
+                                        bridge.send_json(&RemoteClipboardServerMsg::OfferError {
+                                            offer_id,
+                                            message: "Gagal menyiapkan clipboard virtual RDP.",
+                                        });
+                                    }
+                                }
+                            }
+                            RemoteClipboardClientMsg::End { transfer_id } => {
+                                let sender = bridge
+                                    .transfers
+                                    .lock()
+                                    .ok()
+                                    .and_then(|mut guard| guard.remove(&transfer_id));
+                                if let Some(tx) = sender {
+                                    let _ = tx.send(virtual_clipboard::StreamChunk::Eof).await;
+                                }
+                            }
+                            RemoteClipboardClientMsg::Error { transfer_id, message } => {
+                                let sender = bridge
+                                    .transfers
+                                    .lock()
+                                    .ok()
+                                    .and_then(|mut guard| guard.remove(&transfer_id));
+                                if let Some(tx) = sender {
+                                    let msg = if message.trim().is_empty() {
+                                        "Transfer file dari RDP gagal.".to_string()
+                                    } else {
+                                        message
+                                    };
+                                    let _ = tx.send(virtual_clipboard::StreamChunk::Error(msg)).await;
+                                }
+                            }
+                        }
+                    }
+                    Some(Ok(Message::Binary(bytes))) => {
+                        if bytes.len() < 4 {
+                            continue;
+                        }
+                        let transfer_id = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+                        let payload = bytes[4..].to_vec();
+                        let sender = bridge
+                            .transfers
+                            .lock()
+                            .ok()
+                            .and_then(|guard| guard.get(&transfer_id).cloned());
+                        if let Some(tx) = sender
+                            && !send_ws_or_reserve_chunk(&mut socket, &mut outgoing_rx, tx, payload).await
+                        {
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Ping(data))) => {
+                        if socket.send(Message::Pong(data)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    bridge.fail_all("Koneksi RDP terputus.");
 }
 
 fn default_loopback() -> String {
@@ -2476,6 +2833,7 @@ struct VncSshClipboardPullRequest {
 #[serde(rename_all = "camelCase")]
 struct VncSshClipboardPullResponse {
     kind: &'static str,
+    mode: &'static str,
     count: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     signature: Option<String>,
@@ -2610,9 +2968,223 @@ async fn stream_ssh_remote_file(
     Ok(written)
 }
 
+struct SshVirtualFileProvider {
+    handle: Arc<russh::client::Handle<SshClientHandler>>,
+    runtime: tokio::runtime::Handle,
+    remote_paths: Vec<Option<String>>,
+}
+
+impl virtual_clipboard::VirtualFileProvider for SshVirtualFileProvider {
+    fn open_stream(&self, index: usize) -> Result<virtual_clipboard::VirtualFileStreamHandle> {
+        let remote_path = self
+            .remote_paths
+            .get(index)
+            .and_then(|p| p.as_ref())
+            .cloned()
+            .context("File VNC tidak ditemukan.")?;
+
+        let (tx, rx) = tokio::sync::mpsc::channel(64);
+        let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel::<()>();
+        let handle = Arc::clone(&self.handle);
+
+        self.runtime.spawn(async move {
+            let open_res = async {
+                let channel = timeout(Duration::from_secs(10), handle.channel_open_session())
+                    .await
+                    .context("Membuka sesi SSH untuk membaca file timeout.")?
+                    .context("Gagal membuka channel SSH untuk membaca file.")?;
+                let cmd = format!("cat -- {}", shell_single_quote(&remote_path));
+                channel
+                    .exec(true, cmd)
+                    .await
+                    .context("Gagal membaca file di server VNC.")?;
+                Ok::<_, anyhow::Error>(channel)
+            }
+            .await;
+
+            let mut channel = match open_res {
+                Ok(ch) => ch,
+                Err(error) => {
+                    let _ = tx
+                        .send(virtual_clipboard::StreamChunk::Error(format!("{error:#}")))
+                        .await;
+                    return;
+                }
+            };
+
+            let mut exit_code: Option<u32> = None;
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = &mut cancel_rx => {
+                        let _ = channel.close().await;
+                        return;
+                    }
+                    msg = channel.wait() => {
+                        match msg {
+                            Some(russh::ChannelMsg::Data { data }) => {
+                                if tx
+                                    .send(virtual_clipboard::StreamChunk::Data(data.to_vec()))
+                                    .await
+                                    .is_err()
+                                {
+                                    let _ = channel.close().await;
+                                    return;
+                                }
+                            }
+                            Some(russh::ChannelMsg::ExitStatus { exit_status }) => {
+                                exit_code = Some(exit_status);
+                            }
+                            Some(russh::ChannelMsg::Close) | None => break,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+
+            if exit_code.unwrap_or(0) == 0 {
+                let _ = tx.send(virtual_clipboard::StreamChunk::Eof).await;
+            } else {
+                let _ = tx
+                    .send(virtual_clipboard::StreamChunk::Error(
+                        "Gagal membaca isi file dari server VNC.".to_string(),
+                    ))
+                    .await;
+            }
+        });
+
+        Ok(virtual_clipboard::VirtualFileStreamHandle {
+            rx,
+            cancel: Some(Box::new(move || {
+                let _ = cancel_tx.send(());
+            })),
+        })
+    }
+}
+
+async fn pull_vnc_files_virtual(
+    state: &AppState,
+    handle: &Arc<russh::client::Handle<SshClientHandler>>,
+    remote_paths: &[String],
+    signature: String,
+) -> Result<VncSshClipboardPullResponse> {
+    let mut entries = Vec::new();
+    let mut mapped_remote_paths = Vec::new();
+
+    for remote_root in remote_paths {
+        if entries.len() >= MAX_CLIPBOARD_FILE_ENTRIES {
+            break;
+        }
+        let Some((parent, base)) = split_posix_path(remote_root) else {
+            continue;
+        };
+        let q_root = shell_single_quote(remote_root);
+        let q_parent = shell_single_quote(parent);
+        let q_base = shell_single_quote(base);
+        let list_cmd = format!(
+            "if [ -d {q_root} ]; then cd {q_parent} && find {q_base} -maxdepth {MAX_CLIPBOARD_DIR_DEPTH} \\( \
+             -type d -exec sh -c 'for p; do m=$(stat -c %Y -- \"$p\" 2>/dev/null || echo 0); printf \"D\\t0\\t%s\\t%s\\0\" \"$m\" \"$p\"; done' _ '{{}}' + \
+             -o -type f -exec sh -c 'for p; do meta=$(stat -c \"%s\\t%Y\" -- \"$p\" 2>/dev/null || printf \"0\\t0\"); printf \"F\\t%s\\t%s\\0\" \"$meta\" \"$p\"; done' _ '{{}}' + \\); \
+             elif [ -f {q_root} ]; then meta=$(stat -c \"%s\\t%Y\" -- {q_root} 2>/dev/null || printf \"0\\t0\"); printf 'R\\t%s\\t%s\\0' \"$meta\" {q_base}; fi"
+        );
+        let listing = run_ssh_exec_capture(
+            handle,
+            &list_cmd,
+            Duration::from_secs(10),
+            512 * 1024,
+        )
+        .await?;
+
+        let parent_prefix = if parent == "/" { "" } else { parent };
+        for record in listing.split(|b| *b == 0) {
+            if record.is_empty() || entries.len() >= MAX_CLIPBOARD_FILE_ENTRIES {
+                continue;
+            }
+            let line = String::from_utf8_lossy(record);
+            let mut parts = line.splitn(4, '\t');
+            let (Some(tag), Some(size_s), Some(mtime_s), Some(rel_str)) =
+                (parts.next(), parts.next(), parts.next(), parts.next())
+            else {
+                continue;
+            };
+            let Some(clean_rel) = sanitize_relative_clipboard_path(rel_str) else {
+                continue;
+            };
+            let rel_path = clean_rel.to_string_lossy().replace('/', "\\");
+            let size = size_s.trim().parse::<u64>().unwrap_or(0);
+            let mtime_ms = mtime_s
+                .trim()
+                .parse::<u64>()
+                .unwrap_or(0)
+                .saturating_mul(1000);
+            match tag {
+                "D" => {
+                    entries.push(virtual_clipboard::VirtualClipboardEntry {
+                        rel_path,
+                        size: 0,
+                        last_modified_ms: mtime_ms,
+                        is_directory: true,
+                    });
+                    mapped_remote_paths.push(None);
+                }
+                "R" => {
+                    entries.push(virtual_clipboard::VirtualClipboardEntry {
+                        rel_path,
+                        size,
+                        last_modified_ms: mtime_ms,
+                        is_directory: false,
+                    });
+                    mapped_remote_paths.push(Some(remote_root.to_string()));
+                }
+                "F" => {
+                    entries.push(virtual_clipboard::VirtualClipboardEntry {
+                        rel_path,
+                        size,
+                        last_modified_ms: mtime_ms,
+                        is_directory: false,
+                    });
+                    mapped_remote_paths.push(Some(format!("{parent_prefix}/{rel_str}")));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if entries.is_empty() {
+        return Ok(VncSshClipboardPullResponse {
+            kind: "none",
+            mode: "virtual",
+            count: 0,
+            signature: None,
+            sequence: None,
+        });
+    }
+
+    let count = entries
+        .iter()
+        .filter(|e| !e.is_directory)
+        .count()
+        .max(entries.len());
+    let provider: Arc<dyn virtual_clipboard::VirtualFileProvider> = Arc::new(SshVirtualFileProvider {
+        handle: Arc::clone(handle),
+        runtime: tokio::runtime::Handle::current(),
+        remote_paths: mapped_remote_paths,
+    });
+    let sequence = virtual_clipboard::set_virtual_clipboard_files(entries, provider)?;
+    clear_staged_clipboard(state, sequence.clone()).await;
+
+    Ok(VncSshClipboardPullResponse {
+        kind: "files",
+        mode: "virtual",
+        count,
+        signature: Some(signature),
+        sequence: Some(sequence),
+    })
+}
+
 async fn pull_vnc_files_over_ssh(
     state: &AppState,
-    handle: &russh::client::Handle<SshClientHandler>,
+    handle: &Arc<russh::client::Handle<SshClientHandler>>,
     display: &str,
     last_signature: &str,
 ) -> Result<VncSshClipboardPullResponse> {
@@ -2628,6 +3200,11 @@ async fn pull_vnc_files_over_ssh(
     if remote_paths.is_empty() {
         return Ok(VncSshClipboardPullResponse {
             kind: "none",
+            mode: if virtual_clipboard::is_supported() {
+                "virtual"
+            } else {
+                "staged"
+            },
             count: 0,
             signature: None,
             sequence: None,
@@ -2643,10 +3220,19 @@ async fn pull_vnc_files_over_ssh(
     if last_signature == signature {
         return Ok(VncSshClipboardPullResponse {
             kind: "unchanged",
+            mode: if virtual_clipboard::is_supported() {
+                "virtual"
+            } else {
+                "staged"
+            },
             count: 0,
             signature: Some(signature),
             sequence: None,
         });
+    }
+
+    if virtual_clipboard::is_supported() {
+        return pull_vnc_files_virtual(state, handle, &remote_paths, signature).await;
     }
 
     sweep_stale_remote_batches(state).await;
@@ -2757,6 +3343,7 @@ async fn pull_vnc_files_over_ssh(
             }
             Ok(VncSshClipboardPullResponse {
                 kind: "files",
+                mode: "staged",
                 count,
                 signature: Some(signature),
                 sequence: Some(sequence),
@@ -2787,6 +3374,11 @@ async fn vnc_ssh_clipboard_pull(
             with_no_store(
                 Json(VncSshClipboardPullResponse {
                     kind: "none",
+                    mode: if virtual_clipboard::is_supported() {
+                        "virtual"
+                    } else {
+                        "staged"
+                    },
                     count: 0,
                     signature: None,
                     sequence: None,
@@ -3352,6 +3944,7 @@ mod tests {
             clipboard_snapshot: Arc::new(tokio::sync::Mutex::new(None)),
             remote_staging: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
             active_remote_clipboard: Arc::new(tokio::sync::Mutex::new(None)),
+            active_virtual_sequence: Arc::new(tokio::sync::Mutex::new(None)),
         };
 
         let mut ok_localhost = axum::http::HeaderMap::new();

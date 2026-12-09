@@ -156,6 +156,13 @@ function RdpSession({ session, visible, update, onZoomChange, onRdpResolutionCha
   const bannerTimerRef = useRef(null);
   const remoteStageRunRef = useRef(0);
   const activeRemoteBatchRef = useRef('');
+  const clipboardWsRef = useRef(null);
+  const clipboardModeRef = useRef('staged');
+  const offerIdRef = useRef(0);
+  const offeredFilesRef = useRef(null);
+  const activeVirtualTransferRef = useRef(null);
+  const virtualFetchQueueRef = useRef(Promise.resolve());
+  const cancelledTransfersRef = useRef(new Set());
   const [rdpResolution, setRdpResolution] = useState(() => session.profile.resolution || 'auto');
   const rdpResolutionRef = useRef(rdpResolution);
   rdpResolutionRef.current = rdpResolution;
@@ -532,7 +539,75 @@ function RdpSession({ session, visible, update, onZoomChange, onRdpResolutionCha
             });
 
             if (rdp.RdpFileTransferProvider) {
-              fileTransfer = new rdp.RdpFileTransferProvider({ chunkSize: 64 * 1024 });
+              const storageBackend = {
+                name: 'rdp-workspace-stream',
+                async createWriteHandle() {
+                  const active = activeVirtualTransferRef.current;
+                  if (!active) {
+                    const chunks = [];
+                    let total = 0;
+                    return {
+                      get bytesWritten() { return total; },
+                      async write(chunk) {
+                        chunks.push(new Uint8Array(chunk));
+                        total += chunk.byteLength;
+                      },
+                      async finalize() {
+                        return new Blob(chunks);
+                      },
+                      async abort() {
+                        chunks.length = 0;
+                      },
+                    };
+                  }
+                  const transferId = active.transferId;
+                  let written = 0;
+                  let aborted = false;
+                  return {
+                    get bytesWritten() { return written; },
+                    async write(chunk) {
+                      const ws = clipboardWsRef.current;
+                      if (aborted || active.finalized || cancelledTransfersRef.current.has(transferId) || !ws || ws.readyState !== WebSocket.OPEN) {
+                        throw new Error('Transfer clipboard dibatalkan atau terputus.');
+                      }
+                      while (ws.bufferedAmount > 4 * 1024 * 1024) {
+                        await new Promise(resolve => setTimeout(resolve, 15));
+                        if (cancelledTransfersRef.current.has(transferId) || ws.readyState !== WebSocket.OPEN) {
+                          throw new Error('Transfer clipboard dibatalkan.');
+                        }
+                      }
+                      const bytes = chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk);
+                      const frame = new Uint8Array(4 + bytes.byteLength);
+                      new DataView(frame.buffer).setUint32(0, transferId, false);
+                      frame.set(bytes, 4);
+                      ws.send(frame);
+                      written += bytes.byteLength;
+                    },
+                    async finalize() {
+                      if (!active.finalized) {
+                        active.finalized = true;
+                        const ws = clipboardWsRef.current;
+                        if (ws && ws.readyState === WebSocket.OPEN) {
+                          ws.send(JSON.stringify({ type: 'end', transferId }));
+                        }
+                      }
+                      return new Blob([]);
+                    },
+                    async abort() {
+                      aborted = true;
+                      if (!active.finalized) {
+                        active.finalized = true;
+                        const ws = clipboardWsRef.current;
+                        if (ws && ws.readyState === WebSocket.OPEN) {
+                          ws.send(JSON.stringify({ type: 'error', transferId, message: 'Transfer dibatalkan.' }));
+                        }
+                      }
+                    },
+                  };
+                },
+                async dispose() {},
+              };
+              fileTransfer = new rdp.RdpFileTransferProvider({ chunkSize: 64 * 1024, storageBackend });
               const origSetSession = fileTransfer.setSession.bind(fileTransfer);
               fileTransfer.setSession = (liveSession) => {
                 rdpSessionRef.current = liveSession;
@@ -554,15 +629,32 @@ function RdpSession({ session, visible, update, onZoomChange, onRdpResolutionCha
               });
               fileTransfer.on('download-progress', (progress) => {
                 if (cancelled) return;
-                showBanner({
-                  kind: 'progress',
-                  text: `Menyalin ${progress.fileName} ke clipboard PC (${Math.round(progress.percentage)}%)…`,
-                });
+                const text = activeVirtualTransferRef.current
+                  ? `Mengirim ${progress.fileName} ke folder PC (${Math.round(progress.percentage)}%)…`
+                  : `Menyalin ${progress.fileName} ke clipboard PC (${Math.round(progress.percentage)}%)…`;
+                showBanner({ kind: 'progress', text });
               });
               fileTransfer.on('files-available', (files) => {
-                if (!cancelled && Array.isArray(files) && files.length > 0) {
-                  stageRemoteRdpFilesRef.current?.(files);
+                if (cancelled || !Array.isArray(files) || files.length === 0) return;
+                const ws = clipboardWsRef.current;
+                if (clipboardModeRef.current === 'virtual' && ws && ws.readyState === WebSocket.OPEN) {
+                  const offerId = ++offerIdRef.current;
+                  offeredFilesRef.current = { offerId, files };
+                  ws.send(JSON.stringify({
+                    type: 'offer',
+                    offerId,
+                    files: files.map((file, index) => ({
+                      index,
+                      name: file.name,
+                      path: file.path || '',
+                      size: Number(file.size) || 0,
+                      lastModified: Number(file.lastModified) || 0,
+                      isDirectory: Boolean(file.isDirectory),
+                    })),
+                  }));
+                  return;
                 }
+                stageRemoteRdpFilesRef.current?.(files);
               });
               fileTransfer.on('format-list-response', (accepted) => {
                 if (cancelled) return;
@@ -635,6 +727,123 @@ function RdpSession({ session, visible, update, onZoomChange, onRdpResolutionCha
       desktop?.remove();
     };
   }, [session, update, showBanner]);
+
+  useEffect(() => {
+    if (!live) {
+      clipboardModeRef.current = 'staged';
+      try { clipboardWsRef.current?.close(); } catch {}
+      clipboardWsRef.current = null;
+      return;
+    }
+
+    let closed = false;
+    const wsUrl = gatewayUrl('/api/clipboard/remote/channel');
+    wsUrl.protocol = wsUrl.protocol === 'https:' ? 'wss:' : 'ws:';
+    const ws = new WebSocket(wsUrl.href);
+    clipboardWsRef.current = ws;
+
+    ws.onmessage = (event) => {
+      if (closed || typeof event.data !== 'string') return;
+      let msg;
+      try {
+        msg = JSON.parse(event.data);
+      } catch {
+        return;
+      }
+      if (msg.type === 'hello') {
+        clipboardModeRef.current = msg.mode === 'virtual' ? 'virtual' : 'staged';
+        return;
+      }
+      if (msg.type === 'offered') {
+        if (msg.sequence) lastClipSeqRef.current = msg.sequence;
+        showBanner({
+          kind: 'done',
+          text: `${msg.count || 1} item disalin dari RDP — langsung tekan Ctrl+V di folder PC.`,
+        }, 2600);
+        return;
+      }
+      if (msg.type === 'offerError') {
+        showBanner({
+          kind: 'error',
+          text: msg.message || 'Gagal menyiapkan clipboard RDP.',
+        }, 4500);
+        return;
+      }
+      if (msg.type === 'cancel') {
+        cancelledTransfersRef.current.add(msg.transferId);
+        return;
+      }
+      if (msg.type === 'fetch') {
+        virtualFetchQueueRef.current = virtualFetchQueueRef.current.then(async () => {
+          if (closed || ws.readyState !== WebSocket.OPEN) return;
+          const { transferId, offerId, fileIndex } = msg;
+          const provider = fileTransferRef.current;
+          const offered = offeredFilesRef.current;
+          const fileInfo = offered && offered.offerId === offerId ? offered.files?.[fileIndex] : null;
+          if (!provider || !fileInfo || fileInfo.isDirectory) {
+            if (ws.readyState === WebSocket.OPEN) {
+              ws.send(JSON.stringify({
+                type: 'error',
+                transferId,
+                message: 'File tidak lagi tersedia di sesi RDP.',
+              }));
+            }
+            return;
+          }
+          if (cancelledTransfersRef.current.has(transferId)) {
+            cancelledTransfersRef.current.delete(transferId);
+            return;
+          }
+          const transferState = { transferId, finalized: false };
+          activeVirtualTransferRef.current = transferState;
+          let succeeded = false;
+          try {
+            const { completion } = provider.downloadFile(fileInfo, fileIndex);
+            await completion;
+            if (!transferState.finalized && ws.readyState === WebSocket.OPEN) {
+              transferState.finalized = true;
+              ws.send(JSON.stringify({ type: 'end', transferId }));
+            }
+            succeeded = true;
+          } catch (error) {
+            if (!transferState.finalized && ws.readyState === WebSocket.OPEN) {
+              transferState.finalized = true;
+              ws.send(JSON.stringify({
+                type: 'error',
+                transferId,
+                message: String(error?.message || error || 'Gagal membaca file dari RDP.'),
+              }));
+            }
+          } finally {
+            cancelledTransfersRef.current.delete(transferId);
+            if (activeVirtualTransferRef.current === transferState) {
+              activeVirtualTransferRef.current = null;
+            }
+            if (succeeded && !closed) {
+              showBanner({
+                kind: 'done',
+                text: `Selesai mengirim ${fileInfo.name} ke folder PC.`,
+              }, 2200);
+            }
+          }
+        });
+      }
+    };
+
+    ws.onclose = () => {
+      if (clipboardWsRef.current === ws) {
+        clipboardWsRef.current = null;
+        clipboardModeRef.current = 'staged';
+      }
+    };
+
+    return () => {
+      closed = true;
+      clipboardModeRef.current = 'staged';
+      if (clipboardWsRef.current === ws) clipboardWsRef.current = null;
+      try { ws.close(); } catch {}
+    };
+  }, [live, showBanner]);
 
   useEffect(() => {
     if (!live || !visible) return;
@@ -1210,7 +1419,9 @@ function VncSession({ session, visible, update, onZoomChange, onVncResolutionCha
         if (data?.sequence) lastClipSeqRef.current = data.sequence;
         showBanner({
           kind: 'done',
-          text: `${data.count || 1} item dari VNC siap ditempel di PC — langsung tekan Ctrl+V di folder tujuan.`,
+          text: data?.mode === 'virtual'
+            ? `${data.count || 1} item disalin dari VNC — langsung tekan Ctrl+V di folder PC.`
+            : `${data.count || 1} item dari VNC siap ditempel di PC — langsung tekan Ctrl+V di folder tujuan.`,
         }, 3200);
       }
     } catch {} finally {
