@@ -1,4 +1,11 @@
+mod ftp_client;
+mod remote_files;
+mod s3_client;
+mod sftp_client;
+mod ssh_terminal;
 mod virtual_clipboard;
+mod webdav_client;
+mod xml_util;
 
 use std::{
     collections::HashMap,
@@ -193,8 +200,11 @@ struct AppState {
     address: SocketAddr,
     allowed_origins: Arc<Vec<String>>,
     sessions: Arc<Semaphore>,
+    file_permits: Arc<Semaphore>,
     tunnels: Arc<Mutex<HashMap<String, PendingTunnel>>>,
     ssh_sessions: Arc<Mutex<HashMap<String, ActiveSshSession>>>,
+    ssh_terminals: Arc<Mutex<HashMap<String, ssh_terminal::PendingSshTerminal>>>,
+    file_sessions: Arc<Mutex<HashMap<String, remote_files::ActiveFileSession>>>,
     store: Arc<WorkspaceStore>,
     clipboard_snapshot: Arc<Mutex<Option<ClipboardSnapshot>>>,
     remote_staging: Arc<Mutex<HashMap<String, StagedRemoteClipboard>>>,
@@ -981,7 +991,7 @@ struct ActiveSshSession {
     vnc_port: u16,
 }
 
-struct SshClientHandler {
+pub(crate) struct SshClientHandler {
     expected_fingerprint: Option<String>,
     observed_fingerprint: Arc<std::sync::Mutex<Option<String>>>,
 }
@@ -1009,7 +1019,7 @@ impl russh::client::Handler for SshClientHandler {
 }
 
 #[derive(Debug)]
-enum SshTunnelFailure {
+pub(crate) enum SshTunnelFailure {
     AuthFailed(&'static str),
     HostKeyMismatch(&'static str),
     Timeout(&'static str),
@@ -1017,7 +1027,7 @@ enum SshTunnelFailure {
 }
 
 impl SshTunnelFailure {
-    fn status_and_message(&self) -> (StatusCode, &'static str) {
+    pub(crate) fn status_and_message(&self) -> (StatusCode, &'static str) {
         match *self {
             Self::AuthFailed(msg) => (StatusCode::UNAUTHORIZED, msg),
             Self::HostKeyMismatch(msg) => (StatusCode::FORBIDDEN, msg),
@@ -1075,9 +1085,43 @@ pub fn gateway_router_with_store(
     allowed_origins: Vec<String>,
     store: Arc<WorkspaceStore>,
 ) -> Router {
+    ensure_rustls_provider();
     Router::new()
         .route("/gateway", get(upgrade))
         .route("/vnc", get(vnc_upgrade))
+        .route(
+            "/api/ssh/terminal/connect",
+            post(ssh_terminal_connect).options(api_preflight),
+        )
+        .route("/api/ssh/terminal", get(ssh_terminal_upgrade))
+        .route(
+            "/api/files/connect",
+            post(files_connect).options(api_preflight),
+        )
+        .route(
+            "/api/files/disconnect",
+            post(files_disconnect).options(api_preflight),
+        )
+        .route("/api/files/list", post(files_list).options(api_preflight))
+        .route(
+            "/api/files/download",
+            post(files_download).options(api_preflight),
+        )
+        .route(
+            "/api/files/upload",
+            post(files_upload)
+                .options(api_preflight)
+                .layer(DefaultBodyLimit::max(remote_files::MAX_FILE_DOWNLOAD_BYTES)),
+        )
+        .route("/api/files/mkdir", post(files_mkdir).options(api_preflight))
+        .route(
+            "/api/files/rename",
+            post(files_rename).options(api_preflight),
+        )
+        .route(
+            "/api/files/delete",
+            post(files_delete).options(api_preflight),
+        )
         .route(
             "/api/vnc-tunnel",
             post(vnc_tunnel).options(api_preflight),
@@ -1150,8 +1194,11 @@ pub fn gateway_router_with_store(
             address,
             allowed_origins: Arc::new(allowed_origins),
             sessions: Arc::new(Semaphore::new(12)),
+            file_permits: Arc::new(Semaphore::new(24)),
             tunnels: Arc::new(Mutex::new(HashMap::new())),
             ssh_sessions: Arc::new(Mutex::new(HashMap::new())),
+            ssh_terminals: Arc::new(Mutex::new(HashMap::new())),
+            file_sessions: Arc::new(Mutex::new(HashMap::new())),
             store,
             clipboard_snapshot: Arc::new(Mutex::new(None)),
             remote_staging: Arc::new(Mutex::new(HashMap::new())),
@@ -1160,7 +1207,15 @@ pub fn gateway_router_with_store(
         })
 }
 
-fn normalize_host(raw: &str) -> Option<&str> {
+#[allow(deprecated)]
+pub(crate) fn ensure_rustls_provider() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    });
+}
+
+pub(crate) fn normalize_host(raw: &str) -> Option<&str> {
     let host = raw.trim();
     let host = host
         .strip_prefix('[')
@@ -1254,6 +1309,10 @@ fn with_cors(mut response: Response, origin: &str) -> Response {
         headers.insert(
             header::ACCESS_CONTROL_ALLOW_HEADERS,
             HeaderValue::from_static("Content-Type"),
+        );
+        headers.insert(
+            header::ACCESS_CONTROL_EXPOSE_HEADERS,
+            HeaderValue::from_static("Content-Disposition"),
         );
         headers.insert(header::VARY, HeaderValue::from_static("Origin"));
     }
@@ -2281,13 +2340,27 @@ fn parse_ssh_upload_envelope(body: &[u8]) -> Result<(SshUploadMeta, &[u8])> {
     Ok((meta, &body[4 + meta_len..]))
 }
 
-async fn open_ssh_client(
+pub(crate) async fn open_ssh_client_with_key(
     ssh_host: &str,
     ssh_port: u16,
     ssh_username: &str,
     ssh_password: &str,
+    ssh_private_key: &str,
     ssh_fingerprint: &str,
 ) -> Result<(russh::client::Handle<SshClientHandler>, String)> {
+    let private_key_pem = ssh_private_key.trim();
+    let decoded_key = if private_key_pem.is_empty() {
+        None
+    } else {
+        let passphrase = (!ssh_password.is_empty()).then_some(ssh_password);
+        let key = russh::keys::decode_secret_key(private_key_pem, passphrase).map_err(|error| {
+            anyhow::Error::new(error).context(SshTunnelFailure::AuthFailed(
+                "Private key SSH tidak valid atau passphrase salah.",
+            ))
+        })?;
+        Some(key)
+    };
+
     let expected = strip_sha256_prefix(ssh_fingerprint);
     let expected_fingerprint = (!expected.is_empty()).then(|| expected.to_string());
     let observed = Arc::new(std::sync::Mutex::new(None));
@@ -2330,34 +2403,62 @@ async fn open_ssh_client(
         }
     };
 
-    let auth_ok = timeout(Duration::from_secs(15), async {
-        let result = handle
-            .authenticate_password(ssh_username, ssh_password)
-            .await?;
-        if matches!(result, russh::client::AuthResult::Success) {
-            return Ok::<bool, russh::Error>(true);
+    let auth_ok = if let Some(key) = decoded_key {
+        let is_rsa = key.algorithm().is_rsa();
+        let key_arc = Arc::new(key);
+        let rsa_hash = if is_rsa {
+            match timeout(Duration::from_secs(2), handle.best_supported_rsa_hash()).await {
+                Ok(Ok(Some(Some(alg)))) => Some(alg),
+                _ => Some(russh::keys::HashAlg::Sha256),
+            }
+        } else {
+            None
+        };
+        let pub_auth = timeout(
+            Duration::from_secs(15),
+            handle.authenticate_publickey(
+                ssh_username,
+                russh::keys::PrivateKeyWithHashAlg::new(key_arc, rsa_hash),
+            ),
+        )
+        .await;
+        match pub_auth {
+            Ok(Ok(result)) => Ok(Ok(matches!(result, russh::client::AuthResult::Success))),
+            Ok(Err(err)) => Ok(Err(err)),
+            Err(elapsed) => Err(elapsed),
         }
-        let mut response = handle
-            .authenticate_keyboard_interactive_start(ssh_username, None::<String>)
-            .await?;
-        for _ in 0..5 {
-            match response {
-                russh::client::KeyboardInteractiveAuthResponse::Success => return Ok(true),
-                russh::client::KeyboardInteractiveAuthResponse::Failure { .. } => return Ok(false),
-                russh::client::KeyboardInteractiveAuthResponse::InfoRequest { prompts, .. } => {
-                    let answers = prompts
-                        .into_iter()
-                        .map(|_| ssh_password.to_string())
-                        .collect();
-                    response = handle
-                        .authenticate_keyboard_interactive_respond(answers)
-                        .await?;
+    } else {
+        timeout(Duration::from_secs(15), async {
+            let result = handle
+                .authenticate_password(ssh_username, ssh_password)
+                .await?;
+            if matches!(result, russh::client::AuthResult::Success) {
+                return Ok::<bool, russh::Error>(true);
+            }
+            let mut response = handle
+                .authenticate_keyboard_interactive_start(ssh_username, None::<String>)
+                .await?;
+            for _ in 0..5 {
+                match response {
+                    russh::client::KeyboardInteractiveAuthResponse::Success => return Ok(true),
+                    russh::client::KeyboardInteractiveAuthResponse::Failure { .. } => {
+                        return Ok(false);
+                    }
+                    russh::client::KeyboardInteractiveAuthResponse::InfoRequest { prompts, .. } => {
+                        let answers = prompts
+                            .into_iter()
+                            .map(|_| ssh_password.to_string())
+                            .collect();
+                        response = handle
+                            .authenticate_keyboard_interactive_respond(answers)
+                            .await?;
+                    }
                 }
             }
-        }
-        Ok(false)
-    })
-    .await;
+            Ok(false)
+        })
+        .await
+    };
 
     match auth_ok {
         Ok(Ok(true)) => {}
@@ -2366,7 +2467,7 @@ async fn open_ssh_client(
                 .disconnect(russh::Disconnect::ByApplication, "", "en")
                 .await;
             return Err(anyhow::Error::new(SshTunnelFailure::AuthFailed(
-                "Autentikasi SSH gagal. Periksa username dan password SSH.",
+                "Autentikasi SSH gagal. Periksa username, password, atau private key SSH.",
             )));
         }
         Ok(Err(error)) => {
@@ -2374,7 +2475,7 @@ async fn open_ssh_client(
                 .disconnect(russh::Disconnect::ByApplication, "", "en")
                 .await;
             return Err(anyhow::Error::new(error).context(SshTunnelFailure::AuthFailed(
-                "Autentikasi SSH gagal. Periksa username dan password SSH.",
+                "Autentikasi SSH gagal. Periksa username, password, atau private key SSH.",
             )));
         }
         Err(_) => {
@@ -2394,6 +2495,24 @@ async fn open_ssh_client(
         .unwrap_or_default();
 
     Ok((handle, fingerprint))
+}
+
+async fn open_ssh_client(
+    ssh_host: &str,
+    ssh_port: u16,
+    ssh_username: &str,
+    ssh_password: &str,
+    ssh_fingerprint: &str,
+) -> Result<(russh::client::Handle<SshClientHandler>, String)> {
+    open_ssh_client_with_key(
+        ssh_host,
+        ssh_port,
+        ssh_username,
+        ssh_password,
+        "",
+        ssh_fingerprint,
+    )
+    .await
 }
 
 async fn open_ssh_vnc_tunnel(
@@ -3529,6 +3648,444 @@ async fn vnc_tunnel(
 }
 
 #[derive(Deserialize)]
+struct SshTerminalWsQuery {
+    #[serde(default)]
+    token: String,
+}
+
+async fn ssh_terminal_connect(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<ssh_terminal::SshTerminalConnectRequest>,
+) -> Response {
+    let Some(origin) = validated_origin(&state, &headers) else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    let origin = origin.to_owned();
+
+    let Some(ssh_host) = normalize_host(&request.host).map(str::to_owned) else {
+        return with_cors(
+            (StatusCode::BAD_REQUEST, "Host atau port SSH tidak valid.").into_response(),
+            &origin,
+        );
+    };
+    let ssh_username = request.username.trim();
+    if request.port == 0 || ssh_username.is_empty() {
+        return with_cors(
+            (
+                StatusCode::BAD_REQUEST,
+                "Username SSH dan port SSH wajib diisi dengan benar.",
+            )
+                .into_response(),
+            &origin,
+        );
+    }
+
+    // Sweep expired pending terminal handshakes (> 30s)
+    {
+        let mut guard = state.ssh_terminals.lock().await;
+        let now = Instant::now();
+        let expired: Vec<String> = guard
+            .iter()
+            .filter(|(_, item)| now.duration_since(item.created_at) > Duration::from_secs(30))
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in expired {
+            if let Some(entry) = guard.remove(&key) {
+                tokio::spawn(async move {
+                    let _ = entry
+                        .handle
+                        .disconnect(russh::Disconnect::ByApplication, "", "en")
+                        .await;
+                });
+            }
+        }
+    }
+
+    let Ok(permit) = state.sessions.clone().try_acquire_owned() else {
+        return with_cors(
+            (StatusCode::SERVICE_UNAVAILABLE, "Gateway sedang sibuk.").into_response(),
+            &origin,
+        );
+    };
+
+    let (handle, channel, fingerprint) = match ssh_terminal::open_terminal_verified(
+        &ssh_host,
+        request.port,
+        ssh_username,
+        &request.password,
+        &request.private_key,
+        &request.fingerprint,
+        request.cols,
+        request.rows,
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(error) => {
+            eprintln!("SSH terminal connect failed: {error:#}");
+            let (status, message) = ssh_terminal::context_map_ssh_err(&error);
+            return with_cors((status, message).into_response(), &origin);
+        }
+    };
+
+    let mut random_bytes = [0u8; 24];
+    rand::rng().fill_bytes(&mut random_bytes);
+    let token: String = random_bytes.iter().map(|b| format!("{b:02x}")).collect();
+
+    state.ssh_terminals.lock().await.insert(
+        token.clone(),
+        ssh_terminal::PendingSshTerminal {
+            handle: Arc::new(handle),
+            channel,
+            permit,
+            created_at: Instant::now(),
+        },
+    );
+
+    let terminals = Arc::clone(&state.ssh_terminals);
+    let cleanup_token = token.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        if let Some(stale) = terminals.lock().await.remove(&cleanup_token) {
+            let _ = stale
+                .handle
+                .disconnect(russh::Disconnect::ByApplication, "", "en")
+                .await;
+        }
+    });
+
+    with_cors(
+        with_no_store(
+            Json(ssh_terminal::SshTerminalConnectResponse { token, fingerprint }).into_response(),
+        ),
+        &origin,
+    )
+}
+
+async fn ssh_terminal_upgrade(
+    State(state): State<AppState>,
+    Query(query): Query<SshTerminalWsQuery>,
+    headers: HeaderMap,
+    ws: WebSocketUpgrade,
+) -> Response {
+    if validated_origin(&state, &headers).is_none() {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let Some(pending) = state.ssh_terminals.lock().await.remove(query.token.trim()) else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            "Token terminal SSH tidak valid atau kedaluwarsa.",
+        )
+            .into_response();
+    };
+    if pending.created_at.elapsed() > Duration::from_secs(30) {
+        tokio::spawn(async move {
+            let _ = pending
+                .handle
+                .disconnect(russh::Disconnect::ByApplication, "", "en")
+                .await;
+        });
+        return (
+            StatusCode::UNAUTHORIZED,
+            "Token terminal SSH kedaluwarsa.",
+        )
+            .into_response();
+    }
+    ws.max_message_size(2 * 1024 * 1024)
+        .on_upgrade(move |socket| async move {
+            let _permit = pending.permit;
+            ssh_terminal::relay_ssh_terminal(socket, pending.channel, pending.handle).await;
+        })
+}
+
+#[derive(Deserialize)]
+struct TokenOnlyRequest {
+    token: String,
+}
+
+#[derive(Deserialize)]
+struct FilePathRequest {
+    token: String,
+    #[serde(default)]
+    path: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FileMkdirRequest {
+    token: String,
+    #[serde(default)]
+    path: String,
+    name: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FileRenameRequest {
+    token: String,
+    from: String,
+    new_name: String,
+    #[serde(default)]
+    is_dir: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FileDeleteRequest {
+    token: String,
+    path: String,
+    #[serde(default)]
+    is_dir: bool,
+}
+
+async fn get_file_backend(
+    state: &AppState,
+    token: &str,
+) -> Option<Arc<Mutex<remote_files::FileSessionBackend>>> {
+    let mut guard = state.file_sessions.lock().await;
+    let entry = guard.get_mut(token.trim())?;
+    entry.last_used = Instant::now();
+    Some(Arc::clone(&entry.backend))
+}
+
+async fn files_connect(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<remote_files::FileConnectRequest>,
+) -> Response {
+    let Some(origin) = validated_origin(&state, &headers) else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    let origin = origin.to_owned();
+
+    remote_files::sweep_stale_file_sessions(&state.file_sessions).await;
+
+    let Ok(permit) = state.file_permits.clone().try_acquire_owned() else {
+        return with_cors(
+            (StatusCode::SERVICE_UNAVAILABLE, "Terlalu banyak sesi file manager aktif.").into_response(),
+            &origin,
+        );
+    };
+
+    let (backend, protocol, root_path, fingerprint) =
+        match remote_files::FileSessionBackend::connect(request).await {
+            Ok(res) => res,
+            Err(error) => {
+                let (status, msg) = remote_files::map_connect_error(&error);
+                return with_cors((status, msg).into_response(), &origin);
+            }
+        };
+
+    let mut random_bytes = [0u8; 24];
+    rand::rng().fill_bytes(&mut random_bytes);
+    let token: String = random_bytes.iter().map(|b| format!("{b:02x}")).collect();
+
+    state.file_sessions.lock().await.insert(
+        token.clone(),
+        remote_files::ActiveFileSession {
+            backend: Arc::new(Mutex::new(backend)),
+            last_used: Instant::now(),
+            _permit: permit,
+        },
+    );
+
+    with_cors(
+        with_no_store(
+            Json(remote_files::FileConnectResponse {
+                token,
+                protocol,
+                root_path,
+                fingerprint,
+            })
+            .into_response(),
+        ),
+        &origin,
+    )
+}
+
+async fn files_disconnect(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<TokenOnlyRequest>,
+) -> Response {
+    let Some(origin) = validated_origin(&state, &headers) else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    let origin = origin.to_owned();
+    if let Some(session) = state.file_sessions.lock().await.remove(request.token.trim()) {
+        tokio::spawn(async move {
+            if let Ok(inner) = Arc::try_unwrap(session.backend) {
+                inner.into_inner().close().await;
+            }
+        });
+    }
+    with_cors(with_no_store(StatusCode::NO_CONTENT.into_response()), &origin)
+}
+
+async fn files_list(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<FilePathRequest>,
+) -> Response {
+    let Some(origin) = validated_origin(&state, &headers) else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    let origin = origin.to_owned();
+    let Some(backend) = get_file_backend(&state, &request.token).await else {
+        return with_cors(
+            (StatusCode::UNAUTHORIZED, "Sesi file manager berakhir. Hubungkan ulang.").into_response(),
+            &origin,
+        );
+    };
+    let mut guard = backend.lock().await;
+    let resp = match guard.list(&request.path).await {
+        Ok(list) => with_no_store(Json(list).into_response()),
+        Err(error) => (StatusCode::BAD_GATEWAY, format!("{error:#}")).into_response(),
+    };
+    with_cors(resp, &origin)
+}
+
+async fn files_download(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<FilePathRequest>,
+) -> Response {
+    let Some(origin) = validated_origin(&state, &headers) else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    let origin = origin.to_owned();
+    let Some(backend) = get_file_backend(&state, &request.token).await else {
+        return with_cors(
+            (StatusCode::UNAUTHORIZED, "Sesi file manager berakhir. Hubungkan ulang.").into_response(),
+            &origin,
+        );
+    };
+    let file_name = sanitize_remote_filename(&request.path).unwrap_or_else(|| "download.bin".into());
+    let mut guard = backend.lock().await;
+    let resp = match guard.download(&request.path).await {
+        Ok(bytes) => {
+            let mut res = (StatusCode::OK, bytes).into_response();
+            res.headers_mut().insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/octet-stream"),
+            );
+            let safe_disp = file_name.replace('"', "_");
+            if let Ok(val) = HeaderValue::from_str(&format!("attachment; filename=\"{safe_disp}\"")) {
+                res.headers_mut().insert(header::CONTENT_DISPOSITION, val);
+            }
+            with_no_store(res)
+        }
+        Err(error) => (StatusCode::BAD_GATEWAY, format!("{error:#}")).into_response(),
+    };
+    with_cors(resp, &origin)
+}
+
+async fn files_upload(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let Some(origin) = validated_origin(&state, &headers) else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    let origin = origin.to_owned();
+    let (meta, file_bytes) = match remote_files::parse_file_upload_envelope(&body) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            return with_cors((StatusCode::BAD_REQUEST, format!("{error:#}")).into_response(), &origin);
+        }
+    };
+    let Some(safe_name) = sanitize_remote_filename(&meta.file_name) else {
+        return with_cors((StatusCode::BAD_REQUEST, "Nama file tidak valid.").into_response(), &origin);
+    };
+    let Some(backend) = get_file_backend(&state, &meta.token).await else {
+        return with_cors(
+            (StatusCode::UNAUTHORIZED, "Sesi file manager berakhir. Hubungkan ulang.").into_response(),
+            &origin,
+        );
+    };
+    let mut guard = backend.lock().await;
+    let resp = match guard.upload(&meta.path, &safe_name, file_bytes).await {
+        Ok(remote_path) => with_no_store(
+            Json(serde_json::json!({ "ok": true, "path": remote_path, "size": file_bytes.len() }))
+                .into_response(),
+        ),
+        Err(error) => (StatusCode::BAD_GATEWAY, format!("{error:#}")).into_response(),
+    };
+    with_cors(resp, &origin)
+}
+
+async fn files_mkdir(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<FileMkdirRequest>,
+) -> Response {
+    let Some(origin) = validated_origin(&state, &headers) else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    let origin = origin.to_owned();
+    let Some(backend) = get_file_backend(&state, &request.token).await else {
+        return with_cors(
+            (StatusCode::UNAUTHORIZED, "Sesi file manager berakhir. Hubungkan ulang.").into_response(),
+            &origin,
+        );
+    };
+    let mut guard = backend.lock().await;
+    let resp = match guard.mkdir(&request.path, &request.name).await {
+        Ok(created) => with_no_store(Json(serde_json::json!({ "ok": true, "path": created })).into_response()),
+        Err(error) => (StatusCode::BAD_GATEWAY, format!("{error:#}")).into_response(),
+    };
+    with_cors(resp, &origin)
+}
+
+async fn files_rename(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<FileRenameRequest>,
+) -> Response {
+    let Some(origin) = validated_origin(&state, &headers) else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    let origin = origin.to_owned();
+    let Some(backend) = get_file_backend(&state, &request.token).await else {
+        return with_cors(
+            (StatusCode::UNAUTHORIZED, "Sesi file manager berakhir. Hubungkan ulang.").into_response(),
+            &origin,
+        );
+    };
+    let mut guard = backend.lock().await;
+    let resp = match guard.rename(&request.from, &request.new_name, request.is_dir).await {
+        Ok(target) => with_no_store(Json(serde_json::json!({ "ok": true, "path": target })).into_response()),
+        Err(error) => (StatusCode::BAD_GATEWAY, format!("{error:#}")).into_response(),
+    };
+    with_cors(resp, &origin)
+}
+
+async fn files_delete(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<FileDeleteRequest>,
+) -> Response {
+    let Some(origin) = validated_origin(&state, &headers) else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    let origin = origin.to_owned();
+    let Some(backend) = get_file_backend(&state, &request.token).await else {
+        return with_cors(
+            (StatusCode::UNAUTHORIZED, "Sesi file manager berakhir. Hubungkan ulang.").into_response(),
+            &origin,
+        );
+    };
+    let mut guard = backend.lock().await;
+    let resp = match guard.delete(&request.path, request.is_dir).await {
+        Ok(()) => with_no_store(Json(serde_json::json!({ "ok": true })).into_response()),
+        Err(error) => (StatusCode::BAD_GATEWAY, format!("{error:#}")).into_response(),
+    };
+    with_cors(resp, &origin)
+}
+
+#[derive(Deserialize)]
 struct FingerprintRequest {
     host: String,
     port: u16,
@@ -3938,8 +4495,11 @@ mod tests {
             address: std::net::SocketAddr::from(([127, 0, 0, 1], 4175)),
             allowed_origins: Arc::new(vec!["http://tauri.localhost".to_string()]),
             sessions: Arc::new(tokio::sync::Semaphore::new(1)),
+            file_permits: Arc::new(tokio::sync::Semaphore::new(1)),
             tunnels: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
             ssh_sessions: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
+            ssh_terminals: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
+            file_sessions: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
             store: WorkspaceStore::open(temp_store_path),
             clipboard_snapshot: Arc::new(tokio::sync::Mutex::new(None)),
             remote_staging: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),

@@ -3421,7 +3421,7 @@ checksum = "20675572f6f24e9e76ef639bc5552774ed45f1c30e2951e1e99c59888861c539"
 
 [[package]]
 name = "rdp-workspace"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "axum",
  "rdpwebsite",
@@ -3438,20 +3438,25 @@ dependencies = [
 
 [[package]]
 name = "rdpwebsite"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "anyhow",
  "axum",
+ "base64 0.22.1",
+ "chrono",
  "ironrdp-rdcleanpath",
  "native-tls",
  "rand 0.10.4",
+ "reqwest",
  "russh",
+ "rustls",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "tokio",
  "tokio-native-tls",
  "tower-http",
+ "url",
 ]
 
 [[package]]

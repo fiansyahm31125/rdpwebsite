@@ -1,11 +1,14 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { isTauri } from '@tauri-apps/api/core';
-import { ArrowUpRight, Cable, ChevronUp, ClipboardCopy, ClipboardPaste, Expand, Laptop, Maximize2, Minimize2, Monitor, Palette, PanelLeftClose, PanelLeftOpen, Paperclip, Pencil, Plus, Search, Trash2, Upload, X } from 'lucide-react';
+import { ArrowUpRight, Cable, ChevronUp, ClipboardCopy, ClipboardPaste, Database, Expand, FolderLock, FolderOpen, Globe, Laptop, Maximize2, Minimize2, Monitor, Palette, PanelLeftClose, PanelLeftOpen, Paperclip, Pencil, Plus, Search, Terminal, Trash2, Upload, X } from 'lucide-react';
 import './style.css';
 import { UpdateNotice } from './UpdateNotice';
 import { WebModeControl } from './WebModeControl';
 import { ZoomControl } from './ZoomControl';
+import { SshTerminalSession } from './SshTerminalSession';
+import { FileManagerSession } from './FileManagerSession';
+import { PROTOCOLS, defaultPortForProtocol, destination, formatBytes, isFileProtocol, protocolBadge, protocolOf } from './protocols';
 import { DEFAULT_ZOOM, RDP_RESOLUTIONS, VNC_RESOLUTIONS, ZOOM_LEVELS, computeRdpTargetResolution, computeVncTargetResolution, computeZoomedSize, normalizeZoom } from './zoom';
 import {
   VNC_CLIPBOARD_ECHO_WINDOW_MS,
@@ -22,7 +25,39 @@ import { APPEARANCE_KEY, COLOR_MODES, STYLES, applyAppearance, getSystemMode, lo
 const storageKey = 'rdpworkspace.profiles.v1';
 const profilesMigratedKey = 'rdpworkspace.profiles.migrated.v1';
 const AUTO_FILE_CLIPBOARD_LIMIT_BYTES = 150 * 1024 * 1024;
-const defaults = { protocol: 'rdp', name: '', host: '', port: '3389', username: '', domain: '', fingerprint: '', resolution: 'auto', vncResolution: 'auto', zoom: DEFAULT_ZOOM, viewOnly: false, useSsh: false, sshPort: '22', sshUsername: '', sshFingerprint: '', savePassword: false, savedPassword: '', savedSshPassword: '' };
+const defaults = {
+  protocol: 'rdp',
+  name: '',
+  host: '',
+  port: '3389',
+  username: '',
+  domain: '',
+  fingerprint: '',
+  resolution: 'auto',
+  vncResolution: 'auto',
+  zoom: DEFAULT_ZOOM,
+  viewOnly: false,
+  useSsh: false,
+  sshPort: '22',
+  sshUsername: '',
+  sshFingerprint: '',
+  privateKey: '',
+  initialPath: '',
+  ftpSecurity: 'plain',
+  insecureTls: false,
+  webdavUrl: '',
+  s3Bucket: '',
+  s3Region: 'us-east-1',
+  s3Endpoint: '',
+  s3AccessKey: '',
+  s3PathStyle: false,
+  s3Prefix: '',
+  terminalFontSize: 14,
+  savePassword: false,
+  savedPassword: '',
+  savedSshPassword: '',
+  savedSessionToken: '',
+};
 let remoteModules;
 
 async function uploadFileViaSsh(session, file) {
@@ -48,14 +83,6 @@ async function uploadFileViaSsh(session, file) {
     throw new Error((await response.text()).trim() || `Gagal mengirim ${file.name}`);
   }
   return response.json();
-}
-
-function formatBytes(bytes) {
-  const value = Number(bytes) || 0;
-  if (value < 1024) return `${value} B`;
-  if (value < 1024 * 1024) return `${(value / 1024).toFixed(1)} KB`;
-  if (value < 1024 * 1024 * 1024) return `${(value / (1024 * 1024)).toFixed(1)} MB`;
-  return `${(value / (1024 * 1024 * 1024)).toFixed(2)} GB`;
 }
 
 function gatewayUrl(path) {
@@ -118,15 +145,6 @@ async function saveSharedAppearance(next) {
     body: JSON.stringify(next),
   });
   return response.ok;
-}
-
-function protocolOf(profile) {
-  return profile?.protocol === 'vnc' ? 'vnc' : 'rdp';
-}
-
-function destination(profile) {
-  const host = profile.host.includes(':') && !profile.host.startsWith('[') ? '[' + profile.host + ']' : profile.host;
-  return host + ':' + profile.port;
 }
 
 function resolveRdpSize(resolution, element) {
@@ -1860,9 +1878,33 @@ function VncSession({ session, visible, update, onZoomChange, onVncResolutionCha
   </section>;
 }
 
+function ProtocolIcon({ protocol }) {
+  switch (protocol) {
+    case 'ssh':
+      return <Terminal size={17}/>;
+    case 'sftp':
+      return <FolderLock size={17}/>;
+    case 'ftp':
+      return <FolderOpen size={17}/>;
+    case 'webdav':
+      return <Globe size={17}/>;
+    case 's3':
+      return <Database size={17}/>;
+    default:
+      return <Monitor size={17}/>;
+  }
+}
+
 function RemoteSession({ session, visible, update, onZoomChange, onRdpResolutionChange, onVncResolutionChange, focusMode, onToggleFocus }) {
-  if (protocolOf(session.profile) === 'vnc') {
+  const proto = protocolOf(session.profile);
+  if (proto === 'vnc') {
     return <VncSession session={session} visible={visible} update={update} onZoomChange={onZoomChange} onVncResolutionChange={onVncResolutionChange} focusMode={focusMode} onToggleFocus={onToggleFocus}/>;
+  }
+  if (proto === 'ssh') {
+    return <SshTerminalSession session={session} visible={visible} update={update} focusMode={focusMode} onToggleFocus={onToggleFocus}/>;
+  }
+  if (isFileProtocol(proto)) {
+    return <FileManagerSession session={session} visible={visible} update={update} focusMode={focusMode} onToggleFocus={onToggleFocus}/>;
   }
   return <RdpSession session={session} visible={visible} update={update} onZoomChange={onZoomChange} onRdpResolutionChange={onRdpResolutionChange} focusMode={focusMode} onToggleFocus={onToggleFocus}/>;
 }
@@ -1917,7 +1959,14 @@ function ProfileForm({ profile, save, remove, close }) {
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [probe, setProbe] = useState(null);
   const request = useRef(null);
-  const isVnc = form.protocol === 'vnc';
+  const keyFileInputRef = useRef(null);
+  const proto = form.protocol;
+  const isRdp = proto === 'rdp';
+  const isVnc = proto === 'vnc';
+  const isSshFamily = proto === 'ssh' || proto === 'sftp';
+  const isFtp = proto === 'ftp';
+  const isWebDav = proto === 'webdav';
+  const isS3 = proto === 's3';
 
   useEffect(() => () => request.current?.abort(), []);
 
@@ -1927,21 +1976,21 @@ function ProfileForm({ profile, save, remove, close }) {
     setProbe(null);
     setError('');
     const currentPort = String(form.port || '').trim();
-    const defaultPort = nextProtocol === 'vnc' ? '5900' : '3389';
-    const otherDefault = nextProtocol === 'vnc' ? '3389' : '5900';
-    const nextPort = !currentPort || currentPort === otherDefault ? defaultPort : currentPort;
+    const prevDefault = defaultPortForProtocol(form.protocol, form.ftpSecurity);
+    const nextDefault = defaultPortForProtocol(nextProtocol, form.ftpSecurity);
+    const nextPort = !currentPort || currentPort === prevDefault ? nextDefault : currentPort;
     setForm(previous => ({ ...previous, protocol: nextProtocol, port: nextPort }));
   };
 
   const field = (key) => ({
-    value: form[key],
+    value: form[key] ?? '',
     onChange: event => {
       const endpointChanged = key === 'host' || key === 'port';
       if (endpointChanged) {
         request.current?.abort();
         setProbe(null);
       }
-      setForm({ ...form, ...(endpointChanged ? { fingerprint: '' } : {}), [key]: event.target.value });
+      setForm({ ...form, ...(endpointChanged ? { fingerprint: '', sshFingerprint: '' } : {}), [key]: event.target.value });
     },
   });
 
@@ -1964,7 +2013,8 @@ function ProfileForm({ profile, save, remove, close }) {
       if (!controller.signal.aborted) setProbe({ error: failure.message });
     }
   }
-  return <Dialog title={profile?.id ? 'Edit koneksi' : 'Koneksi baru'} subtitle="Atur host RDP atau VNC yang ingin dibuka." close={close}>
+
+  return <Dialog title={profile?.id ? 'Edit koneksi' : 'Koneksi baru'} subtitle="Pilih protokol remote desktop, terminal, atau file manager." close={close}>
     <form onSubmit={event => {
       event.preventDefault();
       const host = form.host.trim();
@@ -1972,23 +2022,62 @@ function ProfileForm({ profile, save, remove, close }) {
       const username = form.username.trim();
       const sshUsername = form.sshUsername.trim();
       const sshPortNum = Number(form.sshPort || 22);
-      if (!name || !host || /[\s/\\?#@]/.test(host) || (!isVnc && !username)) {
-        setError(isVnc ? 'Isi nama dan host VNC dengan benar.' : 'Isi nama, host RDP, dan username dengan benar.');
+      const portNum = Number(form.port || defaultPortForProtocol(proto, form.ftpSecurity));
+
+      if (!name) {
+        setError('Nama koneksi wajib diisi.');
         return;
+      }
+      if (isWebDav) {
+        const rawUrl = form.webdavUrl.trim();
+        try {
+          const parsed = new URL(rawUrl);
+          if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+            throw new Error('bad scheme');
+          }
+        } catch {
+          setError('Isi URL WebDAV lengkap dengan http:// atau https://.');
+          return;
+        }
+      } else if (isS3) {
+        if (!form.s3Bucket.trim() || !form.s3AccessKey.trim()) {
+          setError('Nama Bucket S3 dan Access Key ID wajib diisi.');
+          return;
+        }
+        if (form.s3Endpoint.trim()) {
+          try {
+            const parsed = new URL(form.s3Endpoint.trim());
+            if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') throw new Error('bad');
+          } catch {
+            setError('Endpoint S3 harus diawali http:// atau https://.');
+            return;
+          }
+        }
+      } else {
+        if (!host || /[\s/\\?#@]/.test(host) || !Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+          setError('Isi Host/IP dan Port (1–65535) dengan benar.');
+          return;
+        }
+        if ((isRdp || isSshFamily) && !username) {
+          setError('Username wajib diisi untuk protokol ini.');
+          return;
+        }
       }
       if (isVnc && form.useSsh && (!sshUsername || !Number.isInteger(sshPortNum) || sshPortNum < 1 || sshPortNum > 65535)) {
         setError('Isi Username SSH dan Port SSH (1–65535) dengan benar.');
         return;
       }
+
       save({
         ...form,
-        protocol: isVnc ? 'vnc' : 'rdp',
+        protocol: proto,
         id: profile?.id || crypto.randomUUID(),
-        host,
         name,
-        username,
-        domain: isVnc ? '' : form.domain.trim(),
-        fingerprint: isVnc ? '' : form.fingerprint.replace(/[: ]/g, '').toLowerCase(),
+        host: isWebDav || isS3 ? '' : host,
+        port: isWebDav || isS3 ? '' : String(portNum),
+        username: isS3 ? '' : username,
+        domain: isRdp ? form.domain.trim() : '',
+        fingerprint: isRdp ? form.fingerprint.replace(/[: ]/g, '').toLowerCase() : '',
         vncResolution: isVnc ? (form.vncResolution || 'auto') : 'auto',
         zoom: normalizeZoom(form.zoom),
         resolutionPinned: true,
@@ -1996,20 +2085,86 @@ function ProfileForm({ profile, save, remove, close }) {
         useSsh: isVnc ? Boolean(form.useSsh) : false,
         sshPort: isVnc && form.useSsh ? String(sshPortNum) : '22',
         sshUsername: isVnc && form.useSsh ? sshUsername : '',
-        sshFingerprint: isVnc && form.useSsh ? form.sshFingerprint.trim() : '',
+        sshFingerprint: (isVnc && form.useSsh) || isSshFamily ? form.sshFingerprint.trim() : '',
+        privateKey: isSshFamily ? (form.privateKey || '') : '',
+        initialPath: proto === 'sftp' || isFtp ? form.initialPath.trim() : '',
+        ftpSecurity: isFtp ? (form.ftpSecurity || 'plain') : 'plain',
+        insecureTls: (isFtp && form.ftpSecurity !== 'plain') || isWebDav || isS3 ? Boolean(form.insecureTls) : false,
+        webdavUrl: isWebDav ? form.webdavUrl.trim() : '',
+        s3Bucket: isS3 ? form.s3Bucket.trim() : '',
+        s3Region: isS3 ? (form.s3Region.trim() || 'us-east-1') : 'us-east-1',
+        s3Endpoint: isS3 ? form.s3Endpoint.trim() : '',
+        s3AccessKey: isS3 ? form.s3AccessKey.trim() : '',
+        s3PathStyle: isS3 ? Boolean(form.s3PathStyle) : false,
+        s3Prefix: isS3 ? form.s3Prefix.trim() : '',
+        terminalFontSize: proto === 'ssh' ? (Number(form.terminalFontSize) || 14) : 14,
         savePassword: Boolean(form.savePassword),
         savedPassword: form.savePassword ? (form.savedPassword || '') : '',
         savedSshPassword: form.savePassword && isVnc && form.useSsh ? (form.savedSshPassword || '') : '',
+        savedSessionToken: form.savePassword && isS3 ? (form.savedSessionToken || '') : '',
       });
     }}>
       <div className="protocol-switch" role="group" aria-label="Protokol koneksi">
-        <button type="button" className={!isVnc ? 'active' : ''} aria-pressed={!isVnc} onClick={() => switchProtocol('rdp')}>RDP (Windows)</button>
-        <button type="button" className={isVnc ? 'active' : ''} aria-pressed={isVnc} onClick={() => switchProtocol('vnc')}>VNC</button>
+        {PROTOCOLS.map(({ value, label, title }) => (
+          <button
+            key={value}
+            type="button"
+            className={proto === value ? 'active' : ''}
+            aria-pressed={proto === value}
+            title={title}
+            onClick={() => switchProtocol(value)}
+          >
+            {label}
+          </button>
+        ))}
       </div>
-      <label>Nama koneksi<input required placeholder={isVnc ? 'Server VNC' : 'PC kantor'} autoFocus {...field('name')}/></label>
-      <div className="fields host-fields"><label>Host atau IP<input required placeholder="192.168.1.20" {...field('host')}/></label>
-        <label>{isVnc && form.useSsh ? <>Port VNC <small>server</small></> : 'Port'}<input required type="number" min="1" max="65535" placeholder={isVnc ? '5900 / 5901' : '3389'} {...field('port')}/></label></div>
-      {isVnc ? <>
+
+      <label>
+        Nama koneksi
+        <input required placeholder={isS3 ? 'Bucket Backup S3' : isWebDav ? 'Nextcloud WebDAV' : isSshFamily ? 'VPS Production' : isFtp ? 'FTP Server' : isVnc ? 'Server VNC' : 'PC kantor'} autoFocus {...field('name')}/>
+      </label>
+
+      {isWebDav && <>
+        <label>
+          URL WebDAV
+          <input required type="url" placeholder="https://cloud.example.com/remote.php/dav/files/user/" {...field('webdavUrl')}/>
+        </label>
+        <label>
+          Username <small>opsional</small>
+          <input placeholder="user@example.com" {...field('username')}/>
+        </label>
+        <label className="checkbox-field">
+          <input type="checkbox" checked={Boolean(form.insecureTls)} onChange={e => setForm({ ...form, insecureTls: e.target.checked })}/>
+          <span>Izinkan sertifikat HTTPS self-signed</span>
+        </label>
+      </>}
+
+      {isS3 && <>
+        <div className="fields">
+          <label>Nama Bucket<input required placeholder="my-bucket" {...field('s3Bucket')}/></label>
+          <label>Region<input placeholder="us-east-1 / ap-southeast-1" {...field('s3Region')}/></label>
+        </div>
+        <label>Access Key ID<input required placeholder="AKIA..." {...field('s3AccessKey')}/></label>
+        <label>Endpoint Custom <small>opsional (MinIO / R2 / Spaces / Wasabi)</small><input type="url" placeholder="Kosongkan untuk Amazon S3 standar" {...field('s3Endpoint')}/></label>
+        <label>Prefix Awal <small>opsional</small><input placeholder="backups/2026/" {...field('s3Prefix')}/></label>
+        <label className="checkbox-field">
+          <input type="checkbox" checked={Boolean(form.s3PathStyle)} onChange={e => setForm({ ...form, s3PathStyle: e.target.checked })}/>
+          <span>Gunakan URL Path-Style (wajib untuk kebanyakan MinIO)</span>
+        </label>
+        <label className="checkbox-field">
+          <input type="checkbox" checked={Boolean(form.insecureTls)} onChange={e => setForm({ ...form, insecureTls: e.target.checked })}/>
+          <span>Izinkan sertifikat HTTPS self-signed</span>
+        </label>
+      </>}
+
+      {!isWebDav && !isS3 && (
+        <div className="fields host-fields">
+          <label>Host atau IP<input required placeholder="192.168.1.20" {...field('host')}/></label>
+          <label>{isVnc && form.useSsh ? <>Port VNC <small>server</small></> : 'Port'}<input required type="number" min="1" max="65535" {...field('port')}/></label>
+        </div>
+      )}
+
+      {isVnc && <>
         <label className="checkbox-field"><input type="checkbox" checked={Boolean(form.useSsh)} onChange={event => setForm({ ...form, useSsh: event.target.checked, sshPort: form.sshPort || '22' })}/><span>Lewat SSH Tunnel (tanpa PuTTY)</span></label>
         {form.useSsh && <div className="ssh-box">
           <div className="fields host-fields">
@@ -2027,7 +2182,9 @@ function ProfileForm({ profile, save, remove, close }) {
           </select>
         </label>
         <label className="checkbox-field"><input type="checkbox" checked={Boolean(form.viewOnly)} onChange={event => setForm({ ...form, viewOnly: event.target.checked })}/><span>Mode lihat saja (View-only)</span></label>
-      </> : <>
+      </>}
+
+      {isRdp && <>
         <div className="fields"><label>Username<input required placeholder="administrator" {...field('username')}/></label>
           <label>Domain <small>opsional</small><input placeholder="OFFICE" {...field('domain')}/></label></div>
         <label>Resolusi<select {...field('resolution')}>
@@ -2051,35 +2208,104 @@ function ProfileForm({ profile, save, remove, close }) {
           </div>}
         </div>
       </>}
-      <label>Zoom tampilan awal
-        <select value={normalizeZoom(form.zoom)} onChange={event => setForm(previous => ({ ...previous, zoom: normalizeZoom(event.target.value) }))}>
-          {ZOOM_LEVELS.map(step => (
-            <option key={step} value={step}>{step === DEFAULT_ZOOM ? '100% (Normal)' : `${step}%`}</option>
-          ))}
-        </select>
-      </label>
+
+      {isSshFamily && <>
+        <label>Username SSH<input required placeholder="root / ubuntu" {...field('username')}/></label>
+        {proto === 'sftp' && (
+          <label>Folder Awal <small>opsional</small><input placeholder="/var/www atau biarkan kosong untuk home" {...field('initialPath')}/></label>
+        )}
+        {proto === 'ssh' && (
+          <label>Ukuran Font Terminal
+            <input type="number" min="10" max="26" value={form.terminalFontSize || 14} onChange={e => setForm({ ...form, terminalFontSize: Number(e.target.value) || 14 })}/>
+          </label>
+        )}
+        <label>
+          <span className="label-row">
+            <span>Private Key PEM <small>opsional (kosongkan jika pakai password)</small></span>
+            <input
+              ref={keyFileInputRef}
+              type="file"
+              accept=".pem,.key,.ppk,.txt"
+              hidden
+              onChange={async (e) => {
+                const file = e.target.files?.[0];
+                e.target.value = '';
+                if (!file) return;
+                const txt = await file.text();
+                setForm(prev => ({ ...prev, privateKey: txt }));
+              }}
+            />
+            <button type="button" className="inline-pick-btn" onClick={() => keyFileInputRef.current?.click()}>Pilih file key</button>
+          </span>
+          <textarea rows={3} placeholder="-----BEGIN OPENSSH PRIVATE KEY-----" value={form.privateKey || ''} onChange={e => setForm({ ...form, privateKey: e.target.value })}/>
+        </label>
+        <label>Fingerprint SSH <small>opsional</small><input placeholder="SHA256:... (kosongkan untuk otomatis)" {...field('sshFingerprint')}/></label>
+      </>}
+
+      {isFtp && <>
+        <div className="fields">
+          <label>Keamanan FTP
+            <select
+              value={form.ftpSecurity || 'plain'}
+              onChange={e => {
+                const nextSec = e.target.value;
+                const oldDefault = defaultPortForProtocol('ftp', form.ftpSecurity);
+                const nextDefault = defaultPortForProtocol('ftp', nextSec);
+                const nextPort = !form.port || form.port === oldDefault ? nextDefault : form.port;
+                setForm({ ...form, ftpSecurity: nextSec, port: nextPort });
+              }}
+            >
+              <option value="plain">FTP Biasa (Port 21)</option>
+              <option value="explicit">FTPS Explicit TLS (AUTH TLS)</option>
+              <option value="implicit">FTPS Implicit TLS (Port 990)</option>
+            </select>
+          </label>
+          <label>Username <small>kosong = anonymous</small><input placeholder="anonymous" {...field('username')}/></label>
+        </div>
+        <label>Folder Awal <small>opsional</small><input placeholder="/public_html" {...field('initialPath')}/></label>
+        {(form.ftpSecurity === 'explicit' || form.ftpSecurity === 'implicit') && (
+          <label className="checkbox-field">
+            <input type="checkbox" checked={Boolean(form.insecureTls)} onChange={e => setForm({ ...form, insecureTls: e.target.checked })}/>
+            <span>Izinkan sertifikat FTPS self-signed</span>
+          </label>
+        )}
+      </>}
+
+      {(isRdp || isVnc) && (
+        <label>Zoom tampilan awal
+          <select value={normalizeZoom(form.zoom)} onChange={event => setForm(previous => ({ ...previous, zoom: normalizeZoom(event.target.value) }))}>
+            {ZOOM_LEVELS.map(step => (
+              <option key={step} value={step}>{step === DEFAULT_ZOOM ? '100% (Normal)' : `${step}%`}</option>
+            ))}
+          </select>
+        </label>
+      )}
+
       <label className="checkbox-field">
         <input type="checkbox" checked={Boolean(form.savePassword)} onChange={event => {
           const checked = event.target.checked;
           setForm(previous => ({
             ...previous,
             savePassword: checked,
-            ...(checked ? {} : { savedPassword: '', savedSshPassword: '' }),
+            ...(checked ? {} : { savedPassword: '', savedSshPassword: '', savedSessionToken: '' }),
           }));
         }}/>
-        <span>Simpan password di perangkat ini <small>opsional</small></span>
+        <span>{isS3 ? 'Simpan Secret Key di perangkat ini' : 'Simpan password di perangkat ini'} <small>opsional</small></span>
       </label>
+
       {form.savePassword && <div className="ssh-box">
         {isVnc && form.useSsh ? <>
           <label>Password SSH <small>opsional</small><input type="password" autoComplete="off" placeholder="Biarkan kosong jika diisi saat konek" {...field('savedSshPassword')}/></label>
           <label>Password VNC <small>opsional</small><input type="password" autoComplete="off" placeholder="Opsional" {...field('savedPassword')}/></label>
-        </> : isVnc ? (
-          <label>Password VNC <small>opsional</small><input type="password" autoComplete="off" placeholder="Opsional" {...field('savedPassword')}/></label>
-        ) : (
-          <label>Password RDP <small>opsional</small><input type="password" autoComplete="off" placeholder="Biarkan kosong jika diisi saat konek" {...field('savedPassword')}/></label>
+        </> : isS3 ? <>
+          <label>Secret Access Key S3<input type="password" autoComplete="off" placeholder="Secret key…" {...field('savedPassword')}/></label>
+          <label>Session Token STS <small>opsional</small><input type="password" autoComplete="off" placeholder="Kosongkan jika bukan credential sementara" {...field('savedSessionToken')}/></label>
+        </> : (
+          <label>{isSshFamily ? (form.privateKey?.trim() ? 'Passphrase Key SSH' : 'Password SSH') : isVnc ? 'Password VNC' : isFtp ? 'Password FTP' : isWebDav ? 'Password WebDAV' : 'Password RDP'} <small>opsional</small><input type="password" autoComplete="off" placeholder="Biarkan kosong jika diisi saat konek" {...field('savedPassword')}/></label>
         )}
-        <small>Password disimpan di penyimpanan lokal perangkat ini saja.</small>
+        <small>Kredensial disimpan di penyimpanan lokal perangkat ini saja.</small>
       </div>}
+
       {error && <p role="alert" className="form-error">{error}</p>}
       <footer>{profile?.id && <button type="button" className="danger" onClick={() => confirmDelete ? remove() : setConfirmDelete(true)}><Trash2 size={16}/> {confirmDelete ? 'Konfirmasi hapus' : 'Hapus'}</button>}<button type="button" onClick={close}>Batal</button><button type="submit" className="primary">Simpan koneksi</button></footer>
     </form>
@@ -2087,27 +2313,60 @@ function ProfileForm({ profile, save, remove, close }) {
 }
 
 function ConnectForm({ profile, start, close }) {
+  const proto = protocolOf(profile);
+  const isVnc = proto === 'vnc';
+  const viaSsh = isVnc && Boolean(profile.useSsh);
+  const isSshFamily = proto === 'ssh' || proto === 'sftp';
+  const isFtp = proto === 'ftp';
+  const isWebDav = proto === 'webdav';
+  const isS3 = proto === 's3';
+  const hasPrivateKey = isSshFamily && Boolean(String(profile.privateKey || '').trim());
+
   const [password, setPassword] = useState(() => (profile.savePassword ? (profile.savedPassword || '') : ''));
   const [sshPassword, setSshPassword] = useState(() => (profile.savePassword ? (profile.savedSshPassword || '') : ''));
+  const [sessionToken, setSessionToken] = useState(() => (profile.savePassword ? (profile.savedSessionToken || '') : ''));
   const [remember, setRemember] = useState(() => Boolean(profile.savePassword));
-  const isVnc = protocolOf(profile) === 'vnc';
-  const viaSsh = isVnc && Boolean(profile.useSsh);
+
   const subtitle = viaSsh
     ? `SSH ${profile.sshUsername}@${profile.host}:${profile.sshPort || 22} → VNC :${profile.port}`
-    : (profile.username ? profile.username + ' · ' : '') + (isVnc ? 'VNC · ' : '') + destination(profile);
+    : isS3
+      ? `${profile.s3AccessKey} · ${destination(profile)}`
+      : `${profile.username ? profile.username + ' · ' : ''}${protocolBadge(profile)} · ${destination(profile)}`;
+
+  const mainLabel = isS3
+    ? 'Secret Access Key S3'
+    : isSshFamily
+      ? (hasPrivateKey ? <>Passphrase Key SSH <small>opsional jika key tanpa passphrase</small></> : 'Password SSH')
+      : isVnc
+        ? <>Password VNC <small>opsional jika tanpa password</small></>
+        : isFtp
+          ? <>Password FTP <small>opsional untuk anonymous</small></>
+          : isWebDav
+            ? <>Password WebDAV <small>opsional</small></>
+            : 'Password RDP';
+
+  const requireMain = isS3 || (proto === 'rdp') || (isSshFamily && !hasPrivateKey);
+
   return <Dialog title={'Hubungkan ke ' + profile.name} subtitle={subtitle} close={close}>
-    <form onSubmit={event => { event.preventDefault(); start(profile, password, sshPassword, remember); }}>
+    <form onSubmit={event => {
+      event.preventDefault();
+      start(profile, { password, sshPassword, privateKey: profile.privateKey || '', sessionToken, remember });
+    }}>
       {viaSsh && <label>
         Password SSH
         <input type="password" autoComplete="off" required autoFocus value={sshPassword} onChange={event => setSshPassword(event.target.value)}/>
       </label>}
       <label>
-        {isVnc ? <>Password VNC <small>opsional jika tanpa password</small></> : 'Password RDP'}
-        <input type="password" autoComplete="off" required={!isVnc} autoFocus={!viaSsh} value={password} onChange={event => setPassword(event.target.value)}/>
+        {mainLabel}
+        <input type="password" autoComplete="off" required={requireMain} autoFocus={!viaSsh} value={password} onChange={event => setPassword(event.target.value)}/>
       </label>
+      {isS3 && <label>
+        Session Token STS <small>opsional</small>
+        <input type="password" autoComplete="off" placeholder="Hanya jika memakai STS temporary credentials" value={sessionToken} onChange={event => setSessionToken(event.target.value)}/>
+      </label>}
       <label className="checkbox-field">
         <input type="checkbox" checked={remember} onChange={event => setRemember(event.target.checked)}/>
-        <span>Simpan password di perangkat ini</span>
+        <span>{isS3 ? 'Simpan Secret Key di perangkat ini' : 'Simpan password di perangkat ini'}</span>
       </label>
       <footer><button type="button" onClick={close}>Batal</button><button type="submit" className="primary"><ArrowUpRight size={16}/> Hubungkan</button></footer>
     </form>
@@ -2127,7 +2386,19 @@ function App() {
   const [appearance, setAppearance] = useState(loadAppearance);
   const saveRevisionRef = useRef(0);
   const update = React.useCallback((id, status) => setStatuses(previous => ({ ...previous, [id]: status })), []);
-  const filtered = profiles.filter(profile => [profile.name, profile.host, profile.username || '', profile.sshUsername || '', protocolOf(profile), profile.useSsh ? 'ssh' : ''].some(value => value.toLowerCase().includes(query.trim().toLowerCase())));
+  const filtered = profiles.filter(profile => [
+    profile.name,
+    profile.host,
+    profile.username || '',
+    profile.sshUsername || '',
+    profile.webdavUrl || '',
+    profile.s3Bucket || '',
+    profile.s3Endpoint || '',
+    profile.s3Region || '',
+    protocolOf(profile),
+    protocolBadge(profile),
+    profile.useSsh ? 'ssh' : '',
+  ].some(value => String(value || '').toLowerCase().includes(query.trim().toLowerCase())));
 
   useLayoutEffect(() => {
     applyAppearance(appearance);
@@ -2302,18 +2573,25 @@ function App() {
     });
   }, []);
 
-  function start(profile, password, sshPassword = '', remember = false) {
+  function start(profile, { password = '', sshPassword = '', privateKey = '', sessionToken = '', remember = false } = {}) {
     let activeProfile = profile;
-    const shouldUpdateSaved = remember || profile.savePassword || profile.savedPassword || profile.savedSshPassword;
+    const isS3 = protocolOf(profile) === 's3';
+    const shouldUpdateSaved = remember || profile.savePassword || profile.savedPassword || profile.savedSshPassword || profile.savedSessionToken;
     if (shouldUpdateSaved) {
       activeProfile = remember
-        ? { ...profile, savePassword: true, savedPassword: password, savedSshPassword: profile.useSsh ? sshPassword : '' }
-        : { ...profile, savePassword: false, savedPassword: '', savedSshPassword: '' };
+        ? {
+            ...profile,
+            savePassword: true,
+            savedPassword: password,
+            savedSshPassword: profile.useSsh ? sshPassword : '',
+            savedSessionToken: isS3 ? sessionToken : '',
+          }
+        : { ...profile, savePassword: false, savedPassword: '', savedSshPassword: '', savedSessionToken: '' };
       const nextProfiles = profiles.map(previous => previous.id === profile.id ? activeProfile : previous);
       commitProfiles(nextProfiles);
     }
     const id = crypto.randomUUID();
-    setSessions(previous => [...previous, { id, profile: activeProfile, password, sshPassword }]);
+    setSessions(previous => [...previous, { id, profile: activeProfile, password, sshPassword, privateKey, sessionToken }]);
     setSelected(id);
     setDialog(null);
   }
@@ -2360,16 +2638,16 @@ function App() {
       {storageError && <p role="alert" className="form-error">{storageError}</p>}
       <div className="profiles">{filtered.map(profile => {
         const proto = protocolOf(profile);
-        const badge = proto === 'vnc' && profile.useSsh ? 'VNC+SSH' : proto.toUpperCase();
+        const badge = protocolBadge(profile);
         return <div className="profile" key={profile.id}>
           <button className="profile-open" onClick={() => setDialog({ type: 'connect', profile })} title={'Hubungkan ke ' + profile.name}>
-            <Monitor size={17}/><span><strong>{profile.name} <span className={'proto-badge ' + proto}>{badge}</span></strong><small>{destination(profile)}</small></span>
+            <ProtocolIcon protocol={proto}/><span><strong>{profile.name} <span className={'proto-badge ' + proto}>{badge}</span></strong><small>{destination(profile)}</small></span>
           </button>
           <button className="icon-btn edit" title="Edit koneksi" aria-label={'Edit ' + profile.name} onClick={() => setDialog({ type: 'profile', profile })}><Pencil size={14}/></button>
         </div>;
       })}</div>
       {filtered.length === 0 && <p className="side-empty">{profiles.length ? 'Koneksi tidak ditemukan.' : 'Belum ada koneksi tersimpan.'}</p>}
-      <div className="side-foot"><Cable size={15}/> RDP &amp; VNC</div>
+      <div className="side-foot"><Cable size={15}/> RDP · VNC · SSH · File</div>
     </aside>
     <main className="workspace">
       <nav className="tabs" aria-label="Sesi remote" hidden={effectiveFocus}>
@@ -2381,8 +2659,8 @@ function App() {
       </nav>
       {selected === null && <div className="welcome">
         <div className="welcome-icon"><Monitor size={40} strokeWidth={1.4}/><span/></div>
-        <h1>Remote Desktop</h1>
-        <p>{profiles.length ? 'Pilih koneksi di sidebar untuk membuka sesi RDP atau VNC.' : 'Tambahkan koneksi RDP atau VNC untuk membuka desktop dari aplikasi ini.'}</p>
+        <h1>Remote Workspace</h1>
+        <p>{profiles.length ? 'Pilih koneksi di sidebar untuk membuka desktop, terminal SSH, atau file manager.' : 'Tambahkan koneksi RDP, VNC, SSH Terminal, SFTP, FTP, WebDAV, atau Amazon S3.'}</p>
         <button className="primary" onClick={() => setDialog({ type: 'profile' })}><Plus size={17}/> Koneksi baru</button>
       </div>}
       {sessions.map(session => <RemoteSession key={session.id} session={session} visible={selected === session.id} update={update} onZoomChange={saveProfileZoom} onRdpResolutionChange={saveProfileRdpResolution} onVncResolutionChange={saveProfileVncResolution} focusMode={effectiveFocus} onToggleFocus={() => setFocusMode(active => !active)}/>)}

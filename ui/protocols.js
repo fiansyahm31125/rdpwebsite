@@ -1,0 +1,176 @@
+export const PROTOCOLS = [
+  { value: 'rdp', label: 'RDP', title: 'RDP (Windows)' },
+  { value: 'vnc', label: 'VNC', title: 'VNC / VNC+SSH' },
+  { value: 'ssh', label: 'SSH', title: 'SSH Terminal' },
+  { value: 'sftp', label: 'SFTP', title: 'SFTP (SSH File)' },
+  { value: 'ftp', label: 'FTP', title: 'FTP / FTPS' },
+  { value: 'webdav', label: 'WebDAV', title: 'WebDAV' },
+  { value: 's3', label: 'S3', title: 'Amazon S3' },
+];
+
+const PROTOCOL_SET = new Set(PROTOCOLS.map(p => p.value));
+const FILE_PROTOCOLS = new Set(['sftp', 'ftp', 'webdav', 's3']);
+
+export function protocolOf(profile) {
+  const raw = String(profile?.protocol || '').trim().toLowerCase();
+  return PROTOCOL_SET.has(raw) ? raw : 'rdp';
+}
+
+export function isFileProtocol(proto) {
+  return FILE_PROTOCOLS.has(String(proto || '').trim().toLowerCase());
+}
+
+export function defaultPortForProtocol(proto, ftpSecurity = 'plain') {
+  switch (String(proto || '').toLowerCase()) {
+    case 'vnc':
+      return '5900';
+    case 'ssh':
+    case 'sftp':
+      return '22';
+    case 'ftp':
+      return ftpSecurity === 'implicit' ? '990' : '21';
+    default:
+      return '3389';
+  }
+}
+
+export function protocolBadge(profile) {
+  const proto = protocolOf(profile);
+  if (proto === 'vnc' && profile?.useSsh) return 'VNC+SSH';
+  if (proto === 'ftp') {
+    const sec = String(profile?.ftpSecurity || 'plain').toLowerCase();
+    if (sec === 'explicit' || sec === 'implicit') return 'FTPS';
+  }
+  if (proto === 'webdav') return 'WebDAV';
+  return proto.toUpperCase();
+}
+
+export function destination(profile) {
+  const proto = protocolOf(profile);
+  if (proto === 'webdav') {
+    const raw = String(profile?.webdavUrl || '').trim();
+    if (!raw) return 'WebDAV';
+    try {
+      const parsed = new URL(raw);
+      return `${parsed.host}${parsed.pathname === '/' ? '' : parsed.pathname}`;
+    } catch {
+      return raw;
+    }
+  }
+  if (proto === 's3') {
+    const bucket = String(profile?.s3Bucket || '').trim() || 's3';
+    const endpoint = String(profile?.s3Endpoint || '').trim();
+    if (endpoint) {
+      try {
+        return `s3://${bucket} (${new URL(endpoint).host})`;
+      } catch {
+        return `s3://${bucket}`;
+      }
+    }
+    const region = String(profile?.s3Region || 'us-east-1').trim();
+    return `s3://${bucket} · ${region}`;
+  }
+  const rawHost = String(profile?.host || '').trim();
+  const host = rawHost.includes(':') && !rawHost.startsWith('[') ? `[${rawHost}]` : rawHost;
+  const port = profile?.port || defaultPortForProtocol(proto, profile?.ftpSecurity);
+  return host ? `${host}:${port}` : `:${port}`;
+}
+
+export function formatBytes(bytes) {
+  const value = Number(bytes) || 0;
+  if (value < 1024) return `${value} B`;
+  if (value < 1024 * 1024) return `${(value / 1024).toFixed(1)} KB`;
+  if (value < 1024 * 1024 * 1024) return `${(value / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(value / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+export function formatModifiedDate(modified, modifiedMs) {
+  if (modifiedMs && Number.isFinite(Number(modifiedMs)) && Number(modifiedMs) > 0) {
+    try {
+      return new Intl.DateTimeFormat('id-ID', {
+        dateStyle: 'medium',
+        timeStyle: 'short',
+      }).format(new Date(Number(modifiedMs)));
+    } catch {}
+  }
+  return modified || '—';
+}
+
+export function normalizeRemotePath(path, protocol) {
+  const proto = String(protocol || '').toLowerCase();
+  const stack = [];
+  for (const seg of String(path || '').replace(/\\/g, '/').split('/')) {
+    if (!seg || seg === '.') continue;
+    if (seg === '..') {
+      stack.pop();
+    } else {
+      stack.push(seg);
+    }
+  }
+  if (proto === 's3') {
+    return stack.length ? `${stack.join('/')}/` : '';
+  }
+  return stack.length ? `/${stack.join('/')}` : '/';
+}
+
+export function joinRemotePath(dir, name, protocol) {
+  const proto = String(protocol || '').toLowerCase();
+  const cleanName = String(name || '').trim().replace(/^\/+|\/+$/g, '');
+  if (proto === 's3') {
+    const cleanDir = normalizeRemotePath(dir, 's3');
+    return `${cleanDir}${cleanName}`;
+  }
+  const cleanDir = normalizeRemotePath(dir, proto);
+  return cleanDir === '/' ? `/${cleanName}` : `${cleanDir}/${cleanName}`;
+}
+
+export function parentRemotePath(path, protocol) {
+  const proto = String(protocol || '').toLowerCase();
+  const clean = normalizeRemotePath(path, proto);
+  const parts = clean.replace(/^\/+|\/+$/g, '').split('/').filter(Boolean);
+  parts.pop();
+  if (proto === 's3') {
+    return parts.length ? `${parts.join('/')}/` : '';
+  }
+  return parts.length ? `/${parts.join('/')}` : '/';
+}
+
+export function breadcrumbSegments(path, protocol) {
+  const proto = String(protocol || '').toLowerCase();
+  const clean = normalizeRemotePath(path, proto);
+  const parts = clean.replace(/^\/+|\/+$/g, '').split('/').filter(Boolean);
+  const segments = [{ label: proto === 's3' ? 'Bucket Root' : '/', path: proto === 's3' ? '' : '/' }];
+  let acc = '';
+  for (const part of parts) {
+    acc = proto === 's3' ? `${acc}${part}/` : `${acc}/${part}`;
+    segments.push({ label: part, path: acc });
+  }
+  return segments;
+}
+
+export function validateRemoteEntryName(name) {
+  const trimmed = String(name || '').trim();
+  if (!trimmed || trimmed === '.' || trimmed === '..') return null;
+  if (/[/\\\0]/.test(trimmed)) return null;
+  return trimmed;
+}
+
+const nameCollator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
+
+export function sortFileEntries(entries, column = 'name', direction = 'ascending') {
+  const factor = direction === 'descending' ? -1 : 1;
+  return [...entries].sort((a, b) => {
+    if (Boolean(a.isDir) !== Boolean(b.isDir)) {
+      return a.isDir ? -1 : 1;
+    }
+    if (column === 'size') {
+      const diff = (Number(a.size) || 0) - (Number(b.size) || 0);
+      if (diff !== 0) return factor * diff;
+    } else if (column === 'modified') {
+      const am = Number(a.modifiedMs) || 0;
+      const bm = Number(b.modifiedMs) || 0;
+      if (am !== bm) return factor * (am - bm);
+    }
+    return factor * nameCollator.compare(a.name || '', b.name || '');
+  });
+}
