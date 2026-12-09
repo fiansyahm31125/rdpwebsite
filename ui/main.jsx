@@ -1,7 +1,7 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { isTauri } from '@tauri-apps/api/core';
-import { ArrowUpRight, Cable, ChevronUp, ClipboardCopy, ClipboardPaste, Download, Expand, Laptop, Maximize2, Minimize2, Monitor, Palette, PanelLeftClose, PanelLeftOpen, Paperclip, Pencil, Plus, Search, Trash2, Upload, X } from 'lucide-react';
+import { ArrowUpRight, Cable, ChevronUp, ClipboardCopy, ClipboardPaste, Expand, Laptop, Maximize2, Minimize2, Monitor, Palette, PanelLeftClose, PanelLeftOpen, Paperclip, Pencil, Plus, Search, Trash2, Upload, X } from 'lucide-react';
 import './style.css';
 import { UpdateNotice } from './UpdateNotice';
 import { WebModeControl } from './WebModeControl';
@@ -56,17 +56,6 @@ function formatBytes(bytes) {
   if (value < 1024 * 1024) return `${(value / 1024).toFixed(1)} KB`;
   if (value < 1024 * 1024 * 1024) return `${(value / (1024 * 1024)).toFixed(1)} MB`;
   return `${(value / (1024 * 1024 * 1024)).toFixed(2)} GB`;
-}
-
-function triggerBlobDownload(blob, fileName) {
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement('a');
-  link.href = url;
-  link.download = fileName || 'download';
-  document.body.appendChild(link);
-  link.click();
-  link.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 10_000);
 }
 
 function gatewayUrl(path) {
@@ -165,6 +154,8 @@ function RdpSession({ session, visible, update, onZoomChange, onRdpResolutionCha
   const syncInFlightRef = useRef(false);
   const dragDepthRef = useRef(0);
   const bannerTimerRef = useRef(null);
+  const remoteStageRunRef = useRef(0);
+  const activeRemoteBatchRef = useRef('');
   const [rdpResolution, setRdpResolution] = useState(() => session.profile.resolution || 'auto');
   const rdpResolutionRef = useRef(rdpResolution);
   rdpResolutionRef.current = rdpResolution;
@@ -176,7 +167,6 @@ function RdpSession({ session, visible, update, onZoomChange, onRdpResolutionCha
   const [status, setStatus] = useState('Menghubungkan');
   const [detail, setDetail] = useState('');
   const [transferBanner, setTransferBanner] = useState(null);
-  const [remoteFiles, setRemoteFiles] = useState([]);
   const [hasRemoteClipboard, setHasRemoteClipboard] = useState(false);
   const [dragOver, setDragOver] = useState(false);
   const live = status === 'Terhubung';
@@ -333,34 +323,138 @@ function RdpSession({ session, visible, update, onZoomChange, onRdpResolutionCha
     }
   }, [live, showBanner]);
 
-  const downloadRemoteFiles = React.useCallback(async () => {
+  const stageRemoteRdpFiles = React.useCallback(async (files) => {
     const provider = fileTransferRef.current;
-    if (!provider || remoteFiles.length === 0) return;
-    const filesToDownload = remoteFiles.filter(file => !file.isDirectory);
-    if (filesToDownload.length === 0) {
-      setRemoteFiles([]);
-      return;
-    }
-    try {
-      for (const file of filesToDownload) {
-        const index = remoteFiles.indexOf(file);
-        showBanner({ kind: 'progress', text: `Mengunduh ${file.name}…` });
-        const { completion } = provider.downloadFile(file, index);
-        const blob = await completion;
-        triggerBlobDownload(blob, file.name);
-      }
-      setRemoteFiles([]);
-      showBanner({
-        kind: 'done',
-        text: `${filesToDownload.length} file berhasil diunduh dari RDP.`,
-      }, 3500);
-    } catch (error) {
+    if (!provider || !Array.isArray(files) || files.length === 0) return;
+
+    const runId = ++remoteStageRunRef.current;
+    const prevBatch = activeRemoteBatchRef.current;
+    activeRemoteBatchRef.current = '';
+    const abortBatch = (batchId) => {
+      if (!batchId) return;
+      fetch(gatewayUrl('/api/clipboard/remote/abort'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ batchId }),
+      }).catch(() => {});
+    };
+    if (prevBatch) abortBatch(prevBatch);
+
+    const fileEntries = files.filter(file => !file.isDirectory);
+    const totalBytes = fileEntries.reduce((sum, file) => sum + (Number(file.size) || 0), 0);
+    if (totalBytes > 1024 * 1024 * 1024) {
       showBanner({
         kind: 'error',
-        text: `Gagal mengunduh file dari RDP: ${String(error?.message || error)}`,
+        text: 'Ukuran file yang disalin melebihi batas clipboard (1 GB).',
       }, 6000);
+      return;
     }
-  }, [remoteFiles, showBanner]);
+
+    const directories = files
+      .filter(file => file.isDirectory)
+      .map(file => (file.path ? `${file.path}/${file.name}` : file.name));
+
+    let batchId = '';
+    try {
+      showBanner({
+        kind: 'progress',
+        text: `Menyiapkan ${fileEntries.length || files.length} item ke clipboard PC…`,
+      });
+      const beginResp = await fetch(gatewayUrl('/api/clipboard/remote/begin'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ directories }),
+      });
+      if (!beginResp.ok) {
+        throw new Error((await beginResp.text()).trim() || 'Gagal menyiapkan clipboard lokal.');
+      }
+      const beginData = await beginResp.json();
+      batchId = beginData.batchId || '';
+      if (!batchId) throw new Error('Batch clipboard tidak valid.');
+      if (remoteStageRunRef.current !== runId) {
+        abortBatch(batchId);
+        return;
+      }
+      activeRemoteBatchRef.current = batchId;
+
+      const CHUNK_SIZE = 8 * 1024 * 1024;
+      for (let index = 0; index < files.length; index += 1) {
+        const file = files[index];
+        if (file.isDirectory) continue;
+        if (remoteStageRunRef.current !== runId) {
+          abortBatch(batchId);
+          return;
+        }
+        showBanner({ kind: 'progress', text: `Menyalin ${file.name} ke clipboard PC…` });
+        const { completion } = provider.downloadFile(file, index);
+        const blob = await completion;
+        if (remoteStageRunRef.current !== runId) {
+          abortBatch(batchId);
+          return;
+        }
+        const relPath = file.path ? `${file.path}/${file.name}` : file.name;
+        if (blob.size === 0) {
+          const chunkUrl = gatewayUrl('/api/clipboard/remote/chunk');
+          chunkUrl.searchParams.set('batchId', batchId);
+          chunkUrl.searchParams.set('path', relPath);
+          chunkUrl.searchParams.set('append', 'false');
+          const chunkResp = await fetch(chunkUrl, { method: 'POST', body: new Uint8Array(0) });
+          if (!chunkResp.ok) {
+            throw new Error((await chunkResp.text()).trim() || `Gagal menyimpan ${file.name}`);
+          }
+        } else {
+          for (let offset = 0; offset < blob.size; offset += CHUNK_SIZE) {
+            if (remoteStageRunRef.current !== runId) {
+              abortBatch(batchId);
+              return;
+            }
+            const slice = blob.slice(offset, Math.min(blob.size, offset + CHUNK_SIZE));
+            const chunkUrl = gatewayUrl('/api/clipboard/remote/chunk');
+            chunkUrl.searchParams.set('batchId', batchId);
+            chunkUrl.searchParams.set('path', relPath);
+            chunkUrl.searchParams.set('append', offset > 0 ? 'true' : 'false');
+            const chunkResp = await fetch(chunkUrl, { method: 'POST', body: slice });
+            if (!chunkResp.ok) {
+              throw new Error((await chunkResp.text()).trim() || `Gagal menyimpan ${file.name}`);
+            }
+          }
+        }
+      }
+
+      if (remoteStageRunRef.current !== runId) {
+        abortBatch(batchId);
+        return;
+      }
+      const commitResp = await fetch(gatewayUrl('/api/clipboard/remote/commit'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ batchId }),
+      });
+      if (!commitResp.ok) {
+        throw new Error((await commitResp.text()).trim() || 'Gagal menulis file ke clipboard PC.');
+      }
+      const commitData = await commitResp.json();
+      if (activeRemoteBatchRef.current === batchId) activeRemoteBatchRef.current = '';
+      if (commitData?.sequence) lastClipSeqRef.current = commitData.sequence;
+      const count = Number(commitData?.count) || fileEntries.length || files.length;
+      showBanner({
+        kind: 'done',
+        text: `${count} item siap ditempel di PC — langsung tekan Ctrl+V di folder tujuan.`,
+      }, 3200);
+    } catch (error) {
+      if (activeRemoteBatchRef.current === batchId) activeRemoteBatchRef.current = '';
+      abortBatch(batchId);
+      if (remoteStageRunRef.current === runId) {
+        showBanner({
+          kind: 'error',
+          text: `Gagal menyalin file dari RDP ke clipboard PC: ${String(error?.message || error)}`,
+        }, 6000);
+      }
+    }
+  }, [showBanner]);
+
+  const stageRemoteRdpFilesRef = useRef(stageRemoteRdpFiles);
+  stageRemoteRdpFilesRef.current = stageRemoteRdpFiles;
 
   const saveRemoteClipboard = React.useCallback(async () => {
     try {
@@ -462,12 +556,12 @@ function RdpSession({ session, visible, update, onZoomChange, onRdpResolutionCha
                 if (cancelled) return;
                 showBanner({
                   kind: 'progress',
-                  text: `Mengunduh ${progress.fileName} (${Math.round(progress.percentage)}%)…`,
+                  text: `Menyalin ${progress.fileName} ke clipboard PC (${Math.round(progress.percentage)}%)…`,
                 });
               });
               fileTransfer.on('files-available', (files) => {
                 if (!cancelled && Array.isArray(files) && files.length > 0) {
-                  setRemoteFiles(files);
+                  stageRemoteRdpFilesRef.current?.(files);
                 }
               });
               fileTransfer.on('format-list-response', (accepted) => {
@@ -521,6 +615,16 @@ function RdpSession({ session, visible, update, onZoomChange, onRdpResolutionCha
     connect();
     return () => {
       cancelled = true;
+      remoteStageRunRef.current += 1;
+      const pendingBatch = activeRemoteBatchRef.current;
+      activeRemoteBatchRef.current = '';
+      if (pendingBatch) {
+        fetch(gatewayUrl('/api/clipboard/remote/abort'), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ batchId: pendingBatch }),
+        }).catch(() => {});
+      }
       clearTimeout(bannerTimerRef.current);
       fileTransfer?.dispose();
       fileTransferRef.current = null;
@@ -820,19 +924,6 @@ function RdpSession({ session, visible, update, onZoomChange, onRdpResolutionCha
         </div>
       </div>
     )}
-    {remoteFiles.length > 0 && (
-      <div className="transfer-bar ready" role="status">
-        <span>{remoteFiles.filter(f => !f.isDirectory).length || remoteFiles.length} file disalin dari RDP siap diunduh.</span>
-        <div className="transfer-bar-actions">
-          <button type="button" className="primary" onClick={downloadRemoteFiles}>
-            <Download size={13}/> Unduh ke PC
-          </button>
-          <button type="button" className="icon-btn" aria-label="Tutup notifikasi file RDP" onClick={() => setRemoteFiles([])}>
-            <X size={14}/>
-          </button>
-        </div>
-      </div>
-    )}
     <div
       className={'surface-wrap' + (dragOver ? ' drag-over' : '')}
       ref={surfaceWrap}
@@ -877,6 +968,9 @@ function VncSession({ session, visible, update, onZoomChange, onVncResolutionCha
   const lastRequestedResRef = useRef('');
   const dragDepthRef = useRef(0);
   const bannerTimerRef = useRef(null);
+  const lastRemoteFileSigRef = useRef('');
+  const pullFilesInFlightRef = useRef(false);
+  const pullFilesTimerRef = useRef(null);
   const [status, setStatus] = useState('Menghubungkan');
   const [detail, setDetail] = useState('');
   const [desktopName, setDesktopName] = useState('');
@@ -1094,10 +1188,50 @@ function VncSession({ session, visible, update, onZoomChange, onVncResolutionCha
     }
   }, [live, session.profile.viewOnly, canSshUpload, pushTextToVnc, waitAndPasteVnc, showBanner, uploadFilesToVncSsh]);
 
+  const pullRemoteVncFiles = React.useCallback(async () => {
+    const sshToken = sshTokenRef.current;
+    if (!canSshUpload || !live || !sshToken || pullFilesInFlightRef.current) return;
+    pullFilesInFlightRef.current = true;
+    try {
+      const display = parseX11Display(desktopNameRef.current, session.profile.port);
+      const resp = await fetch(gatewayUrl('/api/vnc-ssh-clipboard-pull'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          token: sshToken,
+          display,
+          lastSignature: lastRemoteFileSigRef.current,
+        }),
+      });
+      if (!resp.ok) return;
+      const data = await resp.json();
+      if (data?.signature) lastRemoteFileSigRef.current = data.signature;
+      if (data?.kind === 'files') {
+        if (data?.sequence) lastClipSeqRef.current = data.sequence;
+        showBanner({
+          kind: 'done',
+          text: `${data.count || 1} item dari VNC siap ditempel di PC — langsung tekan Ctrl+V di folder tujuan.`,
+        }, 3200);
+      }
+    } catch {} finally {
+      pullFilesInFlightRef.current = false;
+    }
+  }, [canSshUpload, live, session.profile.port, showBanner]);
+
+  const pullRemoteVncFilesRef = useRef(pullRemoteVncFiles);
+  pullRemoteVncFilesRef.current = pullRemoteVncFiles;
+
   useEffect(() => {
     const el = surface.current;
     if (!el || !live || !visible || session.profile.viewOnly) return;
     const onKeyDownCapture = (event) => {
+      if ((event.ctrlKey || event.metaKey) && !event.altKey && String(event.key || '').toLowerCase() === 'c' && canSshUpload) {
+        clearTimeout(pullFilesTimerRef.current);
+        pullFilesTimerRef.current = setTimeout(() => {
+          pullRemoteVncFilesRef.current?.();
+        }, 350);
+        return;
+      }
       if (!isVncPasteShortcut(event)) return;
       event.preventDefault();
       event.stopImmediatePropagation();
@@ -1111,9 +1245,10 @@ function VncSession({ session, visible, update, onZoomChange, onVncResolutionCha
     };
     el.addEventListener('keydown', onKeyDownCapture, true);
     return () => {
+      clearTimeout(pullFilesTimerRef.current);
       el.removeEventListener('keydown', onKeyDownCapture, true);
     };
-  }, [live, visible, session.profile.viewOnly, syncLocalClipboardToVnc]);
+  }, [live, visible, session.profile.viewOnly, canSshUpload, syncLocalClipboardToVnc]);
 
   useEffect(() => {
     if (visible && live) {
@@ -1125,16 +1260,24 @@ function VncSession({ session, visible, update, onZoomChange, onVncResolutionCha
     if (!live || !visible || session.profile.viewOnly) return;
     syncLocalClipboardToVnc({ autoPaste: false, manual: false });
     const onFocusOrVisible = () => {
-      if (document.visibilityState === 'hidden') return;
+      if (document.visibilityState === 'hidden') {
+        if (canSshUpload) pullRemoteVncFilesRef.current?.();
+        return;
+      }
       syncLocalClipboardToVnc({ autoPaste: false, manual: false });
     };
+    const onWindowBlur = () => {
+      if (canSshUpload) pullRemoteVncFilesRef.current?.();
+    };
     window.addEventListener('focus', onFocusOrVisible);
+    window.addEventListener('blur', onWindowBlur);
     document.addEventListener('visibilitychange', onFocusOrVisible);
     return () => {
       window.removeEventListener('focus', onFocusOrVisible);
+      window.removeEventListener('blur', onWindowBlur);
       document.removeEventListener('visibilitychange', onFocusOrVisible);
     };
-  }, [live, visible, session.profile.viewOnly, syncLocalClipboardToVnc]);
+  }, [live, visible, session.profile.viewOnly, canSshUpload, syncLocalClipboardToVnc]);
 
   useEffect(() => {
     if (!live || !visible || !rfbRef.current || !viewportRef.current || !surface.current) return;
@@ -1350,14 +1493,17 @@ function VncSession({ session, visible, update, onZoomChange, onVncResolutionCha
 
         rfb.addEventListener('clipboard', (event) => {
           const incoming = event.detail?.text;
-          if (!incoming) return;
-          const normalized = normalizeVncNewlines(incoming);
-          const lastSent = lastSentToRemoteRef.current;
-          if (lastSent.text === normalized && Date.now() - lastSent.at < VNC_CLIPBOARD_ECHO_WINDOW_MS) {
-            return;
+          if (incoming) {
+            const normalized = normalizeVncNewlines(incoming);
+            const lastSent = lastSentToRemoteRef.current;
+            if (!(lastSent.text === normalized && Date.now() - lastSent.at < VNC_CLIPBOARD_ECHO_WINDOW_MS)) {
+              lastRemoteClipboardTextRef.current = normalized;
+              navigator.clipboard?.writeText(incoming).catch(() => {});
+            }
           }
-          lastRemoteClipboardTextRef.current = normalized;
-          navigator.clipboard?.writeText(incoming).catch(() => {});
+          if (profile.useSsh) {
+            pullRemoteVncFilesRef.current?.();
+          }
         });
 
         rfb.addEventListener('disconnect', (event) => {
@@ -1385,6 +1531,7 @@ function VncSession({ session, visible, update, onZoomChange, onVncResolutionCha
     return () => {
       cancelled = true;
       clearTimeout(bannerTimerRef.current);
+      clearTimeout(pullFilesTimerRef.current);
       controller.abort();
       rfbRef.current = null;
       rfbClassRef.current = null;

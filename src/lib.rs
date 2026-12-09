@@ -176,6 +176,13 @@ fn write_workspace_file(path: &Path, data: &WorkspaceData) -> Result<()> {
     Ok(())
 }
 
+struct StagedRemoteClipboard {
+    dir: PathBuf,
+    sequence: Option<String>,
+    bytes_written: u64,
+    created_at: Instant,
+}
+
 #[derive(Clone)]
 struct AppState {
     address: SocketAddr,
@@ -185,6 +192,8 @@ struct AppState {
     ssh_sessions: Arc<Mutex<HashMap<String, ActiveSshSession>>>,
     store: Arc<WorkspaceStore>,
     clipboard_snapshot: Arc<Mutex<Option<ClipboardSnapshot>>>,
+    remote_staging: Arc<Mutex<HashMap<String, StagedRemoteClipboard>>>,
+    active_remote_clipboard: Arc<Mutex<Option<StagedRemoteClipboard>>>,
 }
 
 struct ClipboardSnapshot {
@@ -234,6 +243,155 @@ const MAX_CLIPBOARD_TEXT_BYTES: usize = 2 * 1024 * 1024;
 const MAX_CLIPBOARD_FILE_ENTRIES: usize = 500;
 const MAX_CLIPBOARD_DIR_DEPTH: usize = 12;
 const MAX_CLIPBOARD_SINGLE_FILE_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_REMOTE_CLIPBOARD_BATCH_BYTES: u64 = 1024 * 1024 * 1024;
+const MAX_REMOTE_CLIPBOARD_CHUNK_BYTES: usize = 16 * 1024 * 1024;
+const STAGED_REMOTE_TTL_SECS: u64 = 600;
+
+fn remote_clipboard_staging_root() -> PathBuf {
+    std::env::temp_dir().join("rdp-workspace-clipboard")
+}
+
+fn normalized_path_parts(path: &Path) -> Vec<String> {
+    let raw = path.to_string_lossy();
+    let trimmed = raw
+        .strip_prefix(r"\\?\")
+        .or_else(|| raw.strip_prefix("//?/"))
+        .unwrap_or(&raw);
+    trimmed
+        .split(['\\', '/'])
+        .filter(|part| !part.is_empty() && *part != ".")
+        .map(|part| {
+            if cfg!(windows) {
+                part.to_ascii_lowercase()
+            } else {
+                part.to_string()
+            }
+        })
+        .collect()
+}
+
+fn is_path_inside_dir(path: &Path, root: &Path) -> bool {
+    let path_parts = normalized_path_parts(path);
+    let root_parts = normalized_path_parts(root);
+    !root_parts.is_empty()
+        && path_parts.len() >= root_parts.len()
+        && path_parts[..root_parts.len()] == root_parts[..]
+}
+
+fn sanitize_relative_clipboard_path(raw: &str) -> Option<PathBuf> {
+    let mut out = PathBuf::new();
+    let mut count = 0usize;
+    for seg in raw.split(['/', '\\']) {
+        if seg.is_empty() {
+            continue;
+        }
+        if seg == "."
+            || seg == ".."
+            || seg.chars().any(|ch| {
+                ch == '\0' || ch.is_control() || matches!(ch, ':' | '<' | '>' | '"' | '|' | '?' | '*')
+            })
+        {
+            return None;
+        }
+        count += 1;
+        if count > 16 {
+            return None;
+        }
+        out.push(seg);
+    }
+    if count == 0 { None } else { Some(out) }
+}
+
+fn build_windows_dropfiles_payload(paths: &[PathBuf]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(64 + paths.len() * 64);
+    out.extend_from_slice(&20u32.to_le_bytes()); // pFiles
+    out.extend_from_slice(&0i32.to_le_bytes()); // pt.x
+    out.extend_from_slice(&0i32.to_le_bytes()); // pt.y
+    out.extend_from_slice(&0u32.to_le_bytes()); // fNC
+    out.extend_from_slice(&1u32.to_le_bytes()); // fWide = TRUE (UTF-16LE)
+    for path in paths {
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStrExt;
+            for unit in path.as_os_str().encode_wide() {
+                out.extend_from_slice(&unit.to_le_bytes());
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            for unit in path.to_string_lossy().encode_utf16() {
+                out.extend_from_slice(&unit.to_le_bytes());
+            }
+        }
+        out.extend_from_slice(&0u16.to_le_bytes());
+    }
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out
+}
+
+#[allow(dead_code)]
+fn percent_encode_uri_path(path: &str) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(path.len() + 16);
+    for byte in path.as_bytes() {
+        let safe = matches!(
+            *byte,
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/'
+        );
+        if safe {
+            out.push(*byte as char);
+        } else {
+            let _ = write!(&mut out, "%{byte:02X}");
+        }
+    }
+    out
+}
+
+fn parse_remote_uri_list(raw: &str) -> Vec<String> {
+    let mut paths = Vec::new();
+    let mut first_line = true;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if first_line {
+            first_line = false;
+            if trimmed == "copy" || trimmed == "cut" {
+                continue;
+            }
+        }
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some(rest) = trimmed
+            .strip_prefix("file://localhost")
+            .or_else(|| trimmed.strip_prefix("file://"))
+        {
+            let decoded = percent_decode_uri_path(rest);
+            if decoded.starts_with('/')
+                && !decoded.contains('\0')
+                && !decoded.contains('\n')
+                && !decoded.contains('\r')
+                && !paths.contains(&decoded)
+            {
+                paths.push(decoded);
+            }
+        }
+    }
+    paths
+}
+
+fn collect_top_level_staged_entries(dir: &Path) -> Result<Vec<PathBuf>> {
+    let mut entries = Vec::new();
+    for item in std::fs::read_dir(dir)? {
+        let entry = item?;
+        let file_type = entry.file_type()?;
+        if file_type.is_symlink() {
+            continue;
+        }
+        entries.push(entry.path());
+    }
+    entries.sort();
+    Ok(entries)
+}
 
 #[cfg(target_os = "windows")]
 mod os_clipboard {
@@ -245,24 +403,103 @@ mod os_clipboard {
         time::Duration,
     };
 
-    use super::{MAX_CLIPBOARD_TEXT_BYTES, OsClipboardContent};
+    use anyhow::{Result, ensure};
+
+    use super::{MAX_CLIPBOARD_TEXT_BYTES, OsClipboardContent, build_windows_dropfiles_payload};
 
     const CF_UNICODETEXT: u32 = 13;
     const CF_HDROP: u32 = 15;
+    const GHND: u32 = 0x0042;
+    const DROPEFFECT_COPY: u32 = 1;
 
     #[link(name = "user32")]
     unsafe extern "system" {
         fn OpenClipboard(h_wnd_new_owner: *mut c_void) -> i32;
         fn CloseClipboard() -> i32;
+        fn EmptyClipboard() -> i32;
         fn IsClipboardFormatAvailable(format: u32) -> i32;
         fn GetClipboardData(u_format: u32) -> *mut c_void;
+        fn SetClipboardData(u_format: u32, h_mem: *mut c_void) -> *mut c_void;
+        fn RegisterClipboardFormatW(lpsz_format: *const u16) -> u32;
         fn GetClipboardSequenceNumber() -> u32;
     }
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
+        fn GlobalAlloc(u_flags: u32, dw_bytes: usize) -> *mut c_void;
+        fn GlobalFree(h_mem: *mut c_void) -> *mut c_void;
         fn GlobalLock(h_mem: *mut c_void) -> *mut c_void;
         fn GlobalUnlock(h_mem: *mut c_void) -> i32;
+    }
+
+    unsafe fn alloc_clipboard_mem(bytes: &[u8]) -> Result<*mut c_void> {
+        let h_mem = unsafe { GlobalAlloc(GHND, bytes.len()) };
+        ensure!(!h_mem.is_null(), "GlobalAlloc gagal untuk clipboard file.");
+        let ptr = unsafe { GlobalLock(h_mem) } as *mut u8;
+        if ptr.is_null() {
+            unsafe {
+                GlobalFree(h_mem);
+            }
+            anyhow::bail!("GlobalLock gagal untuk clipboard file.");
+        }
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
+            GlobalUnlock(h_mem);
+        }
+        Ok(h_mem)
+    }
+
+    pub fn write_os_clipboard_files(paths: &[PathBuf]) -> Result<String> {
+        ensure!(!paths.is_empty(), "Tidak ada file untuk disalin ke clipboard.");
+        let dropfiles = build_windows_dropfiles_payload(paths);
+        let h_drop = unsafe { alloc_clipboard_mem(&dropfiles) }?;
+
+        let fmt_name: Vec<u16> = "Preferred DropEffect\0".encode_utf16().collect();
+        let drop_effect_fmt = unsafe { RegisterClipboardFormatW(fmt_name.as_ptr()) };
+
+        let mut opened = false;
+        for _ in 0..5 {
+            if unsafe { OpenClipboard(null_mut()) } != 0 {
+                opened = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if !opened {
+            unsafe {
+                GlobalFree(h_drop);
+            }
+            anyhow::bail!("Gagal membuka clipboard Windows.");
+        }
+
+        {
+            let _guard = ClipboardGuard;
+            if unsafe { EmptyClipboard() } == 0 {
+                unsafe {
+                    GlobalFree(h_drop);
+                }
+                anyhow::bail!("Gagal mengosongkan clipboard Windows.");
+            }
+            let set_res = unsafe { SetClipboardData(CF_HDROP, h_drop) };
+            if set_res.is_null() {
+                unsafe {
+                    GlobalFree(h_drop);
+                }
+                anyhow::bail!("Gagal menulis CF_HDROP ke clipboard Windows.");
+            }
+            if drop_effect_fmt != 0
+                && let Ok(h_effect) = unsafe { alloc_clipboard_mem(&DROPEFFECT_COPY.to_le_bytes()) }
+            {
+                let res = unsafe { SetClipboardData(drop_effect_fmt, h_effect) };
+                if res.is_null() {
+                    unsafe {
+                        GlobalFree(h_effect);
+                    }
+                }
+            }
+        }
+
+        Ok(unsafe { GetClipboardSequenceNumber() }.to_string())
     }
 
     #[link(name = "shell32")]
@@ -351,7 +588,47 @@ mod os_clipboard {
 mod os_clipboard {
     use std::{path::PathBuf, process::Command};
 
+    use anyhow::{Context, Result, ensure};
+
     use super::{MAX_CLIPBOARD_TEXT_BYTES, OsClipboardContent};
+
+    pub fn write_os_clipboard_files(paths: &[PathBuf]) -> Result<String> {
+        ensure!(!paths.is_empty(), "Tidak ada file untuk disalin ke clipboard.");
+        let raw_paths: Vec<String> = paths
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        let json_paths = serde_json::to_string(&raw_paths)?;
+        let jxa = r#"
+ObjC.import('AppKit');
+const raw = $.NSProcessInfo.processInfo.environment.objectForKey('RDPW_CLIP_PATHS');
+const paths = JSON.parse(ObjC.unwrap(raw));
+const urls = $.NSMutableArray.array();
+for (const p of paths) {
+  urls.addObject($.NSURL.fileURLWithPath(p));
+}
+const pb = $.NSPasteboard.generalPasteboard;
+pb.clearContents;
+const ok = pb.writeObjects(urls);
+JSON.stringify({ ok: Boolean(ok), sequence: String(pb.changeCount) });
+"#;
+        let output = Command::new("osascript")
+            .env("RDPW_CLIP_PATHS", json_paths)
+            .args(["-l", "JavaScript", "-e", jxa])
+            .output()
+            .context("Gagal menjalankan osascript untuk menyalin file ke clipboard macOS.")?;
+        ensure!(
+            output.status.success(),
+            "Gagal menulis file ke NSPasteboard macOS."
+        );
+        let parsed: serde_json::Value = serde_json::from_slice(&output.stdout)
+            .context("Output NSPasteboard macOS tidak valid.")?;
+        ensure!(
+            parsed["ok"].as_bool().unwrap_or(false),
+            "macOS menolak menulis file ke clipboard."
+        );
+        Ok(parsed["sequence"].as_str().unwrap_or("0").to_string())
+    }
 
     pub fn read_os_clipboard() -> OsClipboardContent {
         let jxa = r#"
@@ -419,11 +696,67 @@ if (files.length > 0) {
 
 #[cfg(all(unix, not(target_os = "macos")))]
 mod os_clipboard {
-    use std::process::Command;
+    use std::{
+        io::Write,
+        path::PathBuf,
+        process::{Command, Stdio},
+    };
 
+    use anyhow::{Result, ensure};
     use sha2::{Digest, Sha256};
 
-    use super::{MAX_CLIPBOARD_TEXT_BYTES, OsClipboardContent, parse_file_uri_list};
+    use super::{
+        MAX_CLIPBOARD_TEXT_BYTES, OsClipboardContent, parse_file_uri_list, percent_encode_uri_path,
+    };
+
+    pub fn write_os_clipboard_files(paths: &[PathBuf]) -> Result<String> {
+        ensure!(!paths.is_empty(), "Tidak ada file untuk disalin ke clipboard.");
+        let mut uri_list = String::new();
+        for path in paths {
+            let encoded = percent_encode_uri_path(&path.to_string_lossy());
+            uri_list.push_str("file://");
+            uri_list.push_str(&encoded);
+            uri_list.push_str("\r\n");
+        }
+
+        let prefer_wayland =
+            std::env::var_os("WAYLAND_DISPLAY").is_some_and(|value| !value.is_empty());
+        let candidates: &[(&str, &[&str])] = if prefer_wayland {
+            &[
+                ("wl-copy", &["-t", "text/uri-list"]),
+                ("xclip", &["-selection", "clipboard", "-t", "text/uri-list", "-i"]),
+            ]
+        } else {
+            &[
+                ("xclip", &["-selection", "clipboard", "-t", "text/uri-list", "-i"]),
+                ("wl-copy", &["-t", "text/uri-list"]),
+            ]
+        };
+
+        for (bin, args) in candidates {
+            let Ok(mut child) = Command::new(bin)
+                .args(*args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            else {
+                continue;
+            };
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(uri_list.as_bytes());
+            }
+            if let Ok(status) = child.wait()
+                && status.success()
+            {
+                return Ok(hash_sequence("files:", uri_list.as_bytes()));
+            }
+        }
+
+        anyhow::bail!(
+            "Tidak ditemukan xclip atau wl-copy untuk menyalin file ke clipboard Linux."
+        )
+    }
 
     fn run_clip_cmd(cmd: &str, args: &[&str]) -> Option<Vec<u8>> {
         let output = Command::new(cmd).args(args).output().ok()?;
@@ -777,6 +1110,28 @@ pub fn gateway_router_with_store(
             "/api/clipboard/file",
             get(get_local_clipboard_file).options(api_preflight),
         )
+        .route(
+            "/api/clipboard/remote/begin",
+            post(remote_clipboard_begin).options(api_preflight),
+        )
+        .route(
+            "/api/clipboard/remote/chunk",
+            post(remote_clipboard_chunk)
+                .options(api_preflight)
+                .layer(DefaultBodyLimit::max(MAX_REMOTE_CLIPBOARD_CHUNK_BYTES)),
+        )
+        .route(
+            "/api/clipboard/remote/commit",
+            post(remote_clipboard_commit).options(api_preflight),
+        )
+        .route(
+            "/api/clipboard/remote/abort",
+            post(remote_clipboard_abort).options(api_preflight),
+        )
+        .route(
+            "/api/vnc-ssh-clipboard-pull",
+            post(vnc_ssh_clipboard_pull).options(api_preflight),
+        )
         .layer(SetResponseHeaderLayer::overriding(
             header::X_CONTENT_TYPE_OPTIONS,
             HeaderValue::from_static("nosniff"),
@@ -789,6 +1144,8 @@ pub fn gateway_router_with_store(
             ssh_sessions: Arc::new(Mutex::new(HashMap::new())),
             store,
             clipboard_snapshot: Arc::new(Mutex::new(None)),
+            remote_staging: Arc::new(Mutex::new(HashMap::new())),
+            active_remote_clipboard: Arc::new(Mutex::new(None)),
         })
 }
 
@@ -986,15 +1343,23 @@ async fn get_local_clipboard(State(state): State<AppState>, headers: HeaderMap) 
 
     let payload = match content {
         OsClipboardContent::Files { sequence, paths } => {
-            let expanded = tokio::task::spawn_blocking(move || expand_clipboard_paths(&paths))
+            let staging_root = remote_clipboard_staging_root();
+            let active_seq = state
+                .active_remote_clipboard
+                .lock()
                 .await
-                .unwrap_or_else(|_| (Vec::new(), Vec::new(), 0, false));
-            let (files, file_paths, total_bytes, truncated) = expanded;
-            if files.is_empty() {
+                .as_ref()
+                .and_then(|entry| entry.sequence.clone());
+            let from_remote = active_seq.as_deref() == Some(sequence.as_str())
+                || (!paths.is_empty()
+                    && paths
+                        .iter()
+                        .all(|path| is_path_inside_dir(path, &staging_root)));
+            if from_remote {
                 *state.clipboard_snapshot.lock().await = None;
                 LocalClipboardResponse {
                     sequence,
-                    kind: "empty",
+                    kind: "remote",
                     text: None,
                     token: None,
                     total_bytes: 0,
@@ -1002,23 +1367,40 @@ async fn get_local_clipboard(State(state): State<AppState>, headers: HeaderMap) 
                     files: Vec::new(),
                 }
             } else {
-                let token = format!(
-                    "{:016x}{:016x}",
-                    rand::random::<u64>(),
-                    rand::random::<u64>()
-                );
-                *state.clipboard_snapshot.lock().await = Some(ClipboardSnapshot {
-                    token: token.clone(),
-                    paths: file_paths,
-                });
-                LocalClipboardResponse {
-                    sequence,
-                    kind: "files",
-                    text: None,
-                    token: Some(token),
-                    total_bytes,
-                    truncated,
-                    files,
+                let expanded = tokio::task::spawn_blocking(move || expand_clipboard_paths(&paths))
+                    .await
+                    .unwrap_or_else(|_| (Vec::new(), Vec::new(), 0, false));
+                let (files, file_paths, total_bytes, truncated) = expanded;
+                if files.is_empty() {
+                    *state.clipboard_snapshot.lock().await = None;
+                    LocalClipboardResponse {
+                        sequence,
+                        kind: "empty",
+                        text: None,
+                        token: None,
+                        total_bytes: 0,
+                        truncated: false,
+                        files: Vec::new(),
+                    }
+                } else {
+                    let token = format!(
+                        "{:016x}{:016x}",
+                        rand::random::<u64>(),
+                        rand::random::<u64>()
+                    );
+                    *state.clipboard_snapshot.lock().await = Some(ClipboardSnapshot {
+                        token: token.clone(),
+                        paths: file_paths,
+                    });
+                    LocalClipboardResponse {
+                        sequence,
+                        kind: "files",
+                        text: None,
+                        token: Some(token),
+                        total_bytes,
+                        truncated,
+                        files,
+                    }
                 }
             }
         }
@@ -1117,6 +1499,321 @@ async fn api_preflight(State(state): State<AppState>, headers: HeaderMap) -> Res
         return StatusCode::FORBIDDEN.into_response();
     };
     with_cors(StatusCode::NO_CONTENT.into_response(), origin)
+}
+
+#[derive(Deserialize)]
+struct RemoteClipboardBeginRequest {
+    #[serde(default)]
+    directories: Vec<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RemoteClipboardBeginResponse {
+    batch_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RemoteClipboardChunkQuery {
+    batch_id: String,
+    path: String,
+    #[serde(default)]
+    append: bool,
+}
+
+#[derive(Serialize)]
+struct RemoteClipboardChunkResponse {
+    written: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RemoteClipboardBatchRequest {
+    batch_id: String,
+}
+
+#[derive(Serialize)]
+struct RemoteClipboardCommitResponse {
+    ok: bool,
+    count: usize,
+    sequence: String,
+}
+
+fn is_valid_batch_id(batch_id: &str) -> bool {
+    !batch_id.is_empty()
+        && batch_id.len() <= 64
+        && batch_id.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn cleanup_orphaned_staging_dirs(keep_dirs: &[PathBuf]) {
+    let root = remote_clipboard_staging_root();
+    let Ok(entries) = std::fs::read_dir(&root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() && !keep_dirs.iter().any(|kept| kept == &path) {
+            let _ = std::fs::remove_dir_all(path);
+        }
+    }
+}
+
+fn write_staged_clipboard_chunk(
+    batch_dir: &Path,
+    rel_path: &Path,
+    data: &[u8],
+    append: bool,
+) -> Result<()> {
+    use std::io::Write;
+    let dest = batch_dir.join(rel_path);
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(!append)
+        .append(append)
+        .open(&dest)?;
+    if !data.is_empty() {
+        file.write_all(data)?;
+    }
+    Ok(())
+}
+
+fn commit_staged_clipboard_dir(dir: &Path) -> Result<(usize, String)> {
+    let top_level = collect_top_level_staged_entries(dir)?;
+    ensure!(
+        !top_level.is_empty(),
+        "Tidak ada file yang disalin dari sesi remote."
+    );
+    let count = top_level.len();
+    let sequence = os_clipboard::write_os_clipboard_files(&top_level)?;
+    Ok((count, sequence))
+}
+
+async fn sweep_stale_remote_batches(state: &AppState) {
+    let expired: Vec<PathBuf> = {
+        let mut guard = state.remote_staging.lock().await;
+        let now = Instant::now();
+        let keys: Vec<String> = guard
+            .iter()
+            .filter(|(_, batch)| now.duration_since(batch.created_at).as_secs() > STAGED_REMOTE_TTL_SECS)
+            .map(|(k, _)| k.clone())
+            .collect();
+        keys.into_iter()
+            .filter_map(|k| guard.remove(&k).map(|b| b.dir))
+            .collect()
+    };
+    let mut keep_dirs: Vec<PathBuf> = {
+        let staging = state.remote_staging.lock().await;
+        staging.values().map(|b| b.dir.clone()).collect()
+    };
+    if let Some(active) = state.active_remote_clipboard.lock().await.as_ref() {
+        keep_dirs.push(active.dir.clone());
+    }
+    let _ = tokio::task::spawn_blocking(move || {
+        for dir in expired {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        cleanup_orphaned_staging_dirs(&keep_dirs);
+    })
+    .await;
+}
+
+async fn remote_clipboard_begin(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<RemoteClipboardBeginRequest>,
+) -> Response {
+    let Some(origin) = validated_origin(&state, &headers) else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    let origin = origin.to_owned();
+
+    sweep_stale_remote_batches(&state).await;
+
+    let batch_id = format!(
+        "{:016x}{:016x}",
+        rand::random::<u64>(),
+        rand::random::<u64>()
+    );
+    let batch_dir = remote_clipboard_staging_root().join(&batch_id);
+    let dirs_to_create: Vec<PathBuf> = request
+        .directories
+        .iter()
+        .take(MAX_CLIPBOARD_FILE_ENTRIES)
+        .filter_map(|raw| sanitize_relative_clipboard_path(raw))
+        .collect();
+
+    let dir_clone = batch_dir.clone();
+    let prep = tokio::task::spawn_blocking(move || -> Result<()> {
+        std::fs::create_dir_all(&dir_clone)?;
+        for rel in dirs_to_create {
+            std::fs::create_dir_all(dir_clone.join(rel))?;
+        }
+        Ok(())
+    })
+    .await;
+
+    if !matches!(prep, Ok(Ok(()))) {
+        return with_cors(
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Gagal menyiapkan folder sementara clipboard.",
+            )
+                .into_response(),
+            &origin,
+        );
+    }
+
+    state.remote_staging.lock().await.insert(
+        batch_id.clone(),
+        StagedRemoteClipboard {
+            dir: batch_dir,
+            sequence: None,
+            bytes_written: 0,
+            created_at: Instant::now(),
+        },
+    );
+
+    with_cors(
+        with_no_store(Json(RemoteClipboardBeginResponse { batch_id }).into_response()),
+        &origin,
+    )
+}
+
+async fn remote_clipboard_chunk(
+    State(state): State<AppState>,
+    Query(query): Query<RemoteClipboardChunkQuery>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let Some(origin) = validated_origin(&state, &headers) else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    let origin = origin.to_owned();
+
+    if !is_valid_batch_id(&query.batch_id) {
+        return with_cors((StatusCode::BAD_REQUEST, "Batch clipboard tidak valid.").into_response(), &origin);
+    }
+    let Some(rel_path) = sanitize_relative_clipboard_path(&query.path) else {
+        return with_cors((StatusCode::BAD_REQUEST, "Path file clipboard tidak valid.").into_response(), &origin);
+    };
+
+    let (batch_dir, written_total) = {
+        let mut guard = state.remote_staging.lock().await;
+        let Some(batch) = guard.get_mut(&query.batch_id) else {
+            return with_cors((StatusCode::NOT_FOUND, "Batch clipboard tidak ditemukan.").into_response(), &origin);
+        };
+        let next_total = batch.bytes_written.saturating_add(body.len() as u64);
+        if next_total > MAX_REMOTE_CLIPBOARD_BATCH_BYTES {
+            return with_cors(
+                (StatusCode::PAYLOAD_TOO_LARGE, "Total ukuran file clipboard melebihi batas 1 GB.").into_response(),
+                &origin,
+            );
+        }
+        batch.bytes_written = next_total;
+        (batch.dir.clone(), next_total)
+    };
+
+    let append = query.append;
+    let write_res = tokio::task::spawn_blocking(move || {
+        write_staged_clipboard_chunk(&batch_dir, &rel_path, &body, append)
+    })
+    .await;
+
+    let response = match write_res {
+        Ok(Ok(())) => with_no_store(Json(RemoteClipboardChunkResponse { written: written_total }).into_response()),
+        Ok(Err(error)) => (StatusCode::INTERNAL_SERVER_ERROR, format!("Gagal menyimpan file clipboard: {error}")).into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    };
+    with_cors(response, &origin)
+}
+
+async fn remote_clipboard_commit(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<RemoteClipboardBatchRequest>,
+) -> Response {
+    let Some(origin) = validated_origin(&state, &headers) else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    let origin = origin.to_owned();
+
+    if !is_valid_batch_id(&request.batch_id) {
+        return with_cors((StatusCode::BAD_REQUEST, "Batch clipboard tidak valid.").into_response(), &origin);
+    }
+
+    let Some(mut batch) = state.remote_staging.lock().await.remove(&request.batch_id) else {
+        return with_cors((StatusCode::NOT_FOUND, "Batch clipboard tidak ditemukan.").into_response(), &origin);
+    };
+
+    let dir_clone = batch.dir.clone();
+    let commit_res = tokio::task::spawn_blocking(move || commit_staged_clipboard_dir(&dir_clone)).await;
+
+    match commit_res {
+        Ok(Ok((count, sequence))) => {
+            batch.sequence = Some(sequence.clone());
+            let prev_dir = {
+                let mut active = state.active_remote_clipboard.lock().await;
+                let prev = active.take().map(|old| old.dir);
+                *active = Some(batch);
+                prev
+            };
+            if let Some(old_dir) = prev_dir {
+                tokio::task::spawn_blocking(move || {
+                    let _ = std::fs::remove_dir_all(old_dir);
+                });
+            }
+            with_cors(
+                with_no_store(
+                    Json(RemoteClipboardCommitResponse {
+                        ok: true,
+                        count,
+                        sequence,
+                    })
+                    .into_response(),
+                ),
+                &origin,
+            )
+        }
+        Ok(Err(error)) => {
+            let cleanup_dir = batch.dir;
+            tokio::task::spawn_blocking(move || {
+                let _ = std::fs::remove_dir_all(cleanup_dir);
+            });
+            with_cors((StatusCode::BAD_REQUEST, format!("{error:#}")).into_response(), &origin)
+        }
+        Err(_) => {
+            let cleanup_dir = batch.dir;
+            tokio::task::spawn_blocking(move || {
+                let _ = std::fs::remove_dir_all(cleanup_dir);
+            });
+            with_cors(StatusCode::INTERNAL_SERVER_ERROR.into_response(), &origin)
+        }
+    }
+}
+
+async fn remote_clipboard_abort(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<RemoteClipboardBatchRequest>,
+) -> Response {
+    let Some(origin) = validated_origin(&state, &headers) else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    let origin = origin.to_owned();
+
+    if let Some(batch) = state.remote_staging.lock().await.remove(&request.batch_id) {
+        let dir = batch.dir;
+        tokio::task::spawn_blocking(move || {
+            let _ = std::fs::remove_dir_all(dir);
+        });
+    }
+
+    with_cors(with_no_store(StatusCode::NO_CONTENT.into_response()), &origin)
 }
 
 fn default_loopback() -> String {
@@ -1765,6 +2462,371 @@ async fn vnc_ssh_clipboard(
     )
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct VncSshClipboardPullRequest {
+    token: String,
+    #[serde(default)]
+    display: String,
+    #[serde(default)]
+    last_signature: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct VncSshClipboardPullResponse {
+    kind: &'static str,
+    count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    signature: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sequence: Option<String>,
+}
+
+fn build_x11_clipboard_files_read_command(display: &str) -> String {
+    debug_assert!(is_valid_x11_display(display));
+    format!(
+        "d='{display}'; \
+         if [ \"${{LC_ALL:-}}\" = \"C\" ] || [ \"${{LC_ALL:-}}\" = \"POSIX\" ]; then unset LC_ALL; fi; \
+         export LANG=\"${{LANG:-C.UTF-8}}\"; \
+         export LC_CTYPE=\"C.UTF-8\"; \
+         [ -z \"${{XAUTHORITY:-}}\" ] && [ -f \"$HOME/.Xauthority\" ] && export XAUTHORITY=\"$HOME/.Xauthority\"; \
+         if command -v xclip >/dev/null 2>&1; then \
+           t=$(DISPLAY=\"$d\" xclip -o -selection clipboard -t TARGETS 2>/dev/null || true); \
+           if printf '%s\\n' \"$t\" | grep -qxF 'x-special/gnome-copied-files'; then \
+             DISPLAY=\"$d\" xclip -o -selection clipboard -t x-special/gnome-copied-files 2>/dev/null || true; \
+           elif printf '%s\\n' \"$t\" | grep -qxF 'text/uri-list'; then \
+             DISPLAY=\"$d\" xclip -o -selection clipboard -t text/uri-list 2>/dev/null || true; \
+           fi; \
+         elif command -v wl-paste >/dev/null 2>&1; then \
+           t=$(wl-paste --list-types 2>/dev/null || true); \
+           if printf '%s\\n' \"$t\" | grep -qxF 'x-special/gnome-copied-files'; then \
+             wl-paste -t x-special/gnome-copied-files 2>/dev/null || true; \
+           elif printf '%s\\n' \"$t\" | grep -qxF 'text/uri-list'; then \
+             wl-paste -t text/uri-list 2>/dev/null || true; \
+           fi; \
+         fi"
+    )
+}
+
+fn split_posix_path(remote_path: &str) -> Option<(&str, &str)> {
+    let trimmed = remote_path.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    match trimmed.rsplit_once('/') {
+        Some(("", base)) => Some(("/", base)),
+        Some((parent, base)) => Some((parent, base)),
+        None => None,
+    }
+}
+
+async fn run_ssh_exec_capture(
+    handle: &russh::client::Handle<SshClientHandler>,
+    cmd: &str,
+    wait_timeout: Duration,
+    max_bytes: usize,
+) -> Result<Vec<u8>> {
+    let mut channel = timeout(Duration::from_secs(8), handle.channel_open_session())
+        .await
+        .context("Membuka sesi SSH timeout.")?
+        .context("Gagal membuka channel SSH.")?;
+    channel
+        .exec(true, cmd)
+        .await
+        .context("Gagal menjalankan perintah di server SSH.")?;
+    let mut out = Vec::new();
+    let _ = timeout(wait_timeout, async {
+        while let Some(msg) = channel.wait().await {
+            match msg {
+                russh::ChannelMsg::Data { data } => {
+                    if out.len() < max_bytes {
+                        let room = max_bytes - out.len();
+                        out.extend_from_slice(&data[..data.len().min(room)]);
+                    }
+                }
+                russh::ChannelMsg::Close => break,
+                _ => {}
+            }
+        }
+    })
+    .await;
+    Ok(out)
+}
+
+async fn stream_ssh_remote_file(
+    handle: &russh::client::Handle<SshClientHandler>,
+    remote_path: &str,
+    dest_path: &Path,
+    remaining_budget: u64,
+) -> Result<u64> {
+    use std::io::Write;
+    let mut channel = timeout(Duration::from_secs(10), handle.channel_open_session())
+        .await
+        .context("Membuka sesi SSH untuk menyalin file timeout.")?
+        .context("Gagal membuka channel SSH untuk menyalin file.")?;
+    let cmd = format!("cat -- {}", shell_single_quote(remote_path));
+    channel
+        .exec(true, cmd)
+        .await
+        .context("Gagal membaca file remote lewat SSH.")?;
+
+    if let Some(parent) = dest_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut file = std::fs::File::create(dest_path)?;
+    let mut written = 0u64;
+    let mut exit_code: Option<u32> = None;
+
+    let res = timeout(Duration::from_secs(120), async {
+        while let Some(msg) = channel.wait().await {
+            match msg {
+                russh::ChannelMsg::Data { data } => {
+                    let next = written.saturating_add(data.len() as u64);
+                    ensure!(
+                        next <= remaining_budget,
+                        "Ukuran file dari VNC melebihi batas clipboard (1 GB)."
+                    );
+                    file.write_all(&data)?;
+                    written = next;
+                }
+                russh::ChannelMsg::ExitStatus { exit_status } => {
+                    exit_code = Some(exit_status);
+                }
+                russh::ChannelMsg::Close => break,
+                _ => {}
+            }
+        }
+        Ok::<(), anyhow::Error>(())
+    })
+    .await
+    .context("Timeout saat menyalin file dari VNC lewat SSH.")?;
+    res?;
+    file.flush()?;
+    ensure!(
+        exit_code.unwrap_or(0) == 0,
+        "Gagal membaca file di server VNC."
+    );
+    Ok(written)
+}
+
+async fn pull_vnc_files_over_ssh(
+    state: &AppState,
+    handle: &russh::client::Handle<SshClientHandler>,
+    display: &str,
+    last_signature: &str,
+) -> Result<VncSshClipboardPullResponse> {
+    let raw_uris = run_ssh_exec_capture(
+        handle,
+        &build_x11_clipboard_files_read_command(display),
+        Duration::from_secs(5),
+        256 * 1024,
+    )
+    .await?;
+    let uri_text = String::from_utf8_lossy(&raw_uris);
+    let remote_paths = parse_remote_uri_list(&uri_text);
+    if remote_paths.is_empty() {
+        return Ok(VncSshClipboardPullResponse {
+            kind: "none",
+            count: 0,
+            signature: None,
+            sequence: None,
+        });
+    }
+
+    let mut hasher = Sha256::new();
+    for path in &remote_paths {
+        hasher.update(path.as_bytes());
+        hasher.update(b"\n");
+    }
+    let signature = format!("{:x}", hasher.finalize());
+    if last_signature == signature {
+        return Ok(VncSshClipboardPullResponse {
+            kind: "unchanged",
+            count: 0,
+            signature: Some(signature),
+            sequence: None,
+        });
+    }
+
+    sweep_stale_remote_batches(state).await;
+
+    let batch_id = format!(
+        "{:016x}{:016x}",
+        rand::random::<u64>(),
+        rand::random::<u64>()
+    );
+    let batch_dir = remote_clipboard_staging_root().join(&batch_id);
+    std::fs::create_dir_all(&batch_dir)?;
+
+    let stage_result = async {
+        let mut total_entries = 0usize;
+        let mut total_bytes = 0u64;
+
+        for remote_root in &remote_paths {
+            if total_entries >= MAX_CLIPBOARD_FILE_ENTRIES {
+                break;
+            }
+            let Some((parent, base)) = split_posix_path(remote_root) else {
+                continue;
+            };
+            let q_root = shell_single_quote(remote_root);
+            let q_parent = shell_single_quote(parent);
+            let q_base = shell_single_quote(base);
+            let list_cmd = format!(
+                "if [ -d {q_root} ]; then cd {q_parent} && find {q_base} -maxdepth {MAX_CLIPBOARD_DIR_DEPTH} \\( -type d -exec printf 'D\\t%s\\0' '{{}}' \\; -o -type f -exec printf 'F\\t%s\\0' '{{}}' \\; \\); elif [ -f {q_root} ]; then printf 'R\\t%s\\0' {q_base}; fi"
+            );
+            let listing = run_ssh_exec_capture(
+                handle,
+                &list_cmd,
+                Duration::from_secs(10),
+                512 * 1024,
+            )
+            .await?;
+
+            let parent_prefix = if parent == "/" { "" } else { parent };
+            for record in listing.split(|b| *b == 0) {
+                if record.is_empty() || total_entries >= MAX_CLIPBOARD_FILE_ENTRIES {
+                    continue;
+                }
+                let line = String::from_utf8_lossy(record);
+                let Some((tag, rel_str)) = line.split_once('\t') else {
+                    continue;
+                };
+                let Some(safe_rel) = sanitize_relative_clipboard_path(rel_str) else {
+                    continue;
+                };
+                total_entries += 1;
+                match tag {
+                    "D" => {
+                        std::fs::create_dir_all(batch_dir.join(safe_rel))?;
+                    }
+                    "R" => {
+                        let remaining = MAX_REMOTE_CLIPBOARD_BATCH_BYTES.saturating_sub(total_bytes);
+                        let written = stream_ssh_remote_file(
+                            handle,
+                            remote_root,
+                            &batch_dir.join(safe_rel),
+                            remaining,
+                        )
+                        .await?;
+                        total_bytes = total_bytes.saturating_add(written);
+                    }
+                    "F" => {
+                        let full_remote = format!("{parent_prefix}/{rel_str}");
+                        let remaining = MAX_REMOTE_CLIPBOARD_BATCH_BYTES.saturating_sub(total_bytes);
+                        let written = stream_ssh_remote_file(
+                            handle,
+                            &full_remote,
+                            &batch_dir.join(safe_rel),
+                            remaining,
+                        )
+                        .await?;
+                        total_bytes = total_bytes.saturating_add(written);
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let dir_clone = batch_dir.clone();
+        tokio::task::spawn_blocking(move || commit_staged_clipboard_dir(&dir_clone))
+            .await
+            .context("Task clipboard VNC terhenti.")?
+    }
+    .await;
+
+    match stage_result {
+        Ok((count, sequence)) => {
+            let committed = StagedRemoteClipboard {
+                dir: batch_dir,
+                sequence: Some(sequence.clone()),
+                bytes_written: 0,
+                created_at: Instant::now(),
+            };
+            let prev_dir = {
+                let mut active = state.active_remote_clipboard.lock().await;
+                let prev = active.take().map(|old| old.dir);
+                *active = Some(committed);
+                prev
+            };
+            if let Some(old_dir) = prev_dir {
+                tokio::task::spawn_blocking(move || {
+                    let _ = std::fs::remove_dir_all(old_dir);
+                });
+            }
+            Ok(VncSshClipboardPullResponse {
+                kind: "files",
+                count,
+                signature: Some(signature),
+                sequence: Some(sequence),
+            })
+        }
+        Err(error) => {
+            let cleanup_dir = batch_dir;
+            tokio::task::spawn_blocking(move || {
+                let _ = std::fs::remove_dir_all(cleanup_dir);
+            });
+            Err(error)
+        }
+    }
+}
+
+async fn vnc_ssh_clipboard_pull(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<VncSshClipboardPullRequest>,
+) -> Response {
+    let Some(origin) = validated_origin(&state, &headers) else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    let origin = origin.to_owned();
+
+    let empty_resp = || {
+        with_cors(
+            with_no_store(
+                Json(VncSshClipboardPullResponse {
+                    kind: "none",
+                    count: 0,
+                    signature: None,
+                    sequence: None,
+                })
+                .into_response(),
+            ),
+            &origin,
+        )
+    };
+
+    if request.token.trim().is_empty() {
+        return empty_resp();
+    }
+
+    let session = state
+        .ssh_sessions
+        .lock()
+        .await
+        .get(request.token.trim())
+        .cloned();
+    let Some(session) = session else {
+        return empty_resp();
+    };
+
+    let Some(display) = resolve_x11_display(&request.display, session.vnc_port) else {
+        return empty_resp();
+    };
+
+    match pull_vnc_files_over_ssh(&state, &session.handle, &display, &request.last_signature).await {
+        Ok(payload) => with_cors(with_no_store(Json(payload).into_response()), &origin),
+        Err(error) => {
+            eprintln!("Failed to pull VNC clipboard files over SSH: {error:#}");
+            with_cors(
+                (StatusCode::BAD_GATEWAY, format!("{error:#}")).into_response(),
+                &origin,
+            )
+        }
+    }
+}
+
 async fn vnc_tunnel(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -2256,11 +3318,13 @@ mod tests {
     use tokio::net::{TcpListener, TcpStream};
 
     use super::{
-        AppState, WorkspaceStore, build_x11_clipboard_command, expand_clipboard_paths,
-        fingerprint_matches, is_allowed_loopback_host, is_valid_x11_display, normalize_host,
+        AppState, WorkspaceStore, build_windows_dropfiles_payload, build_x11_clipboard_command,
+        collect_top_level_staged_entries, expand_clipboard_paths, fingerprint_matches,
+        is_allowed_loopback_host, is_path_inside_dir, is_valid_x11_display, normalize_host,
         normalize_unix_newlines, open_ssh_vnc_tunnel, parse_file_uri_list,
-        parse_ssh_upload_envelope, resolve_x11_display, sanitize_remote_filename,
-        set_x11_clipboard_over_ssh, shell_single_quote, validated_origin, validated_read_origin,
+        parse_remote_uri_list, parse_ssh_upload_envelope, resolve_x11_display,
+        sanitize_relative_clipboard_path, sanitize_remote_filename, set_x11_clipboard_over_ssh,
+        shell_single_quote, validated_origin, validated_read_origin, write_staged_clipboard_chunk,
     };
 
     #[test]
@@ -2286,6 +3350,8 @@ mod tests {
             ssh_sessions: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
             store: WorkspaceStore::open(temp_store_path),
             clipboard_snapshot: Arc::new(tokio::sync::Mutex::new(None)),
+            remote_staging: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
+            active_remote_clipboard: Arc::new(tokio::sync::Mutex::new(None)),
         };
 
         let mut ok_localhost = axum::http::HeaderMap::new();
@@ -2698,5 +3764,85 @@ mod tests {
         let _ = handle
             .disconnect(russh::Disconnect::ByApplication, "", "en")
             .await;
+    }
+
+    #[test]
+    fn windows_dropfiles_payload_encodes_header_and_double_null_utf16() {
+        let p1 = std::path::PathBuf::from(r"C:\Temp\a.txt");
+        let p2 = std::path::PathBuf::from(r"C:\Temp\folder");
+        let payload = build_windows_dropfiles_payload(&[p1.clone(), p2.clone()]);
+        assert!(payload.len() > 24);
+        assert_eq!(u32::from_le_bytes(payload[0..4].try_into().unwrap()), 20);
+        assert_eq!(u32::from_le_bytes(payload[16..20].try_into().unwrap()), 1);
+
+        let u16_units: Vec<u16> = payload[20..]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        let decoded = String::from_utf16(&u16_units).unwrap();
+        let parts: Vec<&str> = decoded.split('\0').collect();
+        assert_eq!(parts[0], p1.to_string_lossy());
+        assert_eq!(parts[1], p2.to_string_lossy());
+        assert_eq!(parts[2], "");
+    }
+
+    #[test]
+    fn sanitize_relative_clipboard_path_blocks_traversal_and_preserves_subfolders() {
+        assert_eq!(
+            sanitize_relative_clipboard_path("docs\\sub/file.sql"),
+            Some(std::path::PathBuf::from("docs").join("sub").join("file.sql"))
+        );
+        assert_eq!(
+            sanitize_relative_clipboard_path("/report.txt"),
+            Some(std::path::PathBuf::from("report.txt"))
+        );
+        assert_eq!(sanitize_relative_clipboard_path("../secret.txt"), None);
+        assert_eq!(sanitize_relative_clipboard_path("docs\\..\\secret.txt"), None);
+        assert_eq!(sanitize_relative_clipboard_path("C:\\Windows\\win.ini"), None);
+        assert_eq!(sanitize_relative_clipboard_path("bad<name>.txt"), None);
+        assert_eq!(sanitize_relative_clipboard_path("   "), Some(std::path::PathBuf::from("   ")));
+        assert_eq!(sanitize_relative_clipboard_path(""), None);
+    }
+
+    #[test]
+    fn parse_remote_uri_list_handles_gnome_copied_files_and_uri_list() {
+        let gnome = "copy\nfile:///home/user/my%20file.sql\nfile://localhost/home/user/dir\n";
+        assert_eq!(
+            parse_remote_uri_list(gnome),
+            vec![
+                "/home/user/my file.sql".to_string(),
+                "/home/user/dir".to_string(),
+            ]
+        );
+        let uri_list = "# header\r\nfile:///var/log/syslog\r\nfile:///var/log/syslog\r\nhttps://example.com/skip\r\n";
+        assert_eq!(parse_remote_uri_list(uri_list), vec!["/var/log/syslog".to_string()]);
+    }
+
+    #[test]
+    fn remote_clipboard_staging_helpers_enforce_bounds_and_loop_detection() {
+        let root = std::env::temp_dir().join(format!(
+            "rdpwebsite-stage-test-{}",
+            rand::random::<u64>()
+        ));
+        let batch_dir = root.join("batch1");
+        std::fs::create_dir_all(&batch_dir).unwrap();
+
+        let rel_nested = sanitize_relative_clipboard_path("backup/db.sql").unwrap();
+        let rel_root = sanitize_relative_clipboard_path("notes.txt").unwrap();
+
+        write_staged_clipboard_chunk(&batch_dir, &rel_nested, b"hello ", false).unwrap();
+        write_staged_clipboard_chunk(&batch_dir, &rel_nested, b"world", true).unwrap();
+        write_staged_clipboard_chunk(&batch_dir, &rel_root, b"top", false).unwrap();
+
+        assert_eq!(std::fs::read(batch_dir.join(&rel_nested)).unwrap(), b"hello world");
+        let top = collect_top_level_staged_entries(&batch_dir).unwrap();
+        assert_eq!(top.len(), 2);
+        assert!(top.contains(&batch_dir.join("backup")));
+        assert!(top.contains(&batch_dir.join("notes.txt")));
+
+        assert!(is_path_inside_dir(&batch_dir.join("notes.txt"), &root));
+        assert!(!is_path_inside_dir(&std::path::PathBuf::from("D:\\other\\notes.txt"), &root));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
