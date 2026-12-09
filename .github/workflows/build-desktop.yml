@@ -110,7 +110,28 @@ jobs:
             echo "::error::Missing repository secret: TAURI_SIGNING_PRIVATE_KEY"
             exit 1
           fi
-          npm run tauri -- build --bundles ${{ matrix.bundles }} -- --locked
+          max_attempts=1
+          if [[ "${RUNNER_OS:-}" == "macOS" ]]; then
+            max_attempts=4
+          fi
+
+          for attempt in $(seq 1 "$max_attempts"); do
+            if npm run tauri -- build --bundles ${{ matrix.bundles }} -- --locked; then
+              exit 0
+            fi
+            if (( attempt == max_attempts )); then
+              exit 1
+            fi
+            echo "::warning::Tauri build failed on attempt ${attempt}/${max_attempts}; cleaning mounted DMG volumes and retrying..."
+            shopt -s nullglob
+            for vol in /Volumes/"RDP Workspace"*; do
+              hdiutil detach -force "$vol" || true
+            done
+            for dmg in src-tauri/target/release/bundle/dmg/*.dmg; do
+              rm -f "$dmg"
+            done
+            sleep $((attempt * 5))
+          done
       - name: Stage installer
         shell: bash
         env:
