@@ -973,4 +973,25 @@ mod tests {
         assert_eq!(manifest["notes"], "Release notes");
         assert_eq!(manifest["pub_date"], "2026-12-09T00:00:00Z");
     }
+
+    #[test]
+    fn csp_allows_ironrdp_wasm_data_fetch_and_local_gateway() {
+        let config: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.conf.json"))
+                .expect("tauri.conf.json should parse as JSON");
+        let csp = config["app"]["security"]["csp"]
+            .as_str()
+            .expect("app.security.csp should be configured");
+        let connect_src = csp
+            .split(';')
+            .map(str::trim)
+            .find(|directive| directive.starts_with("connect-src "))
+            .expect("CSP should define connect-src");
+        let tokens: Vec<&str> = connect_src.split_whitespace().collect();
+
+        assert!(tokens.contains(&"data:"));
+        assert!(tokens.contains(&"blob:"));
+        assert!(tokens.contains(&"http://127.0.0.1:*"));
+        assert!(tokens.contains(&"ws://127.0.0.1:*"));
+    }
 }
