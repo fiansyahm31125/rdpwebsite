@@ -6,7 +6,7 @@ import './style.css';
 import { UpdateNotice } from './UpdateNotice';
 import { WebModeControl } from './WebModeControl';
 import { ZoomControl } from './ZoomControl';
-import { DEFAULT_ZOOM, VNC_RESOLUTIONS, ZOOM_LEVELS, computeVncTargetResolution, computeZoomedSize, normalizeZoom } from './zoom';
+import { DEFAULT_ZOOM, RDP_RESOLUTIONS, VNC_RESOLUTIONS, ZOOM_LEVELS, computeRdpTargetResolution, computeVncTargetResolution, computeZoomedSize, normalizeZoom } from './zoom';
 import {
   VNC_CLIPBOARD_ECHO_WINDOW_MS,
   VNC_RFB_PASTE_DELAY_MS,
@@ -140,34 +140,17 @@ function destination(profile) {
   return host + ':' + profile.port;
 }
 
-const RDP_SCALE_STEPS = [100, 125, 150, 175, 200, 225, 250, 300, 350, 400, 450, 500];
-
-function nearestScalePercent(dpr) {
-  const target = Math.max(100, Math.min(500, Math.round((dpr || 1) * 100)));
-  return RDP_SCALE_STEPS.reduce((best, step) =>
-    Math.abs(step - target) < Math.abs(best - target) ? step : best, 100);
-}
-
-function computeAutoDesktop(element) {
+function resolveRdpSize(resolution, element) {
   const rect = element?.getBoundingClientRect();
-  const dpr = Math.min(window.devicePixelRatio || 1, 3);
-  const cssW = rect && rect.width >= 200 ? rect.width : Math.max(800, window.innerWidth);
-  const cssH = rect && rect.height >= 200 ? rect.height : Math.max(600, window.innerHeight - 100);
-  const width = Math.max(320, Math.min(8192, Math.round(cssW * dpr) & ~1));
-  const height = Math.max(240, Math.min(8192, Math.round(cssH * dpr) & ~1));
-  return { width, height, scaleFactor: nearestScalePercent(dpr) };
+  return computeRdpTargetResolution(
+    resolution,
+    rect?.width,
+    rect?.height,
+    window.devicePixelRatio || 1,
+  );
 }
 
-function parseDesktopSize(resolution, element) {
-  if (!resolution || resolution === 'auto') return computeAutoDesktop(element);
-  const [rawW, rawH] = resolution.split('x').map(Number);
-  if (Number.isFinite(rawW) && Number.isFinite(rawH) && rawW >= 320 && rawH >= 240) {
-    return { width: Math.round(rawW) & ~1, height: Math.round(rawH) & ~1, scaleFactor: 100 };
-  }
-  return computeAutoDesktop(element);
-}
-
-function RdpSession({ session, visible, update, onZoomChange, focusMode, onToggleFocus }) {
+function RdpSession({ session, visible, update, onZoomChange, onRdpResolutionChange, focusMode, onToggleFocus }) {
   const surfaceWrap = useRef(null);
   const viewportRef = useRef(null);
   const surface = useRef(null);
@@ -182,7 +165,10 @@ function RdpSession({ session, visible, update, onZoomChange, focusMode, onToggl
   const syncInFlightRef = useRef(false);
   const dragDepthRef = useRef(0);
   const bannerTimerRef = useRef(null);
-  const [scaleMode, setScaleMode] = useState(() => (!session.profile.resolution || session.profile.resolution === 'auto') ? 'auto' : 'fit');
+  const [rdpResolution, setRdpResolution] = useState(() => session.profile.resolution || 'auto');
+  const rdpResolutionRef = useRef(rdpResolution);
+  rdpResolutionRef.current = rdpResolution;
+  const [scaleMode, setScaleMode] = useState('fit');
   const scaleModeRef = useRef(scaleMode);
   scaleModeRef.current = scaleMode;
   const [zoom, setZoom] = useState(() => normalizeZoom(session.profile.zoom));
@@ -208,6 +194,12 @@ function RdpSession({ session, visible, update, onZoomChange, focusMode, onToggl
     setZoom(normalized);
     onZoomChange?.(session.profile.id, normalized);
   }, [onZoomChange, session.profile.id]);
+
+  const handleResolutionChange = React.useCallback((nextResolution) => {
+    const value = String(nextResolution || 'auto');
+    setRdpResolution(value);
+    onRdpResolutionChange?.(session.profile.id, value);
+  }, [onRdpResolutionChange, session.profile.id]);
 
   const uploadClipboardSnapshotFiles = React.useCallback(async (snapshot, autoPaste) => {
     const provider = fileTransferRef.current;
@@ -499,7 +491,7 @@ function RdpSession({ session, visible, update, onZoomChange, focusMode, onToggl
               fileTransferRef.current = fileTransfer;
             }
 
-            const initial = parseDesktopSize(profile.resolution, viewportRef.current || surface.current);
+            const initial = resolveRdpSize(rdpResolutionRef.current, viewportRef.current || surface.current);
             lastSizeRef.current = initial;
             if (!cancelled) setActiveSize(initial);
             const builder = ui.configBuilder()
@@ -581,7 +573,7 @@ function RdpSession({ session, visible, update, onZoomChange, focusMode, onToggl
       }
     };
 
-    const applyDisplay = () => {
+    const applyLocalScale = () => {
       const ui = interaction.current;
       const vp = viewportRef.current;
       const el = surface.current;
@@ -594,20 +586,7 @@ function RdpSession({ session, visible, update, onZoomChange, focusMode, onToggl
         el.style.margin = '';
         el.style.flex = '';
         resetShadowSizing(desktop);
-        if (scaleMode === 'auto') {
-          const next = computeAutoDesktop(vp);
-          const prev = lastSizeRef.current;
-          if (!prev || next.width !== prev.width || next.height !== prev.height || next.scaleFactor !== prev.scaleFactor) {
-            lastSizeRef.current = next;
-            setActiveSize(next);
-            try {
-              ui.resize(next.width, next.height, next.scaleFactor);
-            } catch {}
-          }
-          ui.setScale(1);
-        } else {
-          ui.setScale(scaleMode === 'real' ? 3 : 1);
-        }
+        ui.setScale(scaleMode === 'real' ? 3 : 1);
         return;
       }
 
@@ -652,32 +631,81 @@ function RdpSession({ session, visible, update, onZoomChange, focusMode, onToggl
       }
     };
 
-    applyDisplay();
-    postConnectTimer = setTimeout(applyDisplay, 220);
+    const syncRemoteResolution = () => {
+      const ui = interaction.current;
+      const vp = viewportRef.current;
+      if (!ui || !vp) return;
 
-    const scheduleResize = () => {
-      if (zoom === DEFAULT_ZOOM && scaleMode === 'auto') {
-        clearTimeout(timer);
-        timer = setTimeout(applyDisplay, 220);
-      } else {
-        cancelAnimationFrame(raf);
-        raf = requestAnimationFrame(applyDisplay);
+      const next = resolveRdpSize(rdpResolution, vp);
+      const prev = lastSizeRef.current;
+      if (!prev || next.width !== prev.width || next.height !== prev.height || next.scaleFactor !== prev.scaleFactor) {
+        lastSizeRef.current = next;
+        setActiveSize(next);
+        try {
+          ui.resize(next.width, next.height, next.scaleFactor);
+        } catch {}
+        applyLocalScale();
       }
     };
 
-    const observer = new ResizeObserver(scheduleResize);
+    applyLocalScale();
+    syncRemoteResolution();
+    postConnectTimer = setTimeout(() => {
+      applyLocalScale();
+      syncRemoteResolution();
+    }, 220);
+
+    const scheduleLayout = () => {
+      cancelAnimationFrame(raf);
+      raf = requestAnimationFrame(applyLocalScale);
+    };
+
+    const scheduleAll = () => {
+      scheduleLayout();
+      if (rdpResolution === 'auto' || rdpResolution === 'auto-fhd' || rdpResolution === 'exact') {
+        clearTimeout(timer);
+        timer = setTimeout(syncRemoteResolution, 220);
+      }
+    };
+
+    const observer = new ResizeObserver(scheduleAll);
     observer.observe(viewportRef.current);
-    window.addEventListener('resize', scheduleResize);
-    document.addEventListener('fullscreenchange', scheduleResize);
+
+    let canvasObserver = null;
+    const canvasEl = desktopRef.current?.shadowRoot?.querySelector('canvas');
+    if (canvasEl) {
+      canvasObserver = new MutationObserver(() => {
+        if (canvasEl.width > 0 && canvasEl.height > 0) {
+          setActiveSize(prev => (
+            prev && prev.width === canvasEl.width && prev.height === canvasEl.height
+              ? prev
+              : {
+                  width: canvasEl.width,
+                  height: canvasEl.height,
+                  scaleFactor: lastSizeRef.current?.scaleFactor || 100,
+                }
+          ));
+        }
+        scheduleLayout();
+      });
+      canvasObserver.observe(canvasEl, {
+        attributes: true,
+        attributeFilter: ['width', 'height'],
+      });
+    }
+
+    window.addEventListener('resize', scheduleAll);
+    document.addEventListener('fullscreenchange', scheduleAll);
     return () => {
       clearTimeout(timer);
       clearTimeout(postConnectTimer);
       cancelAnimationFrame(raf);
       observer.disconnect();
-      window.removeEventListener('resize', scheduleResize);
-      document.removeEventListener('fullscreenchange', scheduleResize);
+      canvasObserver?.disconnect();
+      window.removeEventListener('resize', scheduleAll);
+      document.removeEventListener('fullscreenchange', scheduleAll);
     };
-  }, [live, visible, scaleMode, zoom, activeSize]);
+  }, [live, visible, rdpResolution, scaleMode, zoom]);
 
   const handleDragEnter = (event) => {
     if (!live || !fileTransferRef.current) return;
@@ -744,9 +772,13 @@ function RdpSession({ session, visible, update, onZoomChange, focusMode, onToggl
         <span>{destination(session.profile)}{activeSize ? ` · ${activeSize.width}×${activeSize.height}${activeSize.scaleFactor > 100 ? ` (${activeSize.scaleFactor}%)` : ''} · 32-bit` : ''}{zoom !== DEFAULT_ZOOM ? ` · Zoom ${zoom}%` : ''}</span>
       </div>
       <div className="actions">
+        <select className="session-select" aria-label="Resolusi RDP" title="Pilih resolusi desktop RDP (berubah langsung tanpa putus koneksi)" disabled={!live} value={rdpResolution} onChange={event => handleResolutionChange(event.target.value)}>
+          {RDP_RESOLUTIONS.map(({ value, label }) => (
+            <option key={value} value={value}>{label}</option>
+          ))}
+        </select>
         <select className="session-select" aria-label="Mode tampilan RDP" disabled={!live} value={scaleMode} onChange={event => setScaleMode(event.target.value)}>
-          <option value="auto">Auto HD</option>
-          <option value="fit">Fit</option>
+          <option value="fit">Auto Fit</option>
           <option value="real">1:1 Asli</option>
         </select>
         <ZoomControl zoom={zoom} onChange={handleZoomChange} disabled={!live}/>
@@ -1470,11 +1502,11 @@ function VncSession({ session, visible, update, onZoomChange, onVncResolutionCha
   </section>;
 }
 
-function RemoteSession({ session, visible, update, onZoomChange, onVncResolutionChange, focusMode, onToggleFocus }) {
+function RemoteSession({ session, visible, update, onZoomChange, onRdpResolutionChange, onVncResolutionChange, focusMode, onToggleFocus }) {
   if (protocolOf(session.profile) === 'vnc') {
     return <VncSession session={session} visible={visible} update={update} onZoomChange={onZoomChange} onVncResolutionChange={onVncResolutionChange} focusMode={focusMode} onToggleFocus={onToggleFocus}/>;
   }
-  return <RdpSession session={session} visible={visible} update={update} onZoomChange={onZoomChange} focusMode={focusMode} onToggleFocus={onToggleFocus}/>;
+  return <RdpSession session={session} visible={visible} update={update} onZoomChange={onZoomChange} onRdpResolutionChange={onRdpResolutionChange} focusMode={focusMode} onToggleFocus={onToggleFocus}/>;
 }
 
 function Dialog({ title, subtitle, children, close }) {
@@ -1641,12 +1673,9 @@ function ProfileForm({ profile, save, remove, close }) {
         <div className="fields"><label>Username<input required placeholder="administrator" {...field('username')}/></label>
           <label>Domain <small>opsional</small><input placeholder="OFFICE" {...field('domain')}/></label></div>
         <label>Resolusi<select {...field('resolution')}>
-          <option value="auto">Otomatis · HD (sesuai layar)</option>
-          <option value="1920x1080">1920 × 1080 (Full HD)</option>
-          <option value="2560x1440">2560 × 1440 (2K QHD)</option>
-          <option value="3840x2160">3840 × 2160 (4K UHD)</option>
-          <option value="1600x900">1600 × 900 (HD+)</option>
-          <option value="1280x720">1280 × 720 (HD)</option>
+          {RDP_RESOLUTIONS.map(({ value, label }) => (
+            <option key={value} value={value}>{label}</option>
+          ))}
         </select></label>
         <label>Fingerprint SHA-256 <small>opsional</small><input pattern="(?=(?:[: ]*[0-9a-fA-F]){64}[: ]*$)[0-9a-fA-F: ]+" title="64 digit heksadesimal, pemisah titik dua atau spasi diperbolehkan" placeholder="Untuk sertifikat self-signed" {...field('fingerprint')}/></label>
         <div className="fingerprint-tools">
@@ -1873,6 +1902,27 @@ function App() {
     });
   }, []);
 
+  const saveProfileRdpResolution = React.useCallback((profileId, nextResolution) => {
+    if (!profileId) return;
+    const value = String(nextResolution || 'auto');
+    setProfiles((current) => {
+      let changed = false;
+      const next = current.map((item) => {
+        if (item.id === profileId && ((item.resolution || 'auto') !== value || item.resolutionPinned !== true)) {
+          changed = true;
+          return { ...item, resolution: value, resolutionPinned: true };
+        }
+        return item;
+      });
+      if (!changed) return current;
+      saveRevisionRef.current += 1;
+      writeProfilesCache(next);
+      try { localStorage.setItem(profilesMigratedKey, '1'); } catch {}
+      saveSharedProfiles(next).catch(() => {});
+      return next;
+    });
+  }, []);
+
   const saveProfileVncResolution = React.useCallback((profileId, nextResolution) => {
     if (!profileId) return;
     const value = String(nextResolution || 'auto');
@@ -1977,7 +2027,7 @@ function App() {
         <p>{profiles.length ? 'Pilih koneksi di sidebar untuk membuka sesi RDP atau VNC.' : 'Tambahkan koneksi RDP atau VNC untuk membuka desktop dari aplikasi ini.'}</p>
         <button className="primary" onClick={() => setDialog({ type: 'profile' })}><Plus size={17}/> Koneksi baru</button>
       </div>}
-      {sessions.map(session => <RemoteSession key={session.id} session={session} visible={selected === session.id} update={update} onZoomChange={saveProfileZoom} onVncResolutionChange={saveProfileVncResolution} focusMode={effectiveFocus} onToggleFocus={() => setFocusMode(active => !active)}/>)}
+      {sessions.map(session => <RemoteSession key={session.id} session={session} visible={selected === session.id} update={update} onZoomChange={saveProfileZoom} onRdpResolutionChange={saveProfileRdpResolution} onVncResolutionChange={saveProfileVncResolution} focusMode={effectiveFocus} onToggleFocus={() => setFocusMode(active => !active)}/>)}
     </main>
     {dialog?.type === 'profile' && <ProfileForm profile={dialog.profile} close={() => setDialog(null)} remove={() => persist(profiles.filter(profile => profile.id !== dialog.profile.id))} save={profile => persist(dialog.profile ? profiles.map(previous => previous.id === profile.id ? profile : previous) : [...profiles, profile])}/>}
     {dialog?.type === 'connect' && <ConnectForm profile={dialog.profile} start={start} close={() => setDialog(null)}/>}
