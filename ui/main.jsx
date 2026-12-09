@@ -2623,7 +2623,7 @@ function App() {
           {sidebarHidden ? <PanelLeftOpen size={16} aria-hidden="true"/> : <PanelLeftClose size={16} aria-hidden="true"/>}
           <span>Koneksi</span>
         </button>
-        <span className="local" title="Hanya mendengarkan di antarmuka lokal (127.0.0.1)"><i/> {isTauri() ? 'Lokal' : 'Web · Lokal'}</span>
+        <span className="local" title="Hanya mendengarkan di antarmuka lokal (127.0.0.1)"><i/> {isTauri() ? (window.__RDP_MOBILE__ ? 'Android · Lokal' : 'Lokal') : 'Web · Lokal'}</span>
       </div>
     </header>
     <aside id="connections-sidebar" className="sidebar" hidden={sidebarHidden || effectiveFocus}>

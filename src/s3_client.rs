@@ -443,12 +443,11 @@ impl S3Session {
         // Force path-style when custom endpoint has no host prefixing or when bucket contains dots with HTTPS
         let effective_path_style = path_style || bucket.contains('.');
 
-        let client = reqwest::Client::builder()
-            .danger_accept_invalid_certs(insecure_tls)
-            .connect_timeout(Duration::from_secs(15))
-            .timeout(Duration::from_secs(120))
-            .build()
-            .context("Gagal menginisialisasi klien HTTP S3.")?;
+        let client = crate::tls_util::build_reqwest_client(
+            insecure_tls,
+            Duration::from_secs(15),
+            Duration::from_secs(120),
+        )?;
 
         let root_path = normalize_s3_prefix(initial_prefix);
         let session = Self {

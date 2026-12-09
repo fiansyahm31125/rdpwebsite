@@ -235,12 +235,11 @@ impl WebDavSession {
         parsed.set_query(None);
         parsed.set_fragment(None);
 
-        let client = reqwest::Client::builder()
-            .danger_accept_invalid_certs(insecure_tls)
-            .connect_timeout(Duration::from_secs(15))
-            .timeout(Duration::from_secs(120))
-            .build()
-            .context("Gagal menginisialisasi klien HTTP WebDAV.")?;
+        let client = crate::tls_util::build_reqwest_client(
+            insecure_tls,
+            Duration::from_secs(15),
+            Duration::from_secs(120),
+        )?;
 
         let auth_header = if !username.trim().is_empty() || !password.is_empty() {
             let token = BASE64.encode(format!("{}:{}", username.trim(), password));

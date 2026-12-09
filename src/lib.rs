@@ -3,6 +3,7 @@ mod remote_files;
 mod s3_client;
 mod sftp_client;
 mod ssh_terminal;
+mod tls_util;
 mod virtual_clipboard;
 mod webdav_client;
 mod xml_util;
@@ -710,7 +711,7 @@ if (files.length > 0) {
     }
 }
 
-#[cfg(all(unix, not(target_os = "macos")))]
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
 mod os_clipboard {
     use std::{
         io::Write,
@@ -821,6 +822,25 @@ mod os_clipboard {
 
         OsClipboardContent::Empty {
             sequence: "empty".to_string(),
+        }
+    }
+}
+
+#[cfg(target_os = "android")]
+mod os_clipboard {
+    use std::path::PathBuf;
+
+    use anyhow::{Result, bail};
+
+    use super::OsClipboardContent;
+
+    pub fn write_os_clipboard_files(_paths: &[PathBuf]) -> Result<String> {
+        bail!("Clipboard file OS langsung hanya tersedia di desktop; gunakan unduh atau salin teks.")
+    }
+
+    pub fn read_os_clipboard() -> OsClipboardContent {
+        OsClipboardContent::Empty {
+            sequence: "android".to_string(),
         }
     }
 }
@@ -1078,6 +1098,17 @@ struct VncOptions {
 
 pub fn gateway_router(address: SocketAddr, allowed_origins: Vec<String>) -> Router {
     gateway_router_with_store(address, allowed_origins, WorkspaceStore::open_default())
+}
+
+pub async fn serve_gateway(
+    listener: tokio::net::TcpListener,
+    allowed_origins: Vec<String>,
+    store: Arc<WorkspaceStore>,
+) -> Result<()> {
+    let address = listener.local_addr()?;
+    let router = gateway_router_with_store(address, allowed_origins, store);
+    axum::serve(listener, router).await?;
+    Ok(())
 }
 
 pub fn gateway_router_with_store(
@@ -4348,7 +4379,7 @@ async fn relay(socket: &mut WebSocket, pin: &str) -> Result<()> {
 async fn negotiate(
     socket: &mut WebSocket,
     pin: &str,
-) -> Result<tokio_native_tls::TlsStream<TcpStream>> {
+) -> Result<tokio_rustls::client::TlsStream<TcpStream>> {
     let Some(Ok(Message::Binary(data))) = socket.recv().await else {
         anyhow::bail!("Expected an RDCleanPath request");
     };
@@ -4396,7 +4427,7 @@ async fn negotiate(
 }
 
 struct TlsTarget {
-    stream: tokio_native_tls::TlsStream<TcpStream>,
+    stream: tokio_rustls::client::TlsStream<TcpStream>,
     peer: SocketAddr,
     reply: Vec<u8>,
     certificate: Vec<u8>,
@@ -4436,21 +4467,21 @@ async fn connect_tls(
         "RDP host did not negotiate TLS or NLA"
     );
 
-    let connector = native_tls::TlsConnector::builder()
-        .danger_accept_invalid_certs(inspect_certificate)
-        .danger_accept_invalid_hostnames(inspect_certificate)
-        .min_protocol_version(Some(native_tls::Protocol::Tlsv12))
-        .build()?;
-    let tls = tokio_native_tls::TlsConnector::from(connector)
-        .connect(host, tcp)
+    let connector = tls_util::build_tokio_tls_connector(inspect_certificate)?;
+    let server_name = tls_util::server_name_for_host(host)?;
+    let tls = connector
+        .connect(server_name, tcp)
         .await
         .context("RDP TLS or certificate validation failed")
         .context(GatewayError(TLS_HANDSHAKE_FAILED_ERROR_CODE))?;
     let certificate = tls
         .get_ref()
-        .peer_certificate()?
+        .1
+        .peer_certificates()
+        .and_then(|certs| certs.first())
         .context("RDP host provided no certificate")?
-        .to_der()?;
+        .as_ref()
+        .to_vec();
     Ok(TlsTarget {
         stream: tls,
         peer,

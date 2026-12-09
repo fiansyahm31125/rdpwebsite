@@ -1,4 +1,4 @@
-name: Build RDP Workspace for Windows, macOS, and Linux
+name: Build RDP Workspace for Windows, macOS, Linux, and Android
 
 on:
   workflow_dispatch:
@@ -164,8 +164,136 @@ jobs:
           path: staged/*
           if-no-files-found: error
 
+  build-android:
+    needs: version
+    if: needs.version.outputs.should_release == 'true'
+    name: rdp-workspace-android-arm64
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Install Rust & Android target
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add aarch64-linux-android
+      - name: Configure Android SDK and NDK
+        run: |
+          sdk_root="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          if [[ ! -d "$sdk_root" ]]; then
+            echo "::error::Android SDK not found on runner."
+            exit 1
+          fi
+          ndk_dir=$(ls -d "$sdk_root/ndk/"* 2>/dev/null | sort -V | tail -n 1 || true)
+          if [[ -z "$ndk_dir" ]]; then
+            echo "::error::Android NDK not found under $sdk_root/ndk."
+            exit 1
+          fi
+          build_tools=$(ls -d "$sdk_root/build-tools/"* 2>/dev/null | sort -V | tail -n 1 || true)
+          if [[ -z "$build_tools" ]]; then
+            echo "::error::Android build-tools not found under $sdk_root/build-tools."
+            exit 1
+          fi
+          echo "ANDROID_HOME=$sdk_root" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$sdk_root" >> "$GITHUB_ENV"
+          echo "NDK_HOME=$ndk_dir" >> "$GITHUB_ENV"
+          echo "ANDROID_BUILD_TOOLS=$build_tools" >> "$GITHUB_ENV"
+      - run: npm ci
+      - name: Initialize Tauri Android project
+        run: npm run tauri -- android init --ci --skip-targets-install
+      - name: Allow loopback cleartext gateway on Android
+        run: |
+          mkdir -p src-tauri/gen/android/app/src/main/res/xml
+          cat <<'XML' > src-tauri/gen/android/app/src/main/res/xml/network_security_config.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <network-security-config>
+            <domain-config cleartextTrafficPermitted="true">
+              <domain includeSubdomains="false">127.0.0.1</domain>
+              <domain includeSubdomains="false">localhost</domain>
+            </domain-config>
+          </network-security-config>
+          XML
+          python3 - <<'PY'
+          from pathlib import Path
+          manifest = Path("src-tauri/gen/android/app/src/main/AndroidManifest.xml")
+          text = manifest.read_text(encoding="utf-8")
+          attr = 'android:networkSecurityConfig="@xml/network_security_config"'
+          if attr not in text:
+              if "<application " in text:
+                  text = text.replace("<application ", f"<application {attr} ", 1)
+              elif "<application\n" in text:
+                  text = text.replace("<application\n", f"<application\n        {attr}\n", 1)
+              else:
+                  raise RuntimeError("Could not find <application> tag in AndroidManifest.xml")
+              manifest.write_text(text, encoding="utf-8")
+          PY
+          grep -q 'networkSecurityConfig' src-tauri/gen/android/app/src/main/AndroidManifest.xml
+      - name: Build Android APK
+        run: npm run tauri -- android build --apk --target aarch64 --ci
+      - name: Align, sign, and stage APK
+        env:
+          VERSION: ${{ needs.version.outputs.number }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          apk_path=$(find src-tauri/gen/android/app/build/outputs/apk -type f -name '*.apk' | grep -E 'unsigned\.apk|release\.apk' | head -n 1 || true)
+          if [[ -z "$apk_path" ]]; then
+            apk_path=$(find src-tauri/gen/android/app/build/outputs/apk -type f -name '*.apk' | head -n 1 || true)
+          fi
+          if [[ -z "$apk_path" ]]; then
+            echo "::error::No built APK found."
+            exit 1
+          fi
+          echo "Found APK: $apk_path"
+          mkdir -p staged
+          aligned="staged/aligned.apk"
+          out_apk="staged/rdp-workspace-android-arm64-$VERSION.apk"
+          "$ANDROID_BUILD_TOOLS/zipalign" -p -f 4 "$apk_path" "$aligned"
+
+          ks_path="release-android.keystore"
+          if [[ -n "$ANDROID_KEYSTORE_BASE64" ]]; then
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$ks_path"
+            ks_pass="$ANDROID_KEYSTORE_PASSWORD"
+            key_alias="${ANDROID_KEY_ALIAS:-rdpworkspace}"
+            key_pass="${ANDROID_KEY_PASSWORD:-$ks_pass}"
+          else
+            ks_pass="rdpworkspace-release"
+            key_alias="rdpworkspace"
+            key_pass="$ks_pass"
+            keytool -genkeypair -v \
+              -keystore "$ks_path" \
+              -alias "$key_alias" \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass "$ks_pass" -keypass "$key_pass" \
+              -dname "CN=RDP Workspace, O=RDP Workspace, C=ID"
+          fi
+
+          "$ANDROID_BUILD_TOOLS/apksigner" sign \
+            --ks "$ks_path" \
+            --ks-pass "pass:$ks_pass" \
+            --ks-key-alias "$key_alias" \
+            --key-pass "pass:$key_pass" \
+            --out "$out_apk" \
+            "$aligned"
+          rm -f "$aligned" "$ks_path"
+          "$ANDROID_BUILD_TOOLS/apksigner" verify "$out_apk"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rdp-workspace-android-arm64
+          path: staged/rdp-workspace-android-arm64-*.apk
+          if-no-files-found: error
+
   release:
-    needs: [version, build]
+    needs: [version, build, build-android]
     if: needs.version.outputs.should_release == 'true' && (github.event_name == 'release' || github.ref_name == github.event.repository.default_branch || startsWith(github.ref, 'refs/tags/v'))
     runs-on: ubuntu-latest
     permissions:
@@ -221,6 +349,7 @@ jobs:
             "version/$VERSION/rdp-workspace-linux-x64-$VERSION.deb"
             "version/$VERSION/rdp-workspace-macos-arm64-$VERSION.dmg"
             "version/$VERSION/rdp-workspace-macos-x64-$VERSION.dmg"
+            "version/$VERSION/rdp-workspace-android-arm64-$VERSION.apk"
             version/$VERSION/update-*
             latest.json
             "rdp-workspace-$VERSION.zip"
@@ -247,6 +376,7 @@ jobs:
             "version/$VERSION/rdp-workspace-linux-x64-$VERSION.deb"
             "version/$VERSION/rdp-workspace-macos-arm64-$VERSION.dmg"
             "version/$VERSION/rdp-workspace-macos-x64-$VERSION.dmg"
+            "version/$VERSION/rdp-workspace-android-arm64-$VERSION.apk"
             version/$VERSION/update-*
             latest.json
             "rdp-workspace-$VERSION.zip"
@@ -257,5 +387,5 @@ jobs:
             gh release create "v$VERSION" "${assets[@]}" \
               --repo "$RELEASE_REPO" \
               --title "RDP Workspace v$VERSION" \
-              --notes "Rilis otomatis RDP Workspace v$VERSION untuk Windows, Linux, dan macOS."
+              --notes "Rilis otomatis RDP Workspace v$VERSION untuk Windows, Linux, macOS, dan Android (APK)."
           fi

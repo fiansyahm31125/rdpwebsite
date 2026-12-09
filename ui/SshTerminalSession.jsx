@@ -7,6 +7,7 @@ import {
   ClipboardPaste,
   Eraser,
   Expand,
+  Keyboard,
   Maximize2,
   Minimize2,
   Minus,
@@ -15,6 +16,22 @@ import {
   Terminal as TerminalIcon,
 } from 'lucide-react';
 import { destination } from './protocols';
+
+const MOBILE_SHORTCUT_KEYS = [
+  { label: 'Esc', seq: '\x1b', title: 'Escape' },
+  { label: 'Tab', seq: '\t', title: 'Tab' },
+  { label: 'Ctrl+C', seq: '\x03', title: 'Interrupt (Ctrl+C)' },
+  { label: 'Ctrl+D', seq: '\x04', title: 'EOF / Keluar (Ctrl+D)' },
+  { label: 'Ctrl+Z', seq: '\x1a', title: 'Suspend (Ctrl+Z)' },
+  { label: 'Ctrl+L', seq: '\x0c', title: 'Clear (Ctrl+L)' },
+  { label: '↑', seq: '\x1b[A', title: 'Panah Atas' },
+  { label: '↓', seq: '\x1b[B', title: 'Panah Bawah' },
+  { label: '←', seq: '\x1b[D', title: 'Panah Kiri' },
+  { label: '→', seq: '\x1b[C', title: 'Panah Kanan' },
+  { label: '|', seq: '|', title: 'Pipe' },
+  { label: '/', seq: '/', title: 'Slash' },
+  { label: '~', seq: '~', title: 'Tilde' },
+];
 
 function gatewayUrl(path) {
   return new URL(path, window.__RDP_GATEWAY__ || location.href);
@@ -64,6 +81,7 @@ export function SshTerminalSession({ session, visible, update, focusMode, onTogg
   const [status, setStatus] = useState('Menghubungkan');
   const [detail, setDetail] = useState('');
   const [fontSize, setFontSize] = useState(() => Number(session.profile.terminalFontSize) || 14);
+  const [showMobileKeys, setShowMobileKeys] = useState(() => Boolean(window.__RDP_MOBILE__) || (typeof window !== 'undefined' && window.innerWidth < 768));
   const [dims, setDims] = useState(null);
   const [reconnectTick, setReconnectTick] = useState(0);
   const [banner, setBanner] = useState('');
@@ -74,6 +92,14 @@ export function SshTerminalSession({ session, visible, update, focusMode, onTogg
     clearTimeout(bannerTimerRef.current);
     setBanner(text);
     bannerTimerRef.current = setTimeout(() => setBanner(''), 2400);
+  }, []);
+
+  const sendShortcutKey = React.useCallback((seq) => {
+    const ws = wsRef.current;
+    if (ws && ws.readyState === WebSocket.OPEN && seq) {
+      ws.send(JSON.stringify({ type: 'input', data: seq }));
+      termRef.current?.focus();
+    }
   }, []);
 
   const copySelection = React.useCallback(async () => {
@@ -377,6 +403,9 @@ export function SshTerminalSession({ session, visible, update, focusMode, onTogg
         <button type="button" disabled={!live} onClick={() => { termRef.current?.clear(); termRef.current?.focus(); }} title="Bersihkan layar terminal">
           <Eraser size={15}/> <span>Bersihkan</span>
         </button>
+        <button type="button" className={showMobileKeys ? 'active-btn' : ''} onClick={() => setShowMobileKeys(v => !v)} aria-pressed={showMobileKeys} title="Tampilkan bar tombol pintasan (Esc, Tab, Ctrl, Panah)">
+          <Keyboard size={15}/> <span>Keys</span>
+        </button>
         {!live && (
           <button type="button" className="primary" onClick={() => setReconnectTick(t => t + 1)}>
             <RefreshCw size={15}/> <span>Hubungkan ulang</span>
@@ -393,6 +422,21 @@ export function SshTerminalSession({ session, visible, update, focusMode, onTogg
     {banner && (
       <div className="transfer-bar done" role="status">
         <span>{banner}</span>
+      </div>
+    )}
+    {showMobileKeys && (
+      <div className="ssh-mobile-keys" role="toolbar" aria-label="Pintasan keyboard SSH">
+        {MOBILE_SHORTCUT_KEYS.map(item => (
+          <button
+            key={item.label}
+            type="button"
+            disabled={!live}
+            title={item.title}
+            onClick={() => sendShortcutKey(item.seq)}
+          >
+            {item.label}
+          </button>
+        ))}
       </div>
     )}
     <div className="surface-wrap ssh-terminal-wrap" ref={wrapRef}>

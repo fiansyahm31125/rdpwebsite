@@ -920,3 +920,31 @@ html[data-style="manga"] .header {
     display: none;
   }
 }
+
+.ssh-mobile-keys {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 6px 10px;
+  overflow-x: auto;
+  background: var(--ui-surface);
+  border-bottom: 1px solid var(--ui-border);
+  scrollbar-width: none;
+}
+.ssh-mobile-keys::-webkit-scrollbar {
+  display: none;
+}
+.ssh-mobile-keys button {
+  flex: none;
+  padding: 5px 10px;
+  min-block-size: 30px;
+  font: 600 12px/1 var(--font-mono);
+  border-radius: 6px;
+}
+
+@supports (padding-top: env(safe-area-inset-top)) {
+  .layout {
+    padding-top: env(safe-area-inset-top);
+    padding-bottom: env(safe-area-inset-bottom);
+  }
+}

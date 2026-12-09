@@ -4,8 +4,6 @@
   "description": "Default capability for RDP Workspace",
   "windows": ["main"],
   "permissions": [
-    "core:default",
-    "updater:default",
-    "process:allow-restart"
+    "core:default"
   ]
 }

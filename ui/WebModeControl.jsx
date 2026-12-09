@@ -6,12 +6,14 @@ const INACTIVE = { enabled: false, port: null, url: null, bind_address: '127.0.0
 
 export function WebModeControl() {
   const desktop = isTauri();
+  const mobile = Boolean(window.__RDP_MOBILE__) || /Android/i.test(navigator.userAgent);
+  const showWebMode = desktop && !mobile;
   const [status, setStatus] = useState(INACTIVE);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
 
   useEffect(() => {
-    if (!desktop) return;
+    if (!showWebMode) return;
     let cancelled = false;
     invoke('get_web_mode_status')
       .then((next) => {
@@ -21,7 +23,7 @@ export function WebModeControl() {
     return () => {
       cancelled = true;
     };
-  }, [desktop]);
+  }, [showWebMode]);
 
   const toggle = useCallback(async () => {
     if (busy) return;
@@ -47,7 +49,7 @@ export function WebModeControl() {
     }
   }, [status.enabled, status.port]);
 
-  if (!desktop) return null;
+  if (!showWebMode) return null;
 
   return (
     <div className="web-mode-control">

@@ -35,6 +35,8 @@ async function fetchLatestGitHubRelease() {
 
 export function UpdateNotice() {
   const desktop = isTauri();
+  const mobile = Boolean(window.__RDP_MOBILE__) || /Android/i.test(navigator.userAgent);
+  const desktopUpdater = desktop && !mobile;
   const [version, setVersion] = useState(() => (desktop ? '' : pkg.version));
   const [checkState, setCheckState] = useState('idle'); // idle | up_to_date | available | error
   const [available, setAvailable] = useState(null);
@@ -47,9 +49,10 @@ export function UpdateNotice() {
     setBusy(true);
     setStatus('Memeriksa pembaruan…');
     try {
-      if (!desktop) {
+      if (!desktopUpdater) {
         const latest = await fetchLatestGitHubRelease().catch(() => null);
-        if (latest && isNewerVersion(latest.version, pkg.version)) {
+        const currentVer = version || pkg.version;
+        if (latest && isNewerVersion(latest.version, currentVer)) {
           setAvailable(latest);
           setCheckState('available');
           setReleasesUrl(latest.url || GITHUB_RELEASES_URL);
@@ -99,7 +102,7 @@ export function UpdateNotice() {
     } finally {
       setBusy(false);
     }
-  }, [desktop]);
+  }, [desktopUpdater, version]);
 
   useEffect(() => {
     if (desktop) {
@@ -111,7 +114,7 @@ export function UpdateNotice() {
   }, [desktop, checkUpdate]);
 
   const install = useCallback(async () => {
-    if (!desktop || !available?.canInstall) return;
+    if (!desktopUpdater || !available?.canInstall) return;
     setBusy(true);
     setStatus('Mengunduh pembaruan…');
     try {
@@ -136,13 +139,13 @@ export function UpdateNotice() {
       setStatus(`Pembaruan gagal: ${String(error?.message || error)}`);
       setBusy(false);
     }
-  }, [desktop, available]);
+  }, [desktopUpdater, available]);
 
   const openReleases = useCallback(() => {
-    if (desktop) {
+    if (desktopUpdater) {
       invoke('open_releases_page').catch(() => {});
     }
-  }, [desktop]);
+  }, [desktopUpdater]);
 
   const availableVersion = available ? normalizeVersion(available.version) : '';
   const buttonLabel = availableVersion ? `Update v${availableVersion}` : `v${version || '…'}`;
@@ -213,7 +216,7 @@ export function UpdateNotice() {
             </div>
 
             <div className="update-actions-right">
-              {desktop && available?.canInstall && (
+              {desktopUpdater && available?.canInstall && (
                 <button
                   type="button"
                   className="primary"
@@ -225,7 +228,7 @@ export function UpdateNotice() {
                 </button>
               )}
               {!available?.canInstall && (
-                desktop ? (
+                desktopUpdater ? (
                   <button type="button" className="primary" onClick={openReleases}>
                     <ExternalLink size={13} />
                     <span>Buka Releases</span>

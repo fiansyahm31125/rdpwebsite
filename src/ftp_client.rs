@@ -32,7 +32,7 @@ impl FtpSecurity {
 
 enum FtpStream {
     Plain(BufReader<TcpStream>),
-    Tls(BufReader<tokio_native_tls::TlsStream<TcpStream>>),
+    Tls(Box<BufReader<tokio_rustls::client::TlsStream<TcpStream>>>),
 }
 
 impl FtpStream {
@@ -40,8 +40,8 @@ impl FtpStream {
         Self::Plain(BufReader::new(tcp))
     }
 
-    fn from_tls(tls: tokio_native_tls::TlsStream<TcpStream>) -> Self {
-        Self::Tls(BufReader::new(tls))
+    fn from_tls(tls: tokio_rustls::client::TlsStream<TcpStream>) -> Self {
+        Self::Tls(Box::new(BufReader::new(tls)))
     }
 
     async fn read_line_bytes(&mut self, buf: &mut Vec<u8>) -> Result<usize> {
@@ -78,7 +78,7 @@ impl FtpStream {
 
 enum FtpDataStream {
     Plain(TcpStream),
-    Tls(tokio_native_tls::TlsStream<TcpStream>),
+    Tls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
 }
 
 impl FtpDataStream {
@@ -118,13 +118,14 @@ impl FtpDataStream {
     }
 }
 
-fn build_tls_connector(insecure: bool) -> Result<tokio_native_tls::TlsConnector> {
-    let connector = native_tls::TlsConnector::builder()
-        .danger_accept_invalid_certs(insecure)
-        .danger_accept_invalid_hostnames(insecure)
-        .min_protocol_version(Some(native_tls::Protocol::Tlsv12))
-        .build()?;
-    Ok(tokio_native_tls::TlsConnector::from(connector))
+async fn connect_rustls(
+    host: &str,
+    tcp: TcpStream,
+    insecure: bool,
+) -> Result<tokio_rustls::client::TlsStream<TcpStream>> {
+    let connector = crate::tls_util::build_tokio_tls_connector(insecure)?;
+    let server_name = crate::tls_util::server_name_for_host(host)?;
+    Ok(connector.connect(server_name, tcp).await?)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -404,8 +405,7 @@ impl FtpSession {
         tcp.set_nodelay(true)?;
 
         let mut control = if security == FtpSecurity::ImplicitTls {
-            let connector = build_tls_connector(insecure_tls)?;
-            let tls = timeout(Duration::from_secs(15), connector.connect(host, tcp))
+            let tls = timeout(Duration::from_secs(15), connect_rustls(host, tcp, insecure_tls))
                 .await
                 .context("Handshake TLS FTPS timeout.")?
                 .context("Handshake TLS FTPS gagal. Periksa sertifikat atau mode keamanan.")?;
@@ -430,11 +430,13 @@ impl FtpSession {
                 auth_reply.text
             );
             let raw_tcp = control.into_plain_tcp()?;
-            let connector = build_tls_connector(insecure_tls)?;
-            let tls = timeout(Duration::from_secs(15), connector.connect(host, raw_tcp))
-                .await
-                .context("Upgrade TLS FTP timeout.")?
-                .context("Upgrade TLS FTP gagal.")?;
+            let tls = timeout(
+                Duration::from_secs(15),
+                connect_rustls(host, raw_tcp, insecure_tls),
+            )
+            .await
+            .context("Upgrade TLS FTP timeout.")?
+            .context("Upgrade TLS FTP gagal.")?;
             control = FtpStream::from_tls(tls);
         }
 
@@ -532,15 +534,14 @@ impl FtpSession {
         if self.security == FtpSecurity::Plain {
             Ok(FtpDataStream::Plain(tcp))
         } else {
-            let connector = build_tls_connector(self.insecure_tls)?;
             let tls = timeout(
                 Duration::from_secs(15),
-                connector.connect(self.host.as_str(), tcp),
+                connect_rustls(self.host.as_str(), tcp, self.insecure_tls),
             )
             .await
             .context("Handshake TLS kanal data FTPS timeout.")?
             .context("Handshake TLS kanal data FTPS gagal.")?;
-            Ok(FtpDataStream::Tls(tls))
+            Ok(FtpDataStream::Tls(Box::new(tls)))
         }
     }
 
