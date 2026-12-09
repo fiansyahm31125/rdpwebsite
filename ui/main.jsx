@@ -7,6 +7,16 @@ import { UpdateNotice } from './UpdateNotice';
 import { WebModeControl } from './WebModeControl';
 import { ZoomControl } from './ZoomControl';
 import { DEFAULT_ZOOM, VNC_RESOLUTIONS, ZOOM_LEVELS, computeVncTargetResolution, computeZoomedSize, normalizeZoom } from './zoom';
+import {
+  VNC_CLIPBOARD_ECHO_WINDOW_MS,
+  VNC_RFB_PASTE_DELAY_MS,
+  VNC_SSH_PASTE_DELAY_MS,
+  isVncPasteShortcut,
+  normalizeVncNewlines,
+  parseX11Display,
+  prepareVncClipboardText,
+  sendVncPasteKeys,
+} from './vncClipboard';
 import { APPEARANCE_KEY, COLOR_MODES, STYLES, applyAppearance, getSystemMode, loadAppearance, resolveEffectiveMode, saveAppearance } from './themes';
 
 const storageKey = 'rdpworkspace.profiles.v1';
@@ -281,7 +291,7 @@ function RdpSession({ session, visible, update, onZoomChange, focusMode, onToggl
             clip.addText('text/plain', data.text);
             await liveSession.onClipboardPaste(clip);
             if (autoPaste) {
-              setTimeout(() => interaction.current?.ctrlV(), 60);
+              setTimeout(() => interaction.current?.ctrlV(), 120);
             }
             if (manual) {
               showBanner({ kind: 'done', text: 'Teks clipboard dikirim ke RDP.' }, 2600);
@@ -294,7 +304,7 @@ function RdpSession({ session, visible, update, onZoomChange, focusMode, onToggl
       if (manual && interaction.current) {
         await interaction.current.sendClipboardData();
         if (autoPaste) {
-          setTimeout(() => interaction.current?.ctrlV(), 60);
+          setTimeout(() => interaction.current?.ctrlV(), 120);
         }
         showBanner({ kind: 'done', text: 'Clipboard browser dikirim ke RDP.' }, 2600);
       }
@@ -823,7 +833,15 @@ function VncSession({ session, visible, update, onZoomChange, onVncResolutionCha
   const fileInputRef = useRef(null);
   const rfbRef = useRef(null);
   const rfbClassRef = useRef(null);
+  const sshTokenRef = useRef('');
+  const sshClipboardSupportedRef = useRef(true);
+  const desktopNameRef = useRef('');
   const lastClipSeqRef = useRef('');
+  const lastSentToRemoteRef = useRef({ text: '', at: 0 });
+  const lastRemoteClipboardTextRef = useRef('');
+  const lastRfbPushAtRef = useRef(0);
+  const syncPromiseRef = useRef(null);
+  const pasteInFlightRef = useRef(false);
   const lastRequestedResRef = useRef('');
   const dragDepthRef = useRef(0);
   const bannerTimerRef = useRef(null);
@@ -859,16 +877,53 @@ function VncSession({ session, visible, update, onZoomChange, onVncResolutionCha
     onVncResolutionChange?.(session.profile.id, nextResolution);
   }, [onVncResolutionChange, session.profile.id]);
 
-  const sendVncCtrlV = React.useCallback(() => {
+  const pushTextToVnc = React.useCallback(async (rawText) => {
     const rfb = rfbRef.current;
-    if (!rfb || !live || session.profile.viewOnly) return;
-    try {
-      rfb.focus();
-      rfb.sendKey(0xffe3, 'ControlLeft', true);
-      rfb.sendKey(0x0076, 'KeyV', true);
-      rfb.sendKey(0x0076, 'KeyV', false);
-      rfb.sendKey(0xffe3, 'ControlLeft', false);
-    } catch {}
+    if (!rfb || !live || session.profile.viewOnly || !rawText) {
+      return { ok: false, via: 'none', readyImmediately: false };
+    }
+    const normalized = normalizeVncNewlines(rawText);
+    lastSentToRemoteRef.current = { text: normalized, at: Date.now() };
+
+    const sshToken = sshTokenRef.current;
+    if (canSshUpload && sshToken && sshClipboardSupportedRef.current) {
+      try {
+        const display = parseX11Display(desktopNameRef.current, session.profile.port);
+        const resp = await fetch(gatewayUrl('/api/vnc-ssh-clipboard'), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ token: sshToken, text: normalized, display }),
+        });
+        if (resp.ok) {
+          const result = await resp.json();
+          if (result?.ok) {
+            return { ok: true, via: result.method || 'ssh', readyImmediately: true };
+          }
+          if (result?.method === 'none') {
+            sshClipboardSupportedRef.current = false;
+          }
+        }
+      } catch {}
+    }
+
+    const prepared = prepareVncClipboardText(normalized, rfb);
+    lastSentToRemoteRef.current = { text: prepared, at: Date.now() };
+    rfb.clipboardPasteFrom(prepared);
+    lastRfbPushAtRef.current = Date.now();
+    return { ok: true, via: 'rfb', readyImmediately: false };
+  }, [canSshUpload, live, session.profile.port, session.profile.viewOnly]);
+
+  const waitAndPasteVnc = React.useCallback((delayMs, withShift) => {
+    const run = () => {
+      const rfb = rfbRef.current;
+      if (!rfb || !live || session.profile.viewOnly) return;
+      sendVncPasteKeys(rfb, { withShift });
+    };
+    if (delayMs > 0) {
+      setTimeout(run, delayMs);
+    } else {
+      run();
+    }
   }, [live, session.profile.viewOnly]);
 
   const uploadFilesToVncSsh = React.useCallback(async (files) => {
@@ -900,64 +955,133 @@ function VncSession({ session, visible, update, onZoomChange, onVncResolutionCha
     }
   }, [canSshUpload, session, showBanner]);
 
-  const syncLocalClipboardToVnc = React.useCallback(async ({ autoPaste = false, manual = false } = {}) => {
+  const syncLocalClipboardToVnc = React.useCallback(async ({ autoPaste = false, manual = false, withShift = false } = {}) => {
     const rfb = rfbRef.current;
     if (!rfb || !live || session.profile.viewOnly) return;
-    try {
-      const response = await fetch(gatewayUrl('/api/clipboard/local'), { cache: 'no-store' }).catch(() => null);
-      if (response?.ok) {
-        const data = await response.json();
-        const unchanged = !manual && data?.sequence && data.sequence === lastClipSeqRef.current;
-        if (unchanged) return;
-        if (data?.sequence) lastClipSeqRef.current = data.sequence;
 
-        if (data?.kind === 'files' && Array.isArray(data.files) && data.files.length > 0 && manual && canSshUpload) {
-          const fileEntries = data.files.filter(item => !item.isDirectory);
-          if (fileEntries.length > 0) {
-            const loaded = [];
-            for (const entry of fileEntries) {
-              const fileUrl = gatewayUrl('/api/clipboard/file');
-              fileUrl.searchParams.set('token', data.token);
-              fileUrl.searchParams.set('index', String(entry.index));
-              const resp = await fetch(fileUrl, { cache: 'no-store' });
-              if (!resp.ok) throw new Error(`Gagal membaca ${entry.name}`);
-              const blob = await resp.blob();
-              loaded.push(new File([blob], entry.name, { lastModified: entry.lastModified || Date.now() }));
+    if (syncPromiseRef.current) {
+      if (!autoPaste && !manual) return syncPromiseRef.current;
+      await syncPromiseRef.current.catch(() => {});
+    }
+
+    const task = (async () => {
+      try {
+        const response = await fetch(gatewayUrl('/api/clipboard/local'), { cache: 'no-store' }).catch(() => null);
+        if (response?.ok) {
+          const data = await response.json();
+          const unchanged = !manual && data?.sequence && data.sequence === lastClipSeqRef.current;
+          if (unchanged) {
+            if (autoPaste) {
+              const remaining = Math.max(0, VNC_RFB_PASTE_DELAY_MS - (Date.now() - lastRfbPushAtRef.current));
+              waitAndPasteVnc(remaining, withShift);
             }
-            await uploadFilesToVncSsh(loaded);
+            return;
+          }
+          if (data?.sequence) lastClipSeqRef.current = data.sequence;
+
+          if (data?.kind === 'files' && Array.isArray(data.files) && data.files.length > 0 && manual && canSshUpload) {
+            const fileEntries = data.files.filter(item => !item.isDirectory);
+            if (fileEntries.length > 0) {
+              const loaded = [];
+              for (const entry of fileEntries) {
+                const fileUrl = gatewayUrl('/api/clipboard/file');
+                fileUrl.searchParams.set('token', data.token);
+                fileUrl.searchParams.set('index', String(entry.index));
+                const resp = await fetch(fileUrl, { cache: 'no-store' });
+                if (!resp.ok) throw new Error(`Gagal membaca ${entry.name}`);
+                const blob = await resp.blob();
+                loaded.push(new File([blob], entry.name, { lastModified: entry.lastModified || Date.now() }));
+              }
+              await uploadFilesToVncSsh(loaded);
+              return;
+            }
+          }
+
+          if (data?.kind === 'text' && typeof data.text === 'string' && data.text.length > 0) {
+            const normalizedLocal = normalizeVncNewlines(data.text);
+            if (!manual && normalizedLocal === lastRemoteClipboardTextRef.current) {
+              if (autoPaste) {
+                waitAndPasteVnc(0, withShift);
+              }
+              return;
+            }
+            lastRemoteClipboardTextRef.current = '';
+            const pushed = await pushTextToVnc(data.text);
+            if (autoPaste) {
+              waitAndPasteVnc(
+                pushed.readyImmediately ? VNC_SSH_PASTE_DELAY_MS : VNC_RFB_PASTE_DELAY_MS,
+                withShift,
+              );
+            }
+            if (manual) {
+              showBanner({ kind: 'done', text: 'Teks clipboard dikirim ke VNC.' }, 2400);
+            }
             return;
           }
         }
 
-        if (data?.kind === 'text' && typeof data.text === 'string' && data.text.length > 0) {
-          rfb.clipboardPasteFrom(data.text);
-          if (autoPaste) {
-            setTimeout(sendVncCtrlV, 60);
+        if (manual && navigator.clipboard?.readText) {
+          const text = await navigator.clipboard.readText();
+          if (text) {
+            lastRemoteClipboardTextRef.current = '';
+            const pushed = await pushTextToVnc(text);
+            if (autoPaste) {
+              waitAndPasteVnc(
+                pushed.readyImmediately ? VNC_SSH_PASTE_DELAY_MS : VNC_RFB_PASTE_DELAY_MS,
+                withShift,
+              );
+            }
+            showBanner({ kind: 'done', text: 'Teks clipboard browser dikirim ke VNC.' }, 2400);
+            return;
           }
-          if (manual) {
-            showBanner({ kind: 'done', text: 'Teks clipboard dikirim ke VNC.' }, 2400);
-          }
-          return;
         }
-      }
 
-      if (manual && navigator.clipboard?.readText) {
-        const text = await navigator.clipboard.readText();
-        if (text) {
-          rfb.clipboardPasteFrom(text);
-          if (autoPaste) setTimeout(sendVncCtrlV, 60);
-          showBanner({ kind: 'done', text: 'Teks clipboard browser dikirim ke VNC.' }, 2400);
+        if (autoPaste) {
+          waitAndPasteVnc(0, withShift);
+        }
+      } catch (error) {
+        if (autoPaste && !manual) {
+          waitAndPasteVnc(0, withShift);
+        }
+        if (manual) {
+          showBanner({
+            kind: 'error',
+            text: `Gagal mengirim clipboard: ${String(error?.message || error)}`,
+          }, 5000);
         }
       }
-    } catch (error) {
-      if (manual) {
-        showBanner({
-          kind: 'error',
-          text: `Gagal mengirim clipboard: ${String(error?.message || error)}`,
-        }, 5000);
+    })();
+
+    syncPromiseRef.current = task;
+    try {
+      await task;
+    } finally {
+      if (syncPromiseRef.current === task) {
+        syncPromiseRef.current = null;
       }
     }
-  }, [live, session.profile.viewOnly, canSshUpload, sendVncCtrlV, showBanner, uploadFilesToVncSsh]);
+  }, [live, session.profile.viewOnly, canSshUpload, pushTextToVnc, waitAndPasteVnc, showBanner, uploadFilesToVncSsh]);
+
+  useEffect(() => {
+    const el = surface.current;
+    if (!el || !live || !visible || session.profile.viewOnly) return;
+    const onKeyDownCapture = (event) => {
+      if (!isVncPasteShortcut(event)) return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      if (event.repeat || pasteInFlightRef.current) return;
+      pasteInFlightRef.current = true;
+      const withShift = Boolean(event.shiftKey);
+      syncLocalClipboardToVnc({ autoPaste: true, manual: false, withShift })
+        .finally(() => {
+          pasteInFlightRef.current = false;
+        });
+    };
+    el.addEventListener('keydown', onKeyDownCapture, true);
+    return () => {
+      el.removeEventListener('keydown', onKeyDownCapture, true);
+    };
+  }, [live, visible, session.profile.viewOnly, syncLocalClipboardToVnc]);
 
   useEffect(() => {
     if (visible && live) {
@@ -1138,6 +1262,8 @@ function VncSession({ session, visible, update, onZoomChange, onVncResolutionCha
           }
           const { token } = await response.json();
           if (cancelled || !surface.current) return;
+          sshTokenRef.current = token;
+          sshClipboardSupportedRef.current = true;
           show('Menghubungkan VNC…');
           url.searchParams.set('token', token);
         } else {
@@ -1170,6 +1296,7 @@ function VncSession({ session, visible, update, onZoomChange, onVncResolutionCha
 
         rfb.addEventListener('desktopname', (event) => {
           if (!cancelled && event.detail?.name) {
+            desktopNameRef.current = event.detail.name;
             setDesktopName(event.detail.name);
           }
         });
@@ -1190,13 +1317,21 @@ function VncSession({ session, visible, update, onZoomChange, onVncResolutionCha
         });
 
         rfb.addEventListener('clipboard', (event) => {
-          if (event.detail?.text) {
-            navigator.clipboard?.writeText(event.detail.text).catch(() => {});
+          const incoming = event.detail?.text;
+          if (!incoming) return;
+          const normalized = normalizeVncNewlines(incoming);
+          const lastSent = lastSentToRemoteRef.current;
+          if (lastSent.text === normalized && Date.now() - lastSent.at < VNC_CLIPBOARD_ECHO_WINDOW_MS) {
+            return;
           }
+          lastRemoteClipboardTextRef.current = normalized;
+          navigator.clipboard?.writeText(incoming).catch(() => {});
         });
 
         rfb.addEventListener('disconnect', (event) => {
           rfbRef.current = null;
+          sshTokenRef.current = '';
+          desktopNameRef.current = '';
           if (failureReason) {
             show('Gagal terhubung', failureReason);
           } else if (event.detail?.clean) {
@@ -1221,6 +1356,8 @@ function VncSession({ session, visible, update, onZoomChange, onVncResolutionCha
       controller.abort();
       rfbRef.current = null;
       rfbClassRef.current = null;
+      sshTokenRef.current = '';
+      desktopNameRef.current = '';
       try { rfb?.disconnect(); } catch {}
     };
   }, [session, update]);

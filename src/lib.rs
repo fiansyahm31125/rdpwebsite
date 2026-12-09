@@ -182,6 +182,7 @@ struct AppState {
     allowed_origins: Arc<Vec<String>>,
     sessions: Arc<Semaphore>,
     tunnels: Arc<Mutex<HashMap<String, PendingTunnel>>>,
+    ssh_sessions: Arc<Mutex<HashMap<String, ActiveSshSession>>>,
     store: Arc<WorkspaceStore>,
     clipboard_snapshot: Arc<Mutex<Option<ClipboardSnapshot>>>,
 }
@@ -628,10 +629,17 @@ fn expand_clipboard_paths(
 }
 
 struct PendingTunnel {
-    handle: russh::client::Handle<SshClientHandler>,
+    handle: Arc<russh::client::Handle<SshClientHandler>>,
     channel: russh::Channel<russh::client::Msg>,
+    vnc_port: u16,
     permit: OwnedSemaphorePermit,
     created_at: Instant,
+}
+
+#[derive(Clone)]
+struct ActiveSshSession {
+    handle: Arc<russh::client::Handle<SshClientHandler>>,
+    vnc_port: u16,
 }
 
 struct SshClientHandler {
@@ -736,6 +744,12 @@ pub fn gateway_router_with_store(
             post(vnc_tunnel).options(api_preflight),
         )
         .route(
+            "/api/vnc-ssh-clipboard",
+            post(vnc_ssh_clipboard)
+                .options(api_preflight)
+                .layer(DefaultBodyLimit::max(4 * 1024 * 1024)),
+        )
+        .route(
             "/api/ssh-upload",
             post(ssh_upload)
                 .options(api_preflight)
@@ -772,6 +786,7 @@ pub fn gateway_router_with_store(
             allowed_origins: Arc::new(allowed_origins),
             sessions: Arc::new(Semaphore::new(12)),
             tunnels: Arc::new(Mutex::new(HashMap::new())),
+            ssh_sessions: Arc::new(Mutex::new(HashMap::new())),
             store,
             clipboard_snapshot: Arc::new(Mutex::new(None)),
         })
@@ -1533,6 +1548,223 @@ async fn ssh_upload(
     with_cors(response, &origin)
 }
 
+#[derive(Deserialize)]
+struct VncSshClipboardRequest {
+    token: String,
+    text: String,
+    #[serde(default)]
+    display: String,
+}
+
+#[derive(Serialize)]
+struct VncSshClipboardResponse {
+    ok: bool,
+    method: &'static str,
+}
+
+fn is_valid_x11_display(value: &str) -> bool {
+    let Some(rest) = value.strip_prefix(':') else {
+        return false;
+    };
+    let mut parts = rest.split('.');
+    let Some(display_num) = parts.next() else {
+        return false;
+    };
+    if display_num.is_empty()
+        || display_num.len() > 3
+        || !display_num.bytes().all(|b| b.is_ascii_digit())
+    {
+        return false;
+    }
+    match parts.next() {
+        None => true,
+        Some(screen_num) => {
+            !screen_num.is_empty()
+                && screen_num.len() <= 2
+                && screen_num.bytes().all(|b| b.is_ascii_digit())
+                && parts.next().is_none()
+        }
+    }
+}
+
+fn resolve_x11_display(requested: &str, vnc_port: u16) -> Option<String> {
+    let trimmed = requested.trim();
+    if !trimmed.is_empty() {
+        return is_valid_x11_display(trimmed).then(|| trimmed.to_string());
+    }
+    if (5900..=5999).contains(&vnc_port) {
+        return Some(format!(":{}", vnc_port - 5900));
+    }
+    None
+}
+
+fn normalize_unix_newlines(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\r', "\n")
+}
+
+fn build_x11_clipboard_command(display: &str) -> String {
+    debug_assert!(is_valid_x11_display(display));
+    format!(
+        "d='{display}'; \
+         if [ \"${{LC_ALL:-}}\" = \"C\" ] || [ \"${{LC_ALL:-}}\" = \"POSIX\" ]; then unset LC_ALL; fi; \
+         export LANG=\"${{LANG:-C.UTF-8}}\"; \
+         export LC_CTYPE=\"C.UTF-8\"; \
+         [ -z \"${{XAUTHORITY:-}}\" ] && [ -f \"$HOME/.Xauthority\" ] && export XAUTHORITY=\"$HOME/.Xauthority\"; \
+         umask 077; \
+         tmp=$(mktemp /tmp/rdpw-clip.XXXXXX) || exit 1; \
+         trap 'rm -f \"$tmp\"' EXIT; \
+         cat > \"$tmp\" || exit 1; \
+         if command -v xclip >/dev/null 2>&1 && DISPLAY=\"$d\" xclip -selection clipboard -i <\"$tmp\" >/dev/null 2>&1; then \
+           DISPLAY=\"$d\" xclip -selection primary -i <\"$tmp\" >/dev/null 2>&1 || true; \
+           printf 'xclip'; \
+         elif command -v xsel >/dev/null 2>&1 && DISPLAY=\"$d\" xsel --clipboard --input <\"$tmp\" >/dev/null 2>&1; then \
+           DISPLAY=\"$d\" xsel --primary --input <\"$tmp\" >/dev/null 2>&1 || true; \
+           printf 'xsel'; \
+         elif command -v wl-copy >/dev/null 2>&1 && wl-copy <\"$tmp\" >/dev/null 2>&1; then \
+           printf 'wl-copy'; \
+         else \
+           printf 'none'; \
+         fi"
+    )
+}
+
+async fn set_x11_clipboard_over_ssh(
+    handle: &russh::client::Handle<SshClientHandler>,
+    display: &str,
+    text: &str,
+) -> Result<&'static str> {
+    ensure!(is_valid_x11_display(display), "Display X11 tidak valid.");
+    let normalized = normalize_unix_newlines(text);
+    let mut channel = timeout(Duration::from_secs(5), handle.channel_open_session())
+        .await
+        .context("Membuka sesi SSH clipboard timeout.")?
+        .context("Gagal membuka channel SSH untuk clipboard.")?;
+
+    let cmd = build_x11_clipboard_command(display);
+    channel
+        .exec(true, cmd)
+        .await
+        .context("Gagal menjalankan perintah clipboard di server SSH.")?;
+
+    for chunk in normalized.as_bytes().chunks(32 * 1024) {
+        channel
+            .data(chunk)
+            .await
+            .context("Pengiriman teks clipboard lewat SSH terputus.")?;
+    }
+    channel
+        .eof()
+        .await
+        .context("Gagal menutup stream clipboard SSH.")?;
+
+    let mut stdout = Vec::with_capacity(32);
+    let mut exit_code: Option<u32> = None;
+    let wait_res = timeout(Duration::from_secs(5), async {
+        while let Some(msg) = channel.wait().await {
+            match msg {
+                russh::ChannelMsg::Data { data } => {
+                    if stdout.len() < 64 {
+                        let remaining = 64 - stdout.len();
+                        stdout.extend_from_slice(&data[..data.len().min(remaining)]);
+                    }
+                }
+                russh::ChannelMsg::ExitStatus { exit_status } => {
+                    exit_code = Some(exit_status);
+                }
+                russh::ChannelMsg::Close => break,
+                _ => {}
+            }
+        }
+    })
+    .await;
+
+    if wait_res.is_err() || exit_code.unwrap_or(0) != 0 {
+        return Ok("none");
+    }
+
+    let method = match std::str::from_utf8(&stdout).map(str::trim) {
+        Ok("xclip") => "xclip",
+        Ok("xsel") => "xsel",
+        Ok("wl-copy") => "wl-copy",
+        _ => "none",
+    };
+    Ok(method)
+}
+
+async fn vnc_ssh_clipboard(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<VncSshClipboardRequest>,
+) -> Response {
+    let Some(origin) = validated_origin(&state, &headers) else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    let origin = origin.to_owned();
+
+    if request.token.trim().is_empty()
+        || request.text.is_empty()
+        || request.text.len() > MAX_CLIPBOARD_TEXT_BYTES
+    {
+        return with_cors(
+            with_no_store(
+                Json(VncSshClipboardResponse {
+                    ok: false,
+                    method: "none",
+                })
+                .into_response(),
+            ),
+            &origin,
+        );
+    }
+
+    let session = state
+        .ssh_sessions
+        .lock()
+        .await
+        .get(request.token.trim())
+        .cloned();
+    let Some(session) = session else {
+        return with_cors(
+            with_no_store(
+                Json(VncSshClipboardResponse {
+                    ok: false,
+                    method: "none",
+                })
+                .into_response(),
+            ),
+            &origin,
+        );
+    };
+
+    let Some(display) = resolve_x11_display(&request.display, session.vnc_port) else {
+        return with_cors(
+            with_no_store(
+                Json(VncSshClipboardResponse {
+                    ok: false,
+                    method: "none",
+                })
+                .into_response(),
+            ),
+            &origin,
+        );
+    };
+
+    let method = set_x11_clipboard_over_ssh(&session.handle, &display, &request.text)
+        .await
+        .unwrap_or("none");
+
+    with_cors(
+        with_no_store(
+            Json(VncSshClipboardResponse {
+                ok: method != "none",
+                method,
+            })
+            .into_response(),
+        ),
+        &origin,
+    )
+}
+
 async fn vnc_tunnel(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1610,8 +1842,9 @@ async fn vnc_tunnel(
         tunnels.insert(
             token.clone(),
             PendingTunnel {
-                handle,
+                handle: Arc::new(handle),
                 channel,
+                vnc_port: request.vnc_port,
                 permit,
                 created_at: Instant::now(),
             },
@@ -1784,11 +2017,21 @@ async fn vnc_upgrade(
             )
                 .into_response();
         }
+        let session_token = options.token.clone();
+        let ssh_sessions = Arc::clone(&state.ssh_sessions);
+
         return ws
             .protocols(["binary"])
             .max_message_size(4 * 1024 * 1024)
             .on_upgrade(move |mut socket| async move {
                 let _permit = pending.permit;
+                ssh_sessions.lock().await.insert(
+                    session_token.clone(),
+                    ActiveSshSession {
+                        handle: Arc::clone(&pending.handle),
+                        vnc_port: pending.vnc_port,
+                    },
+                );
                 if let Err(error) = relay_stream(&mut socket, pending.channel.into_stream()).await {
                     eprintln!("VNC SSH: {error:#}");
                     let reason: String = error.to_string().chars().take(120).collect();
@@ -1799,6 +2042,7 @@ async fn vnc_upgrade(
                         })))
                         .await;
                 }
+                ssh_sessions.lock().await.remove(&session_token);
                 let _ = pending
                     .handle
                     .disconnect(russh::Disconnect::ByApplication, "", "en")
@@ -2012,10 +2256,11 @@ mod tests {
     use tokio::net::{TcpListener, TcpStream};
 
     use super::{
-        AppState, WorkspaceStore, expand_clipboard_paths, fingerprint_matches,
-        is_allowed_loopback_host, normalize_host, open_ssh_vnc_tunnel, parse_file_uri_list,
-        parse_ssh_upload_envelope, sanitize_remote_filename, shell_single_quote, validated_origin,
-        validated_read_origin,
+        AppState, WorkspaceStore, build_x11_clipboard_command, expand_clipboard_paths,
+        fingerprint_matches, is_allowed_loopback_host, is_valid_x11_display, normalize_host,
+        normalize_unix_newlines, open_ssh_vnc_tunnel, parse_file_uri_list,
+        parse_ssh_upload_envelope, resolve_x11_display, sanitize_remote_filename,
+        set_x11_clipboard_over_ssh, shell_single_quote, validated_origin, validated_read_origin,
     };
 
     #[test]
@@ -2038,6 +2283,7 @@ mod tests {
             allowed_origins: Arc::new(vec!["http://tauri.localhost".to_string()]),
             sessions: Arc::new(tokio::sync::Semaphore::new(1)),
             tunnels: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
+            ssh_sessions: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
             store: WorkspaceStore::open(temp_store_path),
             clipboard_snapshot: Arc::new(tokio::sync::Mutex::new(None)),
         };
@@ -2204,17 +2450,54 @@ mod tests {
         assert!(!fingerprint_matches("", "SHA256:abc123"));
     }
 
-    struct MockSshServer;
+    #[test]
+    fn x11_display_validation_and_clipboard_command_preserve_safety() {
+        assert!(is_valid_x11_display(":0"));
+        assert!(is_valid_x11_display(":1"));
+        assert!(is_valid_x11_display(":12.0"));
+        assert!(!is_valid_x11_display("1"));
+        assert!(!is_valid_x11_display(":1; rm -rf /"));
+        assert!(!is_valid_x11_display(":1'$(id)"));
+        assert!(!is_valid_x11_display(":1000"));
+        assert!(!is_valid_x11_display(":1."));
+
+        assert_eq!(resolve_x11_display("", 5901).as_deref(), Some(":1"));
+        assert_eq!(resolve_x11_display("", 5900).as_deref(), Some(":0"));
+        assert_eq!(resolve_x11_display(" :2.0 ", 5901).as_deref(), Some(":2.0"));
+        assert_eq!(resolve_x11_display(":1;id", 5901), None);
+        assert_eq!(resolve_x11_display("", 8080), None);
+
+        assert_eq!(
+            normalize_unix_newlines("https://user.name@example.com:8080/a,b.c\r\nbar\rbaz"),
+            "https://user.name@example.com:8080/a,b.c\nbar\nbaz"
+        );
+
+        let cmd = build_x11_clipboard_command(":1");
+        assert!(cmd.contains("d=':1'"));
+        assert!(cmd.contains("LC_CTYPE=\"C.UTF-8\""));
+        assert!(cmd.contains("xclip -selection clipboard -i"));
+        assert!(cmd.contains("xsel --clipboard --input"));
+    }
+
+    struct MockSshServer {
+        captured_stdin: Arc<std::sync::Mutex<Vec<u8>>>,
+    }
 
     impl russh::server::Server for MockSshServer {
         type Handler = MockSshSession;
 
         fn new_client(&mut self, _peer_addr: Option<std::net::SocketAddr>) -> Self::Handler {
-            MockSshSession
+            MockSshSession {
+                captured_stdin: Arc::clone(&self.captured_stdin),
+                exec_channel: None,
+            }
         }
     }
 
-    struct MockSshSession;
+    struct MockSshSession {
+        captured_stdin: Arc<std::sync::Mutex<Vec<u8>>>,
+        exec_channel: Option<russh::ChannelId>,
+    }
 
     impl russh::server::Handler for MockSshSession {
         type Error = russh::Error;
@@ -2231,6 +2514,57 @@ mod tests {
             } else {
                 russh::server::Auth::reject()
             }))
+        }
+
+        fn channel_open_session(
+            &mut self,
+            _channel: russh::Channel<russh::server::Msg>,
+            reply: russh::server::ChannelOpenHandle,
+            _session: &mut russh::server::Session,
+        ) -> impl std::future::Future<Output = Result<(), Self::Error>> + Send {
+            async move {
+                reply.accept().await;
+                Ok(())
+            }
+        }
+
+        fn exec_request(
+            &mut self,
+            channel: russh::ChannelId,
+            _data: &[u8],
+            session: &mut russh::server::Session,
+        ) -> impl std::future::Future<Output = Result<(), Self::Error>> + Send {
+            self.exec_channel = Some(channel);
+            let _ = session.channel_success(channel);
+            std::future::ready(Ok(()))
+        }
+
+        fn data(
+            &mut self,
+            channel: russh::ChannelId,
+            data: &[u8],
+            _session: &mut russh::server::Session,
+        ) -> impl std::future::Future<Output = Result<(), Self::Error>> + Send {
+            if self.exec_channel == Some(channel)
+                && let Ok(mut guard) = self.captured_stdin.lock()
+            {
+                guard.extend_from_slice(data);
+            }
+            std::future::ready(Ok(()))
+        }
+
+        fn channel_eof(
+            &mut self,
+            channel: russh::ChannelId,
+            session: &mut russh::server::Session,
+        ) -> impl std::future::Future<Output = Result<(), Self::Error>> + Send {
+            if self.exec_channel == Some(channel) {
+                let _ = session.data(channel, b"xclip".as_slice());
+                let _ = session.exit_status_request(channel, 0);
+                let _ = session.eof(channel);
+                let _ = session.close(channel);
+            }
+            std::future::ready(Ok(()))
         }
 
         fn channel_open_direct_tcpip(
@@ -2287,9 +2621,14 @@ mod tests {
             keys: vec![host_key],
             ..Default::default()
         });
+        let captured_stdin = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let server_captured = Arc::clone(&captured_stdin);
         tokio::spawn(async move {
             use russh::server::Server as _;
-            let _ = MockSshServer.run_on_socket(ssh_config, &ssh_listener).await;
+            let mut server = MockSshServer {
+                captured_stdin: server_captured,
+            };
+            let _ = server.run_on_socket(ssh_config, &ssh_listener).await;
         });
 
         // 1. Wrong password fails with clear message
@@ -2343,6 +2682,18 @@ mod tests {
         let mut echoed = [0u8; 12];
         stream.read_exact(&mut echoed).await.unwrap();
         assert_eq!(&echoed, b"RFB 003.008\n");
+
+        // 4. Lossless UTF-8 clipboard over existing SSH handle preserves all punctuation & symbols
+        let sample = "https://user.name@example.com:8080/a,b.c?x=1&y=2#top\r\n'single' \"double\" $HOME \\path\\ • … — ✨";
+        let method = set_x11_clipboard_over_ssh(&handle, ":1", sample)
+            .await
+            .unwrap();
+        assert_eq!(method, "xclip");
+        let received = String::from_utf8(captured_stdin.lock().unwrap().clone()).unwrap();
+        assert_eq!(
+            received,
+            "https://user.name@example.com:8080/a,b.c?x=1&y=2#top\n'single' \"double\" $HOME \\path\\ • … — ✨"
+        );
 
         let _ = handle
             .disconnect(russh::Disconnect::ByApplication, "", "en")
