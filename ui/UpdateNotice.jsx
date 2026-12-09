@@ -56,13 +56,13 @@ export function UpdateNotice() {
           setAvailable(latest);
           setCheckState('available');
           setReleasesUrl(latest.url || GITHUB_RELEASES_URL);
-          setStatus(`RDP Workspace v${latest.version} tersedia di GitHub.`);
+          setStatus(`ShellCrab v${latest.version} tersedia di GitHub.`);
           setOpen(true);
         } else {
           setAvailable(null);
           setCheckState('up_to_date');
           setReleasesUrl(GITHUB_RELEASES_URL);
-          setStatus('RDP Workspace sudah versi terbaru.');
+          setStatus('ShellCrab sudah versi terbaru.');
           if (showResult) setOpen(true);
         }
         return;
@@ -81,7 +81,7 @@ export function UpdateNotice() {
           canInstall: true,
         });
         setCheckState('available');
-        setStatus(`RDP Workspace v${normalizeVersion(result.version)} tersedia.`);
+        setStatus(`ShellCrab v${normalizeVersion(result.version)} tersedia.`);
         setOpen(true);
       } else if (result?.status === 'error' || result?.status === 'auth_error') {
         setAvailable(null);
@@ -91,7 +91,7 @@ export function UpdateNotice() {
       } else {
         setAvailable(null);
         setCheckState('up_to_date');
-        setStatus(result?.message || 'RDP Workspace sudah versi terbaru.');
+        setStatus(result?.message || 'ShellCrab sudah versi terbaru.');
         if (showResult) setOpen(true);
       }
     } catch (error) {
@@ -169,8 +169,8 @@ export function UpdateNotice() {
         }}
         title={
           availableVersion
-            ? `RDP Workspace v${availableVersion} tersedia — klik untuk memperbarui`
-            : `RDP Workspace v${version || '…'} · Klik untuk cek pembaruan`
+            ? `ShellCrab v${availableVersion} tersedia — klik untuk memperbarui`
+            : `ShellCrab v${version || '…'} · Klik untuk cek pembaruan`
         }
         aria-label="Periksa pembaruan aplikasi"
       >
@@ -182,7 +182,7 @@ export function UpdateNotice() {
         <div role="status" className="update-card">
           <div className="update-card-head">
             <div>
-              <strong>RDP Workspace v{version || '…'}</strong>
+              <strong>ShellCrab v{version || '…'}</strong>
               <span className={badgeClass}>{badgeText}</span>
             </div>
             <button
@@ -195,7 +195,7 @@ export function UpdateNotice() {
             </button>
           </div>
 
-          <p className="update-status">{status || `RDP Workspace v${version || '…'}`}</p>
+          <p className="update-status">{status || `ShellCrab v${version || '…'}`}</p>
 
           {available?.body && (
             <div className="update-notes">

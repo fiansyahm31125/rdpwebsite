@@ -6,6 +6,7 @@ import './style.css';
 import { UpdateNotice } from './UpdateNotice';
 import { WebModeControl } from './WebModeControl';
 import { ZoomControl } from './ZoomControl';
+import { ShellCrabLogo } from './ShellCrabLogo';
 import { SshTerminalSession } from './SshTerminalSession';
 import { FileManagerSession } from './FileManagerSession';
 import { PROTOCOLS, defaultPortForProtocol, destination, formatBytes, isFileProtocol, protocolBadge, protocolOf } from './protocols';
@@ -2611,7 +2612,7 @@ function App() {
 
   return <div className={'layout' + (sidebarHidden || effectiveFocus ? ' sidebar-hidden' : '') + (effectiveFocus ? ' focus-mode' : '')}>
     <header className="header" hidden={effectiveFocus}>
-      <div className="brand"><span className="logo"><Monitor size={21} aria-hidden="true"/></span><span>RDP Workspace</span></div>
+      <div className="brand"><span className="logo"><ShellCrabLogo size={24}/></span><span>ShellCrab</span></div>
       <div className="header-actions">
         <WebModeControl/>
         <UpdateNotice/>
@@ -2658,8 +2659,8 @@ function App() {
         </div>)}
       </nav>
       {selected === null && <div className="welcome">
-        <div className="welcome-icon"><Monitor size={40} strokeWidth={1.4}/><span/></div>
-        <h1>Remote Workspace</h1>
+        <div className="welcome-icon"><ShellCrabLogo size={54}/><span/></div>
+        <h1>ShellCrab</h1>
         <p>{profiles.length ? 'Pilih koneksi di sidebar untuk membuka desktop, terminal SSH, atau file manager.' : 'Tambahkan koneksi RDP, VNC, SSH Terminal, SFTP, FTP, WebDAV, atau Amazon S3.'}</p>
         <button className="primary" onClick={() => setDialog({ type: 'profile' })}><Plus size={17}/> Koneksi baru</button>
       </div>}

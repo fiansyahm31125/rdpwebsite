@@ -1,4 +1,4 @@
-name: Build RDP Workspace for Windows, macOS, Linux, and Android
+name: Build ShellCrab for Windows, macOS, Linux, and Android
 
 on:
   workflow_dispatch:
@@ -124,7 +124,7 @@ jobs:
             fi
             echo "::warning::Tauri build failed on attempt ${attempt}/${max_attempts}; cleaning mounted DMG volumes and retrying..."
             shopt -s nullglob
-            for vol in /Volumes/"RDP Workspace"*; do
+            for vol in /Volumes/"ShellCrab"* /Volumes/"RDP Workspace"*; do
               hdiutil detach -force "$vol" || true
             done
             for dmg in src-tauri/target/release/bundle/dmg/*.dmg; do
@@ -207,7 +207,9 @@ jobs:
           echo "ANDROID_BUILD_TOOLS=$build_tools" >> "$GITHUB_ENV"
       - run: npm ci
       - name: Initialize Tauri Android project
-        run: npm run tauri -- android init --ci --skip-targets-install
+        run: |
+          npm run tauri -- android init --ci --skip-targets-install
+          npm run tauri -- icon src-tauri/icons/icon.png
       - name: Allow loopback cleartext gateway on Android
         run: |
           mkdir -p src-tauri/gen/android/app/src/main/res/xml
@@ -274,7 +276,7 @@ jobs:
               -alias "$key_alias" \
               -keyalg RSA -keysize 2048 -validity 10000 \
               -storepass "$ks_pass" -keypass "$key_pass" \
-              -dname "CN=RDP Workspace, O=RDP Workspace, C=ID"
+              -dname "CN=ShellCrab, O=ShellCrab, C=ID"
           fi
 
           "$ANDROID_BUILD_TOOLS/apksigner" sign \
@@ -334,7 +336,7 @@ jobs:
               }
           manifest = {
               "version": version,
-              "notes": f"RDP Workspace v{version}",
+              "notes": f"ShellCrab v{version}",
               "pub_date": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
               "platforms": platforms,
           }
@@ -360,7 +362,7 @@ jobs:
             gh release create "v$VERSION" "${assets[@]}" \
               --repo "$GITHUB_REPOSITORY" \
               --target "$GITHUB_SHA" \
-              --title "RDP Workspace v$VERSION" \
+              --title "ShellCrab v$VERSION" \
               --generate-notes
           fi
       - name: Publish Public GitHub Release (rdpwebsite-releases)
@@ -386,6 +388,6 @@ jobs:
           else
             gh release create "v$VERSION" "${assets[@]}" \
               --repo "$RELEASE_REPO" \
-              --title "RDP Workspace v$VERSION" \
-              --notes "Rilis otomatis RDP Workspace v$VERSION untuk Windows, Linux, macOS, dan Android (APK)."
+              --title "ShellCrab v$VERSION" \
+              --notes "Rilis otomatis ShellCrab v$VERSION untuk Windows, Linux, macOS, dan Android (APK)."
           fi

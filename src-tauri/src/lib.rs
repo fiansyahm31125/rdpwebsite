@@ -861,7 +861,7 @@ mod desktop {
                 });
 
                 WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
-                    .title("RDP Workspace")
+                    .title("ShellCrab")
                     .inner_size(980.0, 620.0)
                     .min_inner_size(480.0, 360.0)
                     .center()
@@ -873,7 +873,7 @@ mod desktop {
                 Ok(())
             })
             .build(tauri::generate_context!())
-            .expect("error while building RDP Workspace");
+            .expect("error while building ShellCrab");
 
         app.run(|app_handle, event| {
             if let RunEvent::Exit = event {
@@ -1028,7 +1028,7 @@ fn run_mobile() {
             Ok(())
         })
         .build(tauri::generate_context!())
-        .expect("error while building RDP Workspace mobile");
+        .expect("error while building ShellCrab mobile");
 
     app.run(|_, _| {});
 }
