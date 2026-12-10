@@ -22,6 +22,15 @@ import {
   sendVncPasteKeys,
 } from './vncClipboard';
 import { APPEARANCE_KEY, COLOR_MODES, STYLES, applyAppearance, getSystemMode, loadAppearance, resolveEffectiveMode, saveAppearance } from './themes';
+import {
+  clampTabDragOffset,
+  computeTabDropIndex,
+  computeTabTranslateX,
+  nextSelectedAfterClose,
+  orderSessions,
+  reconcileTabOrder,
+  reorderTabIds,
+} from './tabOrder';
 
 const storageKey = 'rdpworkspace.profiles.v1';
 const profilesMigratedKey = 'rdpworkspace.profiles.migrated.v1';
@@ -2402,6 +2411,8 @@ function ConnectForm({ profile, start, close }) {
 function App() {
   const [profiles, setProfiles] = useState(readProfiles);
   const [sessions, setSessions] = useState([]);
+  const [tabOrder, setTabOrder] = useState([]);
+  const [tabDrag, setTabDrag] = useState(null);
   const [statuses, setStatuses] = useState({});
   const [selected, setSelected] = useState(null);
   const [query, setQuery] = useState('');
@@ -2411,6 +2422,15 @@ function App() {
   const [focusMode, setFocusMode] = useState(false);
   const [appearance, setAppearance] = useState(loadAppearance);
   const saveRevisionRef = useRef(0);
+  const sessionsRef = useRef(sessions);
+  sessionsRef.current = sessions;
+  const tabsNavRef = useRef(null);
+  const tabElsRef = useRef(new Map());
+  const dragSessionRef = useRef(null);
+  const suppressTabClickRef = useRef(false);
+  const suppressClickTimerRef = useRef(null);
+  const orderedIds = reconcileTabOrder(tabOrder, sessions);
+  const orderedSessions = orderSessions(sessions, orderedIds);
   const update = React.useCallback((id, status) => setStatuses(previous => ({ ...previous, [id]: status })), []);
   const filtered = profiles.filter(profile => [
     profile.name,
@@ -2602,6 +2622,15 @@ function App() {
     });
   }, []);
 
+  useEffect(() => () => {
+    dragSessionRef.current?.cancel();
+    clearTimeout(suppressClickTimerRef.current);
+  }, []);
+
+  useEffect(() => {
+    dragSessionRef.current?.cancel();
+  }, [sessions]);
+
   function start(profile, { password = '', sshPassword = '', privateKey = '', sessionToken = '', remember = false } = {}) {
     let activeProfile = profile;
     const isS3 = protocolOf(profile) === 's3';
@@ -2621,19 +2650,214 @@ function App() {
     }
     const id = crypto.randomUUID();
     setSessions(previous => [...previous, { id, profile: activeProfile, password, sshPassword, privateKey, sessionToken }]);
+    setTabOrder(previous => [...reconcileTabOrder(previous, sessionsRef.current), id]);
     setSelected(id);
     setDialog(null);
   }
 
   function closeSession(id) {
+    const visualIds = reconcileTabOrder(tabOrder, sessions);
     const remaining = sessions.filter(session => session.id !== id);
     setSessions(remaining);
+    setTabOrder(previous => previous.filter(tabId => tabId !== id));
     setStatuses(previous => { const next = { ...previous }; delete next[id]; return next; });
     if (selected === id) {
-      const nextSelected = remaining.at(-1)?.id ?? null;
+      const nextSelected = nextSelectedAfterClose(visualIds, id, selected);
       setSelected(nextSelected);
       if (nextSelected === null) setFocusMode(false);
     }
+  }
+
+  function handleTabKeyDown(event, index) {
+    if (!event.altKey || orderedSessions.length < 2) return;
+    if (event.key === 'ArrowLeft' && index > 0) {
+      event.preventDefault();
+      setTabOrder(previous => reorderTabIds(reconcileTabOrder(previous, sessionsRef.current), index, index - 1));
+    } else if (event.key === 'ArrowRight' && index < orderedSessions.length - 1) {
+      event.preventDefault();
+      setTabOrder(previous => reorderTabIds(reconcileTabOrder(previous, sessionsRef.current), index, index + 1));
+    }
+  }
+
+  function handleTabPointerDown(event, id, fromIndex) {
+    const isTouch = event.pointerType === 'touch';
+    if (!isTouch && event.button !== 0) return;
+    if (event.target.closest('.tab-close')) return;
+    if (orderedSessions.length < 2) return;
+
+    dragSessionRef.current?.cancel();
+
+    const pointerId = event.pointerId;
+    const tabEl = event.currentTarget;
+    const snapshotIds = orderedIds.slice();
+    let startClientX = event.clientX;
+    const startClientY = event.clientY;
+    let lastClientX = event.clientX;
+    let startScrollLeft = 0;
+    let rects = null;
+    let active = false;
+    let done = false;
+    let latestTargetIndex = fromIndex;
+    let longPressTimer = null;
+    let autoScrollRaf = 0;
+
+    const updateDragPosition = (clientX) => {
+      if (!active || !rects || done) return;
+      lastClientX = clientX;
+      const tabsEl = tabsNavRef.current;
+      const scrollDelta = tabsEl ? (tabsEl.scrollLeft - startScrollLeft) : 0;
+      const rawDx = (clientX - startClientX) + scrollDelta;
+      const dx = clampTabDragOffset(rects, fromIndex, rawDx);
+      const targetIndex = computeTabDropIndex(rects, fromIndex, dx);
+      latestTargetIndex = targetIndex;
+      setTabDrag({ id, fromIndex, targetIndex, dx, width: rects[fromIndex].width });
+    };
+
+    const tickAutoScroll = () => {
+      if (!active || done) return;
+      const tabsEl = tabsNavRef.current;
+      if (tabsEl && tabsEl.scrollWidth > tabsEl.clientWidth) {
+        const containerRect = tabsEl.getBoundingClientRect();
+        const edge = 36;
+        let delta = 0;
+        if (lastClientX < containerRect.left + edge) {
+          delta = -Math.ceil(((containerRect.left + edge - lastClientX) / edge) * 10);
+        } else if (lastClientX > containerRect.right - edge) {
+          delta = Math.ceil(((lastClientX - (containerRect.right - edge)) / edge) * 10);
+        }
+        if (delta !== 0) {
+          const before = tabsEl.scrollLeft;
+          tabsEl.scrollLeft += delta;
+          if (tabsEl.scrollLeft !== before) {
+            updateDragPosition(lastClientX);
+          }
+        }
+      }
+      autoScrollRaf = requestAnimationFrame(tickAutoScroll);
+    };
+
+    const finish = (commit) => {
+      if (done) return;
+      done = true;
+      if (dragSessionRef.current === controller) {
+        dragSessionRef.current = null;
+      }
+      clearTimeout(longPressTimer);
+      cancelAnimationFrame(autoScrollRaf);
+      window.removeEventListener('pointermove', onPointerMove);
+      window.removeEventListener('pointerup', onPointerUp);
+      window.removeEventListener('pointercancel', onPointerCancel);
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('blur', onBlur);
+      try {
+        if (tabEl.hasPointerCapture?.(pointerId)) {
+          tabEl.releasePointerCapture(pointerId);
+        }
+      } catch {}
+
+      if (active) {
+        suppressTabClickRef.current = true;
+        clearTimeout(suppressClickTimerRef.current);
+        suppressClickTimerRef.current = setTimeout(() => {
+          suppressTabClickRef.current = false;
+        }, 0);
+        setTabDrag(null);
+        if (commit && latestTargetIndex !== fromIndex) {
+          setTabOrder((previous) => {
+            const reconciled = reconcileTabOrder(previous, sessionsRef.current);
+            const currentFrom = reconciled.indexOf(id);
+            return currentFrom === -1 ? reconciled : reorderTabIds(reconciled, currentFrom, latestTargetIndex);
+          });
+        }
+      }
+    };
+
+    const activateDrag = (currentClientX) => {
+      if (active || done) return;
+      const tabsEl = tabsNavRef.current;
+      if (!tabsEl) {
+        finish(false);
+        return;
+      }
+      const containerRect = tabsEl.getBoundingClientRect();
+      const scrollLeft = tabsEl.scrollLeft;
+      const measured = snapshotIds.map((tabId) => {
+        const el = tabElsRef.current.get(tabId);
+        if (!el) return null;
+        const r = el.getBoundingClientRect();
+        const left = r.left - containerRect.left + scrollLeft;
+        return { id: tabId, left, right: left + r.width, width: r.width, center: left + r.width / 2 };
+      });
+      if (measured.some(item => !item) || !measured[fromIndex]) {
+        finish(false);
+        return;
+      }
+
+      active = true;
+      rects = measured;
+      startScrollLeft = scrollLeft;
+      if (isTouch) startClientX = currentClientX;
+      try {
+        tabEl.setPointerCapture?.(pointerId);
+      } catch {}
+      try {
+        window.getSelection?.()?.removeAllRanges?.();
+      } catch {}
+      updateDragPosition(currentClientX);
+      autoScrollRaf = requestAnimationFrame(tickAutoScroll);
+    };
+
+    const onPointerMove = (moveEvent) => {
+      if (moveEvent.pointerId !== pointerId) return;
+      lastClientX = moveEvent.clientX;
+      if (!active) {
+        const movedX = Math.abs(moveEvent.clientX - startClientX);
+        const movedY = Math.abs(moveEvent.clientY - startClientY);
+        if (isTouch) {
+          if (movedX > 8 || movedY > 8) finish(false);
+          return;
+        }
+        if (movedX >= 6) {
+          if (moveEvent.cancelable) moveEvent.preventDefault();
+          activateDrag(moveEvent.clientX);
+          return;
+        }
+        return;
+      }
+      if (moveEvent.cancelable) moveEvent.preventDefault();
+      updateDragPosition(moveEvent.clientX);
+    };
+
+    const onPointerUp = (upEvent) => {
+      if (upEvent.pointerId !== pointerId) return;
+      finish(true);
+    };
+
+    const onPointerCancel = (cancelEvent) => {
+      if (cancelEvent.pointerId !== pointerId) return;
+      finish(false);
+    };
+
+    const onKeyDown = (keyEvent) => {
+      if (keyEvent.key === 'Escape') finish(false);
+    };
+
+    const onBlur = () => {
+      finish(false);
+    };
+
+    const controller = { cancel: () => finish(false) };
+    dragSessionRef.current = controller;
+
+    if (isTouch) {
+      longPressTimer = setTimeout(() => activateDrag(lastClientX), 220);
+    }
+
+    window.addEventListener('pointermove', onPointerMove, { passive: false });
+    window.addEventListener('pointerup', onPointerUp);
+    window.addEventListener('pointercancel', onPointerCancel);
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('blur', onBlur);
   }
 
   const effectiveFocus = focusMode && selected !== null;
@@ -2679,12 +2903,57 @@ function App() {
       <div className="side-foot"><Cable size={15}/> RDP · VNC · SSH · File</div>
     </aside>
     <main className="workspace">
-      <nav className="tabs" aria-label="Sesi remote" hidden={effectiveFocus}>
-        <button className={selected === null ? 'active' : ''} onClick={() => { setSelected(null); setFocusMode(false); }}><Laptop size={16}/> Workspace</button>
-        {sessions.map(({ id, profile }) => <div className={'tab ' + (selected === id ? 'active' : '')} key={id}>
-          <button onClick={() => setSelected(id)}><i className={statuses[id] === 'Terhubung' ? 'online' : ''}/>{profile.name}</button>
-          <button className="tab-close" aria-label={'Tutup sesi ' + profile.name} onClick={() => closeSession(id)}><X size={15}/></button>
-        </div>)}
+      <nav
+        ref={tabsNavRef}
+        className={'tabs' + (tabDrag ? ' dragging-tabs' : '')}
+        aria-label="Sesi remote"
+        hidden={effectiveFocus}
+        onClickCapture={(event) => {
+          if (suppressTabClickRef.current) {
+            suppressTabClickRef.current = false;
+            event.preventDefault();
+            event.stopPropagation();
+          }
+        }}
+      >
+        <button type="button" className={selected === null ? 'active' : ''} onClick={() => { setSelected(null); setFocusMode(false); }}><Laptop size={16}/> Workspace</button>
+        {orderedSessions.map(({ id, profile }, index) => {
+          const isDragging = tabDrag?.id === id;
+          const translateX = computeTabTranslateX(index, tabDrag);
+          const tabStyle = translateX !== 0 ? { transform: `translate3d(${translateX}px, 0, 0)` } : undefined;
+          const canReorder = orderedSessions.length > 1;
+          return <div
+            className={'tab' + (selected === id ? ' active' : '') + (canReorder ? ' reorderable' : '') + (isDragging ? ' dragging' : '')}
+            key={id}
+            ref={(el) => {
+              if (el) tabElsRef.current.set(id, el);
+              else tabElsRef.current.delete(id);
+            }}
+            style={tabStyle}
+            draggable={false}
+            onDragStart={(event) => event.preventDefault()}
+            onPointerDown={(event) => handleTabPointerDown(event, id, index)}
+          >
+            <button
+              type="button"
+              draggable={false}
+              title={canReorder ? `${profile.name} — geser untuk mengatur urutan tab` : profile.name}
+              onClick={() => setSelected(id)}
+              onKeyDown={(event) => handleTabKeyDown(event, index)}
+            >
+              <i className={statuses[id] === 'Terhubung' ? 'online' : ''}/>{profile.name}
+            </button>
+            <button
+              type="button"
+              draggable={false}
+              className="tab-close"
+              aria-label={'Tutup sesi ' + profile.name}
+              onClick={() => closeSession(id)}
+            >
+              <X size={15}/>
+            </button>
+          </div>;
+        })}
       </nav>
       {selected === null && <div className="welcome">
         <div className="welcome-icon"><ShellCrabLogo size={54}/><span/></div>

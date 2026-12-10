@@ -452,7 +452,7 @@ button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px s
 .side-foot { display: flex; align-items: center; gap: 7px; margin-top: auto; padding: 13px 6px; border-top: 1px solid var(--ui-border); }
 
 .workspace { min-width: 0; min-height: 0; display: flex; flex-direction: column; }
-.tabs { flex: none; display: flex; overflow: auto; background: var(--ui-surface); border-bottom: 1px solid var(--ui-border); min-height: 46px; }
+.tabs { flex: none; display: flex; overflow-x: auto; overflow-y: hidden; background: var(--ui-surface); border-bottom: 1px solid var(--ui-border); min-height: 46px; }
 .tabs button { border: 0; border-radius: 0; white-space: nowrap; background: transparent; color: var(--ui-secondary); }
 .tabs button:hover:not(:disabled) { background: var(--ui-hover); color: var(--ui-ink); }
 .tabs > button, .tab { border-right: 1px solid var(--ui-border); position: relative; }
@@ -460,6 +460,23 @@ button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px s
 .tab { display: flex; flex: none; }
 .tab button:first-child { max-width: 220px; overflow: hidden; }
 .tab .tab-close { padding: 0 8px; }
+.tab.reorderable button:first-child { cursor: grab; }
+.tabs.dragging-tabs { user-select: none; -webkit-user-select: none; cursor: grabbing; }
+.tabs.dragging-tabs button { cursor: grabbing; }
+.tabs.dragging-tabs .tab:not(.dragging) { transition: transform 150ms cubic-bezier(.2, .8, .2, 1); will-change: transform; }
+.tab.dragging {
+  z-index: 10;
+  background: var(--ui-elevated);
+  color: var(--ui-ink);
+  box-shadow: inset 1px 0 0 var(--ui-border-strong), inset -1px 0 0 var(--ui-border-strong), inset 0 -2px 0 var(--ui-accent), 0 4px 16px #0005;
+  touch-action: none;
+  will-change: transform;
+}
+.tab.dragging.active { background: var(--ui-canvas); }
+.tab.dragging button:hover:not(:disabled) { background: transparent; }
+@media (prefers-reduced-motion: reduce) {
+  .tabs.dragging-tabs .tab:not(.dragging) { transition: none; }
+}
 
 .welcome, .session-message { flex: 1; min-height: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; padding: 24px; }
 .welcome-icon { width: 83px; height: 83px; border-radius: 24px; background: var(--ui-logo-bg); border: 1px solid var(--ui-border-strong); display: grid; place-items: center; color: var(--ui-logo-ink); position: relative; }
