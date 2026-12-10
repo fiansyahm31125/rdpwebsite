@@ -73,6 +73,8 @@ pub struct WorkspaceData {
     pub profiles: Vec<serde_json::Value>,
     #[serde(default)]
     pub appearance: Option<serde_json::Value>,
+    #[serde(default)]
+    pub web_mode: bool,
 }
 
 pub fn default_data_dir() -> PathBuf {
@@ -158,6 +160,16 @@ impl WorkspaceStore {
     pub async fn set_appearance(&self, appearance: Option<serde_json::Value>) -> Result<()> {
         let mut guard = self.data.lock().await;
         guard.appearance = appearance;
+        write_workspace_file(&self.path, &guard)
+    }
+
+    pub async fn web_mode(&self) -> bool {
+        self.data.lock().await.web_mode
+    }
+
+    pub async fn set_web_mode(&self, enabled: bool) -> Result<()> {
+        let mut guard = self.data.lock().await;
+        guard.web_mode = enabled;
         write_workspace_file(&self.path, &guard)
     }
 }
@@ -4602,6 +4614,8 @@ mod tests {
             .set_appearance(Some(serde_json::json!({ "mode": "dark", "style": "terminal" })))
             .await
             .unwrap();
+        assert!(!store.web_mode().await);
+        store.set_web_mode(true).await.unwrap();
 
         let reopened = WorkspaceStore::open(file.clone());
         assert_eq!(reopened.profiles().await, profiles);
@@ -4609,6 +4623,7 @@ mod tests {
             reopened.appearance().await,
             Some(serde_json::json!({ "mode": "dark", "style": "terminal" }))
         );
+        assert!(reopened.web_mode().await);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

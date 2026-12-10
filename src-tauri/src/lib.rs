@@ -663,6 +663,25 @@ mod desktop {
         Ok(state.status().await)
     }
 
+    fn parse_bool_flag(raw: &str) -> Option<bool> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => Some(true),
+            "0" | "false" | "no" | "off" => Some(false),
+            _ => None,
+        }
+    }
+
+    fn should_autostart_web_mode(
+        persisted: bool,
+        env_override: Option<&str>,
+        has_cli_flag: bool,
+    ) -> bool {
+        if let Some(value) = env_override.and_then(parse_bool_flag) {
+            return value;
+        }
+        has_cli_flag || persisted
+    }
+
     #[tauri::command]
     pub(crate) async fn set_web_mode(
         app: AppHandle,
@@ -670,9 +689,13 @@ mod desktop {
         enabled: bool,
     ) -> Result<WebModeStatus, String> {
         if enabled {
-            state.start(&app).await
+            let status = state.start(&app).await?;
+            let _ = state.store.set_web_mode(true).await;
+            Ok(status)
         } else {
-            Ok(state.stop().await)
+            let status = state.stop().await;
+            let _ = state.store.set_web_mode(false).await;
+            Ok(status)
         }
     }
 
@@ -860,6 +883,23 @@ mod desktop {
                     }
                 });
 
+                let persisted_web_mode = tauri::async_runtime::block_on(shared_store.web_mode());
+                let env_web_mode = std::env::var("SHELLCRAB_WEB_MODE")
+                    .ok()
+                    .or_else(|| std::env::var("RDPWEBSITE_WEB_MODE").ok());
+                let has_web_flag = std::env::args().any(|arg| arg == "--web-mode");
+                if should_autostart_web_mode(
+                    persisted_web_mode,
+                    env_web_mode.as_deref(),
+                    has_web_flag,
+                ) {
+                    let manager = app.state::<WebModeManager>();
+                    if let Err(error) = tauri::async_runtime::block_on(manager.start(app.handle()))
+                    {
+                        eprintln!("Gagal mengaktifkan Web Mode otomatis: {error}");
+                    }
+                }
+
                 WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
                     .title("ShellCrab")
                     .inner_size(980.0, 620.0)
@@ -889,8 +929,20 @@ mod desktop {
 
         use super::{
             GithubAsset, bind_loopback_listeners, resolve_mime_type,
-            rewrite_manifest_urls_for_github_api, sanitize_asset_path,
+            rewrite_manifest_urls_for_github_api, sanitize_asset_path, should_autostart_web_mode,
         };
+
+        #[test]
+        fn autostart_web_mode_respects_env_cli_and_persisted_state() {
+            assert!(!should_autostart_web_mode(false, None, false));
+            assert!(should_autostart_web_mode(true, None, false));
+            assert!(should_autostart_web_mode(false, None, true));
+            assert!(should_autostart_web_mode(false, Some("1"), false));
+            assert!(should_autostart_web_mode(false, Some("true"), false));
+            assert!(!should_autostart_web_mode(true, Some("0"), true));
+            assert!(!should_autostart_web_mode(true, Some("false"), true));
+            assert!(should_autostart_web_mode(true, Some("invalid"), false));
+        }
 
         #[test]
         fn loopback_binding_uses_only_loopback_and_falls_back_when_busy() {
