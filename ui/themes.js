@@ -26,6 +26,7 @@ export function resolveAppearance(saved) {
   return {
     mode: mode?.value ?? style?.defaultMode ?? 'dark',
     style: style?.value ?? 'minimalism',
+    liteMode: Boolean(saved?.liteMode),
   };
 }
 
@@ -59,6 +60,7 @@ export function applyAppearance(appearance) {
   const root = document.documentElement;
   root.dataset.mode = effective;
   root.dataset.style = resolved.style;
+  root.dataset.lite = resolved.liteMode ? 'true' : 'false';
   const meta = document.querySelector('meta[name="color-scheme"]');
   if (meta) {
     meta.setAttribute('content', resolved.mode === 'system' ? 'light dark' : resolved.mode);

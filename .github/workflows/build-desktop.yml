@@ -167,8 +167,20 @@ jobs:
   build-android:
     needs: version
     if: needs.version.outputs.should_release == 'true'
-    name: rdp-workspace-android-arm64
+    name: ${{ matrix.artifact }} (${{ matrix.label }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: arm64-v8a
+            artifact: rdp-workspace-android-arm64
+            rust_target: aarch64-linux-android
+            tauri_target: aarch64
+          - label: armeabi-v7a (32-bit)
+            artifact: rdp-workspace-android-armv7
+            rust_target: armv7-linux-androideabi
+            tauri_target: armv7
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -183,7 +195,7 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal
           rustup default stable
-          rustup target add aarch64-linux-android
+          rustup target add ${{ matrix.rust_target }}
       - name: Configure Android SDK and NDK
         run: |
           sdk_root="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
@@ -238,7 +250,7 @@ jobs:
           PY
           grep -q 'networkSecurityConfig' src-tauri/gen/android/app/src/main/AndroidManifest.xml
       - name: Build Android APK
-        run: npm run tauri -- android build --apk --target aarch64 --ci
+        run: npm run tauri -- android build --apk --target ${{ matrix.tauri_target }} --ci
       - name: Align, sign, and stage APK
         env:
           VERSION: ${{ needs.version.outputs.number }}
@@ -258,7 +270,7 @@ jobs:
           echo "Found APK: $apk_path"
           mkdir -p staged
           aligned="staged/aligned.apk"
-          out_apk="staged/rdp-workspace-android-arm64-$VERSION.apk"
+          out_apk="staged/${{ matrix.artifact }}-$VERSION.apk"
           "$ANDROID_BUILD_TOOLS/zipalign" -p -f 4 "$apk_path" "$aligned"
 
           ks_path="release-android.keystore"
@@ -290,8 +302,8 @@ jobs:
           "$ANDROID_BUILD_TOOLS/apksigner" verify "$out_apk"
       - uses: actions/upload-artifact@v4
         with:
-          name: rdp-workspace-android-arm64
-          path: staged/rdp-workspace-android-arm64-*.apk
+          name: ${{ matrix.artifact }}
+          path: staged/${{ matrix.artifact }}-*.apk
           if-no-files-found: error
 
   release:
@@ -352,6 +364,7 @@ jobs:
             "version/$VERSION/rdp-workspace-macos-arm64-$VERSION.dmg"
             "version/$VERSION/rdp-workspace-macos-x64-$VERSION.dmg"
             "version/$VERSION/rdp-workspace-android-arm64-$VERSION.apk"
+            "version/$VERSION/rdp-workspace-android-armv7-$VERSION.apk"
             version/$VERSION/update-*
             latest.json
             "rdp-workspace-$VERSION.zip"
@@ -379,6 +392,7 @@ jobs:
             "version/$VERSION/rdp-workspace-macos-arm64-$VERSION.dmg"
             "version/$VERSION/rdp-workspace-macos-x64-$VERSION.dmg"
             "version/$VERSION/rdp-workspace-android-arm64-$VERSION.apk"
+            "version/$VERSION/rdp-workspace-android-armv7-$VERSION.apk"
             version/$VERSION/update-*
             latest.json
             "rdp-workspace-$VERSION.zip"
@@ -389,5 +403,5 @@ jobs:
             gh release create "v$VERSION" "${assets[@]}" \
               --repo "$RELEASE_REPO" \
               --title "ShellCrab v$VERSION" \
-              --notes "Rilis otomatis ShellCrab v$VERSION untuk Windows, Linux, macOS, dan Android (APK)."
+              --notes "Rilis otomatis ShellCrab v$VERSION untuk Windows, Linux, macOS, dan Android APK (arm64 & armv7 32-bit)."
           fi

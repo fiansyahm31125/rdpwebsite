@@ -72,12 +72,14 @@ function readTerminalTheme() {
   };
 }
 
-export function SshTerminalSession({ session, visible, update, focusMode, onToggleFocus }) {
+export function SshTerminalSession({ session, visible, update, focusMode, onToggleFocus, liteMode = false }) {
   const wrapRef = useRef(null);
   const hostRef = useRef(null);
   const termRef = useRef(null);
   const fitRef = useRef(null);
   const wsRef = useRef(null);
+  const liteModeRef = useRef(liteMode);
+  liteModeRef.current = liteMode;
   const [status, setStatus] = useState('Menghubungkan');
   const [detail, setDetail] = useState('');
   const [fontSize, setFontSize] = useState(() => Number(session.profile.terminalFontSize) || 14);
@@ -152,10 +154,10 @@ export function SshTerminalSession({ session, visible, update, focusMode, onTogg
     };
 
     const term = new Terminal({
-      cursorBlink: true,
+      cursorBlink: !liteModeRef.current,
       fontFamily: 'var(--font-mono)',
       fontSize,
-      scrollback: 5000,
+      scrollback: liteModeRef.current ? 1000 : 5000,
       theme: readTerminalTheme(),
       allowProposedApi: false,
     });
@@ -335,6 +337,13 @@ export function SshTerminalSession({ session, visible, update, focusMode, onTogg
       });
     }
   }, [fontSize, visible]);
+
+  useEffect(() => {
+    const term = termRef.current;
+    if (!term) return;
+    term.options.cursorBlink = !liteMode;
+    term.options.scrollback = liteMode ? 1000 : 5000;
+  }, [liteMode]);
 
   useEffect(() => {
     if (!visible || !hostRef.current || !fitRef.current || !termRef.current) return;

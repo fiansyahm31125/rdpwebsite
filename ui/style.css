@@ -594,6 +594,17 @@ footer { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; ma
 .appearance-choice:has(input:checked) { border-color: var(--ui-accent); background: color-mix(in srgb, var(--ui-accent) 10%, var(--ui-canvas)); }
 .appearance-choice-foot { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 12px; font-weight: 600; color: var(--ui-ink); }
 .appearance-choice-foot input { width: auto; margin: 0; flex: none; }
+.appearance-toggle { padding: 8px 10px; border: 1px solid var(--ui-border); border-radius: 9px; background: var(--ui-canvas); font-size: 13px; font-weight: 600; color: var(--ui-ink); }
+.appearance-hint { margin: 0; font-size: 12px; line-height: 1.45; color: var(--ui-muted); }
+
+html[data-lite="true"] *,
+html[data-lite="true"] *::before,
+html[data-lite="true"] *::after {
+  animation: none !important;
+  transition: none !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
 
 .theme-preview { display: grid; grid-template-columns: 1fr 2.4fr; gap: 2px; height: 42px; padding: 7px 4px 4px; background: var(--ui-panel-finish, none) var(--ui-canvas); border-top: 1px solid var(--ui-accent); border-image: var(--ui-toolbar-edge, none) 1; border-radius: var(--ui-control-radius, 4px); overflow: hidden; }
 .theme-preview-sidebar, .theme-preview-editor { background: var(--ui-surface); border: 1px solid var(--ui-border); }

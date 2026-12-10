@@ -9,6 +9,8 @@ export const VNC_RESOLUTIONS = [
   { value: '1600x900', label: '1600 × 900 (HD+)' },
   { value: '1366x768', label: '1366 × 768' },
   { value: '1280x720', label: '1280 × 720 (HD)' },
+  { value: '1024x768', label: '1024 × 768 (Ringan)' },
+  { value: '800x600', label: '800 × 600 (Hemat)' },
   { value: '2560x1440', label: '2560 × 1440 (2K)' },
   { value: 'server', label: 'Bawaan server' },
 ];
@@ -21,6 +23,8 @@ export const RDP_RESOLUTIONS = [
   { value: '1600x900', label: '1600 × 900 (HD+)' },
   { value: '1366x768', label: '1366 × 768' },
   { value: '1280x720', label: '1280 × 720 (HD)' },
+  { value: '1024x768', label: '1024 × 768 (Ringan)' },
+  { value: '800x600', label: '800 × 600 (Hemat)' },
   { value: '2560x1440', label: '2560 × 1440 (2K QHD)' },
   { value: '3840x2160', label: '3840 × 2160 (4K UHD)' },
 ];
@@ -47,7 +51,7 @@ function clampEvenDesktopSize(rawW, rawH, maxW = 3840, maxH = 2160) {
   };
 }
 
-export function computeRdpTargetResolution(resolution, viewportWidth, viewportHeight, dpr = 1) {
+export function computeRdpTargetResolution(resolution, viewportWidth, viewportHeight, dpr = 1, liteMode = false) {
   const mode = String(resolution || 'auto').trim();
   if (mode !== 'auto' && mode !== 'auto-fhd' && mode !== 'exact') {
     const [rawW, rawH] = mode.split('x').map(Number);
@@ -64,13 +68,25 @@ export function computeRdpTargetResolution(resolution, viewportWidth, viewportHe
   const rawCssH = Number(viewportHeight);
   const cssW = Number.isFinite(rawCssW) && rawCssW >= 200 ? rawCssW : 1280;
   const cssH = Number.isFinite(rawCssH) && rawCssH >= 200 ? rawCssH : 720;
-  const safeDpr = Math.max(1, Math.min(3, Number(dpr) || 1));
+  const safeDpr = liteMode ? 1 : Math.max(1, Math.min(3, Number(dpr) || 1));
 
   if (mode === 'exact') {
     return {
       width: Math.max(320, Math.min(8192, Math.round(cssW * safeDpr) & ~1)),
       height: Math.max(240, Math.min(8192, Math.round(cssH * safeDpr) & ~1)),
       scaleFactor: nearestRdpScalePercent(safeDpr),
+    };
+  }
+
+  if (liteMode) {
+    const maxLiteW = cssW < 650 ? 800 : 1024;
+    const maxLiteH = cssW < 650 ? 600 : 768;
+    const scaleUp = Math.max(1, 640 / cssW, 480 / cssH);
+    const size = clampEvenDesktopSize(cssW * scaleUp, cssH * scaleUp, maxLiteW, maxLiteH);
+    return {
+      width: size.width,
+      height: size.height,
+      scaleFactor: 100,
     };
   }
 
@@ -108,7 +124,7 @@ export function stepZoom(current, direction) {
   return ZOOM_LEVELS[nextIndex];
 }
 
-export function computeVncTargetResolution(resolution, viewportWidth, viewportHeight) {
+export function computeVncTargetResolution(resolution, viewportWidth, viewportHeight, liteMode = false) {
   const mode = String(resolution || 'auto').trim();
   if (mode === 'server') return null;
 
@@ -121,6 +137,12 @@ export function computeVncTargetResolution(resolution, viewportWidth, viewportHe
 
   const vpW = Math.max(320, Number(viewportWidth) || 1280);
   const vpH = Math.max(240, Number(viewportHeight) || 720);
+  if (liteMode) {
+    const maxLiteW = vpW < 650 ? 800 : 1024;
+    const maxLiteH = vpW < 650 ? 600 : 768;
+    const scaleUp = Math.max(1, 640 / vpW, 480 / vpH);
+    return clampEvenDesktopSize(vpW * scaleUp, vpH * scaleUp, maxLiteW, maxLiteH);
+  }
   const minW = 1280;
   const minH = 720;
   const scaleUp = Math.max(1, minW / vpW, minH / vpH);

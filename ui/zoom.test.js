@@ -1,6 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { computeRdpTargetResolution, computeZoomedSize } from './zoom.js';
+import {
+  RDP_RESOLUTIONS,
+  VNC_RESOLUTIONS,
+  computeRdpTargetResolution,
+  computeVncTargetResolution,
+  computeZoomedSize,
+} from './zoom.js';
 
 test('Auto Penuh (HD) scales up small boxes proportionally without letterboxing', () => {
   const result = computeRdpTargetResolution('auto', 565, 455, 1);
@@ -57,4 +63,41 @@ test('computeZoomedSize fits 1280x1030 into 565x455 box at 100% zoom with full c
     }),
     { width: 565, height: 455 },
   );
+});
+
+test('RDP and VNC presets expose low-spec resolutions 1024x768 and 800x600', () => {
+  for (const preset of ['1024x768', '800x600']) {
+    assert.ok(RDP_RESOLUTIONS.some(item => item.value === preset), `Missing RDP preset ${preset}`);
+    assert.ok(VNC_RESOLUTIONS.some(item => item.value === preset), `Missing VNC preset ${preset}`);
+  }
+});
+
+test('liteMode caps RDP desktop resolution and disables HiDPI scaling on wide screens', () => {
+  const result = computeRdpTargetResolution('auto', 1440, 900, 2, true);
+  assert.equal(result.scaleFactor, 100);
+  assert.ok(result.width <= 1024 && result.height <= 768);
+  assert.equal(result.width % 2, 0);
+  assert.equal(result.height % 2, 0);
+  assert.ok(Math.abs(result.width / result.height - 1440 / 900) < 0.02);
+});
+
+test('liteMode caps RDP desktop resolution to 800x600 bounds on narrow phones', () => {
+  const result = computeRdpTargetResolution('auto', 390, 700, 3, true);
+  assert.equal(result.scaleFactor, 100);
+  assert.ok(result.width <= 800 && result.height <= 600);
+  assert.equal(result.width % 2, 0);
+  assert.equal(result.height % 2, 0);
+  assert.ok(Math.abs(result.width / result.height - 390 / 700) < 0.02);
+});
+
+test('liteMode caps VNC resolution cleanly for desktop and narrow phones', () => {
+  const wide = computeVncTargetResolution('auto', 1440, 900, true);
+  assert.ok(wide.width <= 1024 && wide.height <= 768);
+  assert.equal(wide.width % 2, 0);
+  assert.equal(wide.height % 2, 0);
+
+  const narrow = computeVncTargetResolution('auto', 390, 700, true);
+  assert.ok(narrow.width <= 800 && narrow.height <= 600);
+  assert.equal(narrow.width % 2, 0);
+  assert.equal(narrow.height % 2, 0);
 });

@@ -148,17 +148,20 @@ async function saveSharedAppearance(next) {
   return response.ok;
 }
 
-function resolveRdpSize(resolution, element) {
+function resolveRdpSize(resolution, element, liteMode = false) {
   const rect = element?.getBoundingClientRect();
   return computeRdpTargetResolution(
     resolution,
     rect?.width,
     rect?.height,
     window.devicePixelRatio || 1,
+    liteMode,
   );
 }
 
-function RdpSession({ session, visible, update, onZoomChange, onRdpResolutionChange, focusMode, onToggleFocus }) {
+function RdpSession({ session, visible, update, onZoomChange, onRdpResolutionChange, focusMode, onToggleFocus, liteMode = false }) {
+  const liteModeRef = useRef(liteMode);
+  liteModeRef.current = liteMode;
   const surfaceWrap = useRef(null);
   const viewportRef = useRef(null);
   const surface = useRef(null);
@@ -190,6 +193,7 @@ function RdpSession({ session, visible, update, onZoomChange, onRdpResolutionCha
   scaleModeRef.current = scaleMode;
   const [zoom, setZoom] = useState(() => normalizeZoom(session.profile.zoom));
   const [activeSize, setActiveSize] = useState(null);
+  const [sessionColorDepth, setSessionColorDepth] = useState(() => (liteMode ? 16 : 32));
   const [status, setStatus] = useState('Menghubungkan');
   const [detail, setDetail] = useState('');
   const [transferBanner, setTransferBanner] = useState(null);
@@ -696,15 +700,19 @@ function RdpSession({ session, visible, update, onZoomChange, onRdpResolutionCha
               fileTransferRef.current = fileTransfer;
             }
 
-            const initial = resolveRdpSize(rdpResolutionRef.current, viewportRef.current || surface.current);
+            const initial = resolveRdpSize(rdpResolutionRef.current, viewportRef.current || surface.current, liteModeRef.current);
+            const depth = liteModeRef.current ? 16 : 32;
             lastSizeRef.current = initial;
-            if (!cancelled) setActiveSize(initial);
+            if (!cancelled) {
+              setActiveSize(initial);
+              setSessionColorDepth(depth);
+            }
             const builder = ui.configBuilder()
               .withDestination(destination(profile)).withProxyAddress(url.href)
               .withAuthToken('local').withUsername(profile.username)
               .withPassword(session.password)
               .withDesktopSize({ width: initial.width, height: initial.height })
-              .withExtension(rdp.colorDepth(32))
+              .withExtension(rdp.colorDepth(depth))
               .withExtension(rdp.displayControl(true));
             if (initial.scaleFactor > 100) {
               builder.withExtension(rdp.desktopScaleFactor(initial.scaleFactor));
@@ -968,7 +976,7 @@ function RdpSession({ session, visible, update, onZoomChange, onRdpResolutionCha
       const vp = viewportRef.current;
       if (!ui || !vp) return;
 
-      const next = resolveRdpSize(rdpResolution, vp);
+      const next = resolveRdpSize(rdpResolution, vp, liteMode);
       const prev = lastSizeRef.current;
       if (!prev || next.width !== prev.width || next.height !== prev.height || next.scaleFactor !== prev.scaleFactor) {
         lastSizeRef.current = next;
@@ -1037,7 +1045,7 @@ function RdpSession({ session, visible, update, onZoomChange, onRdpResolutionCha
       window.removeEventListener('resize', scheduleAll);
       document.removeEventListener('fullscreenchange', scheduleAll);
     };
-  }, [live, visible, rdpResolution, scaleMode, zoom]);
+  }, [live, visible, rdpResolution, scaleMode, zoom, liteMode]);
 
   const handleDragEnter = (event) => {
     if (!live || !fileTransferRef.current) return;
@@ -1101,7 +1109,7 @@ function RdpSession({ session, visible, update, onZoomChange, onRdpResolutionCha
     <div className="session-bar">
       <div>
         <strong>{session.profile.name} <span className="proto-badge rdp">RDP</span></strong>
-        <span>{destination(session.profile)}{activeSize ? ` · ${activeSize.width}×${activeSize.height}${activeSize.scaleFactor > 100 ? ` (${activeSize.scaleFactor}%)` : ''} · 32-bit` : ''}{zoom !== DEFAULT_ZOOM ? ` · Zoom ${zoom}%` : ''}</span>
+        <span>{destination(session.profile)}{activeSize ? ` · ${activeSize.width}×${activeSize.height}${activeSize.scaleFactor > 100 ? ` (${activeSize.scaleFactor}%)` : ''} · ${sessionColorDepth}-bit${liteMode ? ' · Ringan' : ''}` : ''}{zoom !== DEFAULT_ZOOM ? ` · Zoom ${zoom}%` : ''}</span>
       </div>
       <div className="actions">
         <select className="session-select" aria-label="Resolusi RDP" title="Pilih resolusi desktop RDP (berubah langsung tanpa putus koneksi)" disabled={!live} value={rdpResolution} onChange={event => handleResolutionChange(event.target.value)}>
@@ -1177,7 +1185,9 @@ function RdpSession({ session, visible, update, onZoomChange, onRdpResolutionCha
   </section>;
 }
 
-function VncSession({ session, visible, update, onZoomChange, onVncResolutionChange, focusMode, onToggleFocus }) {
+function VncSession({ session, visible, update, onZoomChange, onVncResolutionChange, focusMode, onToggleFocus, liteMode = false }) {
+  const liteModeRef = useRef(liteMode);
+  liteModeRef.current = liteMode;
   const surfaceWrap = useRef(null);
   const viewportRef = useRef(null);
   const surface = useRef(null);
@@ -1521,7 +1531,7 @@ function VncSession({ session, visible, update, onZoomChange, onVncResolutionCha
       if (!rfb || !RFB || !vp || session.profile.viewOnly) return;
       if (!rfb._supportsSetDesktopSize || !rfb._sock) return;
 
-      const target = computeVncTargetResolution(vncResolution, vp.clientWidth, vp.clientHeight);
+      const target = computeVncTargetResolution(vncResolution, vp.clientWidth, vp.clientHeight, liteMode);
       if (!target) return;
       const key = `${target.width}x${target.height}`;
       if (rfb._fbWidth === target.width && rfb._fbHeight === target.height) {
@@ -1617,7 +1627,14 @@ function VncSession({ session, visible, update, onZoomChange, onVncResolutionCha
       mutationObserver.disconnect();
       document.removeEventListener('fullscreenchange', scheduleAll);
     };
-  }, [live, visible, scaleMode, zoom, vncResolution, desktopName, session.profile.viewOnly]);
+  }, [live, visible, scaleMode, zoom, vncResolution, desktopName, session.profile.viewOnly, liteMode]);
+
+  useEffect(() => {
+    const rfb = rfbRef.current;
+    if (!live || !rfb) return;
+    rfb.qualityLevel = liteMode ? 4 : 9;
+    rfb.compressionLevel = liteMode ? 6 : 1;
+  }, [live, liteMode]);
 
   useEffect(() => {
     let cancelled = false;
@@ -1688,8 +1705,8 @@ function VncSession({ session, visible, update, onZoomChange, onVncResolutionCha
         rfbRef.current = rfb;
         rfb.scaleViewport = true;
         rfb.resizeSession = false;
-        rfb.qualityLevel = 9;
-        rfb.compressionLevel = 1;
+        rfb.qualityLevel = liteModeRef.current ? 4 : 9;
+        rfb.compressionLevel = liteModeRef.current ? 6 : 1;
         rfb.viewOnly = Boolean(profile.viewOnly);
         rfb.background = '#0a0d12';
 
@@ -1798,7 +1815,7 @@ function VncSession({ session, visible, update, onZoomChange, onVncResolutionCha
     if (files.length > 0) uploadFilesToVncSsh(files);
   };
 
-  const subtitleText = `${session.profile.useSsh ? `${session.profile.sshUsername}@${session.profile.host}:${session.profile.sshPort || 22} → :${session.profile.port}` : destination(session.profile)}${canvasSize ? ` · ${canvasSize.width}×${canvasSize.height}` : ''}${desktopName ? ' · ' + desktopName : ''}${session.profile.viewOnly ? ' · View-only' : ''}${zoom !== DEFAULT_ZOOM ? ` · Zoom ${zoom}%` : ''}`;
+  const subtitleText = `${session.profile.useSsh ? `${session.profile.sshUsername}@${session.profile.host}:${session.profile.sshPort || 22} → :${session.profile.port}` : destination(session.profile)}${canvasSize ? ` · ${canvasSize.width}×${canvasSize.height}` : ''}${desktopName ? ' · ' + desktopName : ''}${liteMode ? ' · Ringan' : ''}${session.profile.viewOnly ? ' · View-only' : ''}${zoom !== DEFAULT_ZOOM ? ` · Zoom ${zoom}%` : ''}`;
 
   return <section className="session" hidden={!visible}>
     <div className="session-bar">
@@ -1896,18 +1913,18 @@ function ProtocolIcon({ protocol }) {
   }
 }
 
-function RemoteSession({ session, visible, update, onZoomChange, onRdpResolutionChange, onVncResolutionChange, focusMode, onToggleFocus }) {
+function RemoteSession({ session, visible, update, onZoomChange, onRdpResolutionChange, onVncResolutionChange, focusMode, onToggleFocus, liteMode = false }) {
   const proto = protocolOf(session.profile);
   if (proto === 'vnc') {
-    return <VncSession session={session} visible={visible} update={update} onZoomChange={onZoomChange} onVncResolutionChange={onVncResolutionChange} focusMode={focusMode} onToggleFocus={onToggleFocus}/>;
+    return <VncSession session={session} visible={visible} update={update} onZoomChange={onZoomChange} onVncResolutionChange={onVncResolutionChange} focusMode={focusMode} onToggleFocus={onToggleFocus} liteMode={liteMode}/>;
   }
   if (proto === 'ssh') {
-    return <SshTerminalSession session={session} visible={visible} update={update} focusMode={focusMode} onToggleFocus={onToggleFocus}/>;
+    return <SshTerminalSession session={session} visible={visible} update={update} focusMode={focusMode} onToggleFocus={onToggleFocus} liteMode={liteMode}/>;
   }
   if (isFileProtocol(proto)) {
     return <FileManagerSession session={session} visible={visible} update={update} focusMode={focusMode} onToggleFocus={onToggleFocus}/>;
   }
-  return <RdpSession session={session} visible={visible} update={update} onZoomChange={onZoomChange} onRdpResolutionChange={onRdpResolutionChange} focusMode={focusMode} onToggleFocus={onToggleFocus}/>;
+  return <RdpSession session={session} visible={visible} update={update} onZoomChange={onZoomChange} onRdpResolutionChange={onRdpResolutionChange} focusMode={focusMode} onToggleFocus={onToggleFocus} liteMode={liteMode}/>;
 }
 
 function Dialog({ title, subtitle, children, close }) {
@@ -1948,6 +1965,14 @@ function AppearanceDialog({ appearance, setAppearance, close }) {
             </span>
           </label>)}
         </div>
+      </fieldset>
+      <fieldset className="appearance-section">
+        <legend>Performa (HP spek rendah)</legend>
+        <label className="checkbox-field appearance-toggle">
+          <input type="checkbox" checked={Boolean(appearance.liteMode)} onChange={event => setAppearance(current => ({ ...current, liteMode: event.target.checked }))}/>
+          <span>Mode Ringan (Hemat RAM &amp; Bandwidth)</span>
+        </label>
+        <p className="appearance-hint">Membatasi resolusi otomatis RDP/VNC ke mode ringan, memakai warna RDP 16-bit dan kompresi VNC hemat, memperkecil riwayat SSH, serta menonaktifkan efek blur/animasi.</p>
       </fieldset>
       <footer><button type="button" className="primary" onClick={close}>Selesai</button></footer>
     </div>
@@ -2449,10 +2474,13 @@ function App() {
         const remoteAppearance = await fetchSharedAppearance();
         if (!active) return;
         if (remoteAppearance && typeof remoteAppearance === 'object' && remoteAppearance.mode && remoteAppearance.style) {
+          const nextLiteMode = Boolean(remoteAppearance.liteMode);
           setAppearance((current) => (
-            current.mode === remoteAppearance.mode && current.style === remoteAppearance.style
+            current.mode === remoteAppearance.mode
+            && current.style === remoteAppearance.style
+            && Boolean(current.liteMode) === nextLiteMode
               ? current
-              : { mode: remoteAppearance.mode, style: remoteAppearance.style }
+              : { mode: remoteAppearance.mode, style: remoteAppearance.style, liteMode: nextLiteMode }
           ));
         } else {
           saveSharedAppearance(loadAppearance()).catch(() => {});
@@ -2616,7 +2644,7 @@ function App() {
       <div className="header-actions">
         <WebModeControl/>
         <UpdateNotice/>
-        <button type="button" className="sidebar-toggle" onClick={() => setDialog({ type: 'appearance' })} title="Ubah tema tampilan">
+        <button type="button" className="sidebar-toggle" onClick={() => setDialog({ type: 'appearance' })} title={appearance.liteMode ? 'Ubah tema & performa (Mode Ringan aktif)' : 'Ubah tema & performa'}>
           <Palette size={15} aria-hidden="true"/>
           <span>Tema</span>
         </button>
@@ -2664,7 +2692,7 @@ function App() {
         <p>{profiles.length ? 'Pilih koneksi di sidebar untuk membuka desktop, terminal SSH, atau file manager.' : 'Tambahkan koneksi RDP, VNC, SSH Terminal, SFTP, FTP, WebDAV, atau Amazon S3.'}</p>
         <button className="primary" onClick={() => setDialog({ type: 'profile' })}><Plus size={17}/> Koneksi baru</button>
       </div>}
-      {sessions.map(session => <RemoteSession key={session.id} session={session} visible={selected === session.id} update={update} onZoomChange={saveProfileZoom} onRdpResolutionChange={saveProfileRdpResolution} onVncResolutionChange={saveProfileVncResolution} focusMode={effectiveFocus} onToggleFocus={() => setFocusMode(active => !active)}/>)}
+      {sessions.map(session => <RemoteSession key={session.id} session={session} visible={selected === session.id} update={update} onZoomChange={saveProfileZoom} onRdpResolutionChange={saveProfileRdpResolution} onVncResolutionChange={saveProfileVncResolution} focusMode={effectiveFocus} onToggleFocus={() => setFocusMode(active => !active)} liteMode={Boolean(appearance.liteMode)}/>)}
     </main>
     {dialog?.type === 'profile' && <ProfileForm profile={dialog.profile} close={() => setDialog(null)} remove={() => persist(profiles.filter(profile => profile.id !== dialog.profile.id))} save={profile => persist(dialog.profile ? profiles.map(previous => previous.id === profile.id ? profile : previous) : [...profiles, profile])}/>}
     {dialog?.type === 'connect' && <ConnectForm profile={dialog.profile} start={start} close={() => setDialog(null)}/>}
