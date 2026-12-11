@@ -28,12 +28,14 @@ import {
   formatBytes,
   formatDownloadLocationLabel,
   formatModifiedDate,
+  isTransientTransferError,
   joinRemotePath,
   normalizeRemotePath,
   parentRemotePath,
   protocolBadge,
   protocolOf,
   sortFileEntries,
+  transferRetryDelayMs,
   validateRemoteEntryName,
 } from './protocols';
 
@@ -74,11 +76,12 @@ function gatewayUrl(path) {
   return new URL(path, window.__RDP_GATEWAY__ || location.href);
 }
 
-async function postFileUpload(token, remoteDir, file) {
+async function postFileUpload(token, remoteDir, file, resume = false) {
   const meta = {
     token,
     path: remoteDir,
     fileName: file.name || 'file.bin',
+    resume: Boolean(resume),
   };
   const metaBytes = new TextEncoder().encode(JSON.stringify(meta));
   const prefix = new Uint8Array(4);
@@ -90,9 +93,42 @@ async function postFileUpload(token, remoteDir, file) {
     body,
   });
   if (!resp.ok) {
-    throw new Error((await resp.text()).trim() || `Gagal mengunggah ${file.name}`);
+    const parsed = await parseTransferError(resp, `Gagal mengunggah ${file.name}`);
+    const err = new Error(parsed.message);
+    err.status = resp.status;
+    err.loadedBytes = parsed.loadedBytes;
+    err.resumable = parsed.resumable;
+    throw err;
   }
   return resp.json();
+}
+
+async function parseTransferError(resp, fallback) {
+  let raw = '';
+  try {
+    raw = (await resp.text()).trim();
+  } catch {}
+  if (raw) {
+    try {
+      const json = JSON.parse(raw);
+      if (json && typeof json.message === 'string') {
+        return {
+          message: json.message,
+          loadedBytes: Number(json.loadedBytes) || 0,
+          resumable: Boolean(json.resumable),
+        };
+      }
+    } catch {}
+    return { message: raw, loadedBytes: 0, resumable: false };
+  }
+  return { message: fallback, loadedBytes: 0, resumable: false };
+}
+
+function makeTransferId() {
+  if (typeof crypto !== 'undefined' && crypto.randomUUID) {
+    return crypto.randomUUID().replace(/-/g, '').slice(0, 24);
+  }
+  return `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`;
 }
 
 function ModalDialog({ title, subtitle, close, children }) {
@@ -119,6 +155,11 @@ export function FileManagerSession({ session, visible, update, focusMode, onTogg
   const bannerTimerRef = useRef(null);
   const progressPollRef = useRef(null);
   const errorFlashTimerRef = useRef(null);
+  const recoveryWaitRef = useRef(null);
+  const pausedTransferRef = useRef(null);
+  const executeDownloadRef = useRef(null);
+  const executeUploadBatchRef = useRef(null);
+  const mountedRef = useRef(true);
   const originalTitleRef = useRef('');
   const originalFaviconRef = useRef('');
   const captionId = useId();
@@ -150,10 +191,33 @@ export function FileManagerSession({ session, visible, update, focusMode, onTogg
   const [modalValue, setModalValue] = useState('');
   const [modalError, setModalError] = useState('');
   const [reconnectTick, setReconnectTick] = useState(0);
+  const [pausedTransfer, setPausedTransfer] = useState(null);
+  pausedTransferRef.current = pausedTransfer;
 
   const live = status === 'Terhubung';
 
-  const updateAppIconProgress = React.useCallback(({ active = false, percent = null, label = '', error = false } = {}) => {
+  const buildConnectPayload = React.useCallback(() => ({
+    protocol: proto,
+    host: session.profile.host || '',
+    port: Number(session.profile.port || 22),
+    username: session.profile.username || '',
+    password: session.password || '',
+    privateKey: session.privateKey || session.profile.privateKey || '',
+    fingerprint: session.profile.sshFingerprint || session.profile.fingerprint || '',
+    initialPath: session.profile.initialPath || '',
+    ftpSecurity: session.profile.ftpSecurity || 'plain',
+    insecureTls: Boolean(session.profile.insecureTls),
+    webdavUrl: session.profile.webdavUrl || '',
+    s3Bucket: session.profile.s3Bucket || '',
+    s3Region: session.profile.s3Region || 'us-east-1',
+    s3Endpoint: session.profile.s3Endpoint || '',
+    s3AccessKey: session.profile.s3AccessKey || '',
+    s3SessionToken: session.sessionToken || session.profile.savedSessionToken || '',
+    s3PathStyle: Boolean(session.profile.s3PathStyle),
+    s3Prefix: session.profile.s3Prefix || '',
+  }), [proto, session]);
+
+  const updateAppIconProgress = React.useCallback(({ active = false, percent = null, label = '', error = false, paused = false, arrow = '↓' } = {}) => {
     if (typeof document !== 'undefined') {
       if (!originalTitleRef.current) originalTitleRef.current = document.title || 'ShellCrab';
       const iconEl = document.querySelector('link[rel="icon"]');
@@ -162,9 +226,14 @@ export function FileManagerSession({ session, visible, update, focusMode, onTogg
       }
       if (active) {
         document.title = percent !== null
-          ? `↓ ${percent}% · ${label || 'Mengunduh'} — ShellCrab`
-          : `↓ ${label || 'Mengunduh'} — ShellCrab`;
+          ? `${arrow} ${percent}% · ${label || 'Transfer'} — ShellCrab`
+          : `${arrow} ${label || 'Transfer'} — ShellCrab`;
         if (iconEl) iconEl.setAttribute('href', buildProgressFaviconDataUrl(percent, false));
+      } else if (paused) {
+        document.title = percent !== null
+          ? `⏸ ${percent}% · ${label || 'Tertunda'} — ShellCrab`
+          : `⏸ ${label || 'Tertunda'} — ShellCrab`;
+        if (iconEl) iconEl.setAttribute('href', buildProgressFaviconDataUrl(percent ?? 50, false));
       } else if (error) {
         document.title = originalTitleRef.current;
         if (iconEl) iconEl.setAttribute('href', buildProgressFaviconDataUrl(100, true));
@@ -178,19 +247,30 @@ export function FileManagerSession({ session, visible, update, focusMode, onTogg
     if (isTauri() && !window.__RDP_MOBILE__) {
       const statusStr = error
         ? 'error'
-        : !active
-          ? 'none'
-          : percent !== null
-            ? 'normal'
-            : 'indeterminate';
+        : paused
+          ? 'paused'
+          : !active
+            ? 'none'
+            : percent !== null
+              ? 'normal'
+              : 'indeterminate';
       invoke('set_taskbar_progress', {
         status: statusStr,
-        progress: active && percent !== null ? percent : null,
+        progress: (active || paused) && percent !== null ? percent : null,
       }).catch(() => {});
     }
   }, []);
 
+  const showBanner = React.useCallback((next, autoHideMs = 0) => {
+    clearTimeout(bannerTimerRef.current);
+    setBanner(next);
+    if (autoHideMs > 0) {
+      bannerTimerRef.current = setTimeout(() => setBanner(null), autoHideMs);
+    }
+  }, []);
+
   useEffect(() => {
+    mountedRef.current = true;
     let active = true;
     if (!window.__RDP_MOBILE__) {
       fetch(gatewayUrl('/api/files/default-download-dir'))
@@ -206,19 +286,13 @@ export function FileManagerSession({ session, visible, update, focusMode, onTogg
     }
     return () => {
       active = false;
+      mountedRef.current = false;
       clearInterval(progressPollRef.current);
       clearTimeout(errorFlashTimerRef.current);
+      recoveryWaitRef.current?.cancel?.();
       updateAppIconProgress({ active: false });
     };
   }, [updateAppIconProgress]);
-
-  const showBanner = React.useCallback((next, autoHideMs = 0) => {
-    clearTimeout(bannerTimerRef.current);
-    setBanner(next);
-    if (autoHideMs > 0) {
-      bannerTimerRef.current = setTimeout(() => setBanner(null), autoHideMs);
-    }
-  }, []);
 
   const loadDirectory = React.useCallback(async (targetPath, tokenOverride) => {
     const token = tokenOverride || tokenRef.current;
@@ -264,26 +338,7 @@ export function FileManagerSession({ session, visible, update, focusMode, onTogg
         const resp = await fetch(gatewayUrl('/api/files/connect'), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            protocol: proto,
-            host: session.profile.host || '',
-            port: Number(session.profile.port || 22),
-            username: session.profile.username || '',
-            password: session.password || '',
-            privateKey: session.privateKey || session.profile.privateKey || '',
-            fingerprint: session.profile.sshFingerprint || session.profile.fingerprint || '',
-            initialPath: session.profile.initialPath || '',
-            ftpSecurity: session.profile.ftpSecurity || 'plain',
-            insecureTls: Boolean(session.profile.insecureTls),
-            webdavUrl: session.profile.webdavUrl || '',
-            s3Bucket: session.profile.s3Bucket || '',
-            s3Region: session.profile.s3Region || 'us-east-1',
-            s3Endpoint: session.profile.s3Endpoint || '',
-            s3AccessKey: session.profile.s3AccessKey || '',
-            s3SessionToken: session.sessionToken || session.profile.savedSessionToken || '',
-            s3PathStyle: Boolean(session.profile.s3PathStyle),
-            s3Prefix: session.profile.s3Prefix || '',
-          }),
+          body: JSON.stringify(buildConnectPayload()),
           signal: controller.signal,
         });
         if (!resp.ok) {
@@ -327,7 +382,7 @@ export function FileManagerSession({ session, visible, update, focusMode, onTogg
         }).catch(() => {});
       }
     };
-  }, [session, proto, badge, reconnectTick, update, loadDirectory]);
+  }, [session, proto, badge, reconnectTick, update, loadDirectory, buildConnectPayload]);
 
   const sortedEntries = useMemo(() => {
     const q = filterText.trim().toLowerCase();
@@ -344,36 +399,113 @@ export function FileManagerSession({ session, visible, update, focusMode, onTogg
     setLiveStatus(`Diurutkan berdasarkan ${col}, ${nextDir}, ${sortedEntries.length} baris`);
   };
 
-  const executeDownload = async (entry, targetMode, targetDir) => {
-    const token = tokenRef.current;
-    if (!token || entry.isDir) return;
-    if (downloadingPaths[entry.path]) return;
+  const reconnectSessionSilently = React.useCallback(async () => {
+    const resp = await fetch(gatewayUrl('/api/files/connect'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(buildConnectPayload()),
+    });
+    if (!resp.ok) {
+      const parsed = await parseTransferError(resp, `Gagal menyambungkan ulang sesi ${badge}.`);
+      const err = new Error(parsed.message);
+      err.status = resp.status;
+      throw err;
+    }
+    const data = await resp.json();
+    const oldToken = tokenRef.current;
+    tokenRef.current = data.token;
+    if (oldToken && oldToken !== data.token) {
+      fetch(gatewayUrl('/api/files/disconnect'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token: oldToken }),
+        keepalive: true,
+      }).catch(() => {});
+    }
+    setStatus('Terhubung');
+    setDetail('');
+    update(session.id, 'Terhubung');
+    return data.token;
+  }, [badge, buildConnectPayload, session.id, update]);
 
-    const totalSize = Number(entry.size) || 0;
-    const startedAt = Date.now();
-    clearTimeout(errorFlashTimerRef.current);
-    clearInterval(progressPollRef.current);
-    setDownloadingPaths(prev => ({ ...prev, [entry.path]: true }));
+  const waitForSignalRecovery = React.useCallback((delayMs, onWaitingMessage) => {
+    recoveryWaitRef.current?.cancel?.();
+    return new Promise((resolve) => {
+      let finished = false;
+      let timer = null;
+      const cleanup = () => {
+        clearTimeout(timer);
+        if (typeof window !== 'undefined') {
+          window.removeEventListener('online', handleOnline);
+        }
+        if (recoveryWaitRef.current === controller) {
+          recoveryWaitRef.current = null;
+        }
+      };
+      const done = (result) => {
+        if (finished) return;
+        finished = true;
+        cleanup();
+        resolve(result);
+      };
+      const schedule = (waitMs) => {
+        clearTimeout(timer);
+        timer = setTimeout(() => done('retry'), waitMs);
+      };
+      const handleOnline = () => {
+        onWaitingMessage?.('Sinyal kembali terdeteksi — melanjutkan transfer dalam 1,5 dtk…');
+        schedule(1500);
+      };
+      const controller = {
+        triggerNow: () => done('now'),
+        cancel: () => done('cancelled'),
+      };
+      recoveryWaitRef.current = controller;
+      if (typeof window !== 'undefined') {
+        window.addEventListener('online', handleOnline);
+      }
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        onWaitingMessage?.('Sinyal terputus — menunggu jaringan stabil untuk melanjutkan…');
+      } else {
+        schedule(delayMs);
+      }
+    });
+  }, []);
 
-    const renderProgress = (loadedBytes, knownTotalBytes) => {
+  const startProgressPoller = React.useCallback(({
+    getToken,
+    label,
+    totalSize,
+    baselineLoaded = 0,
+    startedAt,
+    verb,
+    arrow = '↓',
+    batchSuffix = '',
+  }) => {
+    let latestLoaded = baselineLoaded;
+    let latestTotal = totalSize;
+
+    const render = (loadedBytes, knownTotalBytes) => {
+      latestLoaded = Math.max(latestLoaded, Number(loadedBytes) || 0);
+      latestTotal = Math.max(latestTotal, Number(knownTotalBytes) || 0);
       const elapsedMs = Date.now() - startedAt;
       const metrics = computeTransferMetrics({
-        loadedBytes,
-        totalBytes: knownTotalBytes || totalSize,
+        loadedBytes: latestLoaded,
+        totalBytes: latestTotal,
         elapsedMs,
       });
       const elapsedSec = Math.max(1, Math.round(elapsedMs / 1000));
       let text;
       if (metrics.loaded > 0 && metrics.knownTotal) {
         const speedText = metrics.speedBps > 0 ? ` · ${formatBytes(metrics.speedBps)}/d` : '';
-        text = `Mengunduh ${entry.name} — ${formatBytes(metrics.loaded)} / ${formatBytes(metrics.total)} (${metrics.percent}%)${speedText}`;
+        text = `${verb} ${label}${batchSuffix} — ${formatBytes(metrics.loaded)} / ${formatBytes(metrics.total)} (${metrics.percent}%)${speedText}`;
       } else if (metrics.loaded > 0) {
         const speedText = metrics.speedBps > 0 ? ` · ${formatBytes(metrics.speedBps)}/d` : '';
-        text = `Mengunduh ${entry.name} — ${formatBytes(metrics.loaded)}${speedText}`;
+        text = `${verb} ${label}${batchSuffix} — ${formatBytes(metrics.loaded)}${speedText}`;
       } else if (metrics.knownTotal) {
-        text = `Menyiapkan unduhan ${entry.name} (${formatBytes(metrics.total)}) · ${elapsedSec} dtk…`;
+        text = `Menyiapkan ${verb.toLowerCase()} ${label}${batchSuffix} (${formatBytes(metrics.total)}) · ${elapsedSec} dtk…`;
       } else {
-        text = `Mengunduh ${entry.name} · ${elapsedSec} dtk…`;
+        text = `${verb} ${label}${batchSuffix} · ${elapsedSec} dtk…`;
       }
       showBanner({
         kind: 'progress',
@@ -383,72 +515,216 @@ export function FileManagerSession({ session, visible, update, focusMode, onTogg
       updateAppIconProgress({
         active: true,
         percent: metrics.percent,
-        label: entry.name,
+        label,
+        arrow,
       });
     };
 
-    renderProgress(0, totalSize);
+    render(baselineLoaded, totalSize);
+    clearInterval(progressPollRef.current);
     progressPollRef.current = setInterval(() => {
+      const tok = getToken();
+      if (!tok) return;
       fetch(gatewayUrl('/api/files/progress'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ token }),
+        body: JSON.stringify({ token: tok }),
       })
         .then(r => (r.ok ? r.json() : null))
         .then(data => {
           if (data && data.active) {
-            renderProgress(data.loadedBytes, data.totalBytes || totalSize);
+            render(data.loadedBytes, data.totalBytes || latestTotal);
           } else {
-            renderProgress(0, totalSize);
+            render(latestLoaded, latestTotal);
           }
         })
         .catch(() => {});
     }, 250);
 
+    return {
+      stop: () => clearInterval(progressPollRef.current),
+      snapshot: () => ({ loadedBytes: latestLoaded, totalBytes: latestTotal }),
+      setBaseline: (nextLoaded) => {
+        latestLoaded = Math.max(latestLoaded, Number(nextLoaded) || 0);
+      },
+    };
+  }, [showBanner, updateAppIconProgress]);
+
+  const executeDownload = async (entry, targetMode, targetDir, existingResume = null) => {
+    const initialToken = tokenRef.current;
+    if ((!initialToken && !existingResume) || entry.isDir) return;
+    if (downloadingPaths[entry.path]) return;
+
+    const totalSize = Number(entry.size) || existingResume?.totalSize || 0;
+    const transferId = existingResume?.transferId || makeTransferId();
+    const useFolder = targetMode === 'folder' && Boolean(String(targetDir || '').trim());
+    const cleanDir = useFolder ? String(targetDir).trim() : '';
+    const startedAt = Date.now();
+    let knownLoaded = existingResume?.loadedBytes || 0;
+    let isResume = Boolean(existingResume?.transferId);
+
+    clearTimeout(errorFlashTimerRef.current);
+    clearInterval(progressPollRef.current);
+    setPausedTransfer(null);
+    setDownloadingPaths(prev => ({ ...prev, [entry.path]: true }));
+
+    const maxAutoRetries = 3;
     try {
-      const useFolder = targetMode === 'folder' && Boolean(String(targetDir || '').trim());
-      const resp = await fetch(gatewayUrl('/api/files/download'), {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          token,
-          path: entry.path,
-          size: totalSize,
-          downloadDir: useFolder ? String(targetDir).trim() : '',
-        }),
-      });
-      if (!resp.ok) {
-        throw new Error((await resp.text()).trim() || `Gagal mengunduh ${entry.name}`);
-      }
-      clearInterval(progressPollRef.current);
-      if (useFolder) {
-        const savedInfo = await resp.json();
-        showBanner({
-          kind: 'done',
-          text: `Berhasil mengunduh ${savedInfo.fileName || entry.name} (${formatBytes(savedInfo.size)}) ke ${savedInfo.path}`,
-          revealPath: savedInfo.path,
-        }, 7000);
-        updateAppIconProgress({ active: false });
-      } else {
-        const blob = await resp.blob();
-        const objUrl = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = objUrl;
-        a.download = entry.name;
-        document.body.appendChild(a);
-        a.click();
-        a.remove();
-        setTimeout(() => URL.revokeObjectURL(objUrl), 5000);
-        showBanner({ kind: 'done', text: `Berhasil mengunduh ${entry.name} (${formatBytes(blob.size)}).` }, 4200);
-        updateAppIconProgress({ active: false });
+      for (let attempt = 0; attempt <= maxAutoRetries; attempt += 1) {
+        if (!mountedRef.current) return;
+        let activeToken = tokenRef.current;
+        if (!activeToken || isResume) {
+          try {
+            activeToken = await reconnectSessionSilently();
+          } catch (recErr) {
+            if (!isTransientTransferError(recErr?.status || 0, recErr?.message, typeof navigator === 'undefined' || navigator.onLine) || attempt >= maxAutoRetries) {
+              throw Object.assign(new Error(String(recErr?.message || recErr)), { loadedBytes: knownLoaded });
+            }
+            const waitPct = totalSize > 0 ? Math.min(100, Math.round((knownLoaded / totalSize) * 100)) : null;
+            updateAppIconProgress({ paused: true, percent: waitPct, label: entry.name, arrow: '↓' });
+            showBanner({
+              kind: 'warning',
+              text: `Menyambung ulang untuk melanjutkan ${entry.name}${waitPct !== null ? ` (${waitPct}%)` : ''}…`,
+              waitingRetry: true,
+            });
+            const outcome = await waitForSignalRecovery(transferRetryDelayMs(attempt), (msg) => {
+              showBanner({ kind: 'warning', text: `${msg} (${entry.name})`, waitingRetry: true });
+            });
+            if (outcome === 'cancelled' || !mountedRef.current) return;
+            continue;
+          }
+        }
+
+        const poller = startProgressPoller({
+          getToken: () => tokenRef.current,
+          label: entry.name,
+          totalSize,
+          baselineLoaded: knownLoaded,
+          startedAt,
+          verb: isResume ? 'Melanjutkan' : 'Mengunduh',
+          arrow: '↓',
+        });
+
+        try {
+          const resp = await fetch(gatewayUrl('/api/files/download'), {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              token: activeToken,
+              path: entry.path,
+              size: totalSize,
+              downloadDir: cleanDir,
+              transferId,
+              resume: isResume,
+            }),
+          });
+          if (!resp.ok) {
+            const parsed = await parseTransferError(resp, `Gagal mengunduh ${entry.name}`);
+            poller.stop();
+            const snap = poller.snapshot();
+            knownLoaded = Math.max(knownLoaded, parsed.loadedBytes || snap.loadedBytes);
+            const err = new Error(parsed.message);
+            err.status = resp.status;
+            err.loadedBytes = knownLoaded;
+            throw err;
+          }
+          poller.stop();
+          if (useFolder) {
+            const savedInfo = await resp.json();
+            showBanner({
+              kind: 'done',
+              text: `Berhasil mengunduh ${savedInfo.fileName || entry.name} (${formatBytes(savedInfo.size)}) ke ${savedInfo.path}`,
+              revealPath: savedInfo.path,
+            }, 7000);
+          } else {
+            const blob = await resp.blob();
+            const objUrl = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = objUrl;
+            a.download = entry.name;
+            document.body.appendChild(a);
+            a.click();
+            a.remove();
+            setTimeout(() => URL.revokeObjectURL(objUrl), 5000);
+            showBanner({ kind: 'done', text: `Berhasil mengunduh ${entry.name} (${formatBytes(blob.size)}).` }, 4200);
+          }
+          updateAppIconProgress({ active: false });
+          return;
+        } catch (err) {
+          poller.stop();
+          const snap = poller.snapshot();
+          knownLoaded = Math.max(knownLoaded, Number(err?.loadedBytes) || snap.loadedBytes || 0);
+          const transient = isTransientTransferError(
+            err?.status ?? 0,
+            err?.message || String(err),
+            typeof navigator === 'undefined' || navigator.onLine,
+          );
+          if (!transient || attempt >= maxAutoRetries) {
+            err.loadedBytes = knownLoaded;
+            err.transient = transient;
+            throw err;
+          }
+          isResume = true;
+          const waitPct = totalSize > 0 ? Math.min(100, Math.round((knownLoaded / totalSize) * 100)) : null;
+          const waitDelay = transferRetryDelayMs(attempt);
+          updateAppIconProgress({ paused: true, percent: waitPct, label: entry.name, arrow: '↓' });
+          showBanner({
+            kind: 'warning',
+            text: `Kendala jaringan saat mengunduh ${entry.name}${waitPct !== null ? ` (${waitPct}%)` : ''}. Melanjutkan otomatis dalam ${Math.round(waitDelay / 1000)} dtk…`,
+            waitingRetry: true,
+          });
+          const outcome = await waitForSignalRecovery(waitDelay, (msg) => {
+            showBanner({
+              kind: 'warning',
+              text: `${msg} (${entry.name}${waitPct !== null ? ` · ${waitPct}%` : ''})`,
+              waitingRetry: true,
+            });
+          });
+          if (outcome === 'cancelled' || !mountedRef.current) {
+            fetch(gatewayUrl('/api/files/download/discard'), {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ transferId, downloadDir: cleanDir }),
+            }).catch(() => {});
+            updateAppIconProgress({ active: false });
+            showBanner({ kind: 'error', text: `Unduhan ${entry.name} dibatalkan.` }, 3200);
+            return;
+          }
+        }
       }
     } catch (error) {
-      clearInterval(progressPollRef.current);
-      showBanner({ kind: 'error', text: String(error?.message || error) }, 6000);
-      updateAppIconProgress({ active: false, error: true });
-      errorFlashTimerRef.current = setTimeout(() => {
-        updateAppIconProgress({ active: false });
-      }, 1500);
+      const loaded = Number(error?.loadedBytes) || knownLoaded;
+      const reason = String(error?.message || error);
+      const transient = error?.transient ?? isTransientTransferError(error?.status ?? 0, reason, typeof navigator === 'undefined' || navigator.onLine);
+      if (transient) {
+        const pausedPct = totalSize > 0 ? Math.min(100, Math.round((loaded / totalSize) * 100)) : null;
+        setPausedTransfer({
+          kind: 'download',
+          entry,
+          targetMode,
+          targetDir: cleanDir,
+          transferId,
+          totalSize,
+          loadedBytes: loaded,
+          reason,
+        });
+        updateAppIconProgress({ paused: true, percent: pausedPct, label: entry.name, arrow: '↓' });
+        showBanner({
+          kind: 'warning',
+          text: `Unduhan ${entry.name} tertunda${pausedPct !== null ? ` di ${pausedPct}% (${formatBytes(loaded)} / ${formatBytes(totalSize)})` : loaded > 0 ? ` (${formatBytes(loaded)})` : ''}: ${reason}`,
+        });
+      } else {
+        fetch(gatewayUrl('/api/files/download/discard'), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ transferId, downloadDir: cleanDir }),
+        }).catch(() => {});
+        showBanner({ kind: 'error', text: reason }, 6000);
+        updateAppIconProgress({ active: false, error: true });
+        errorFlashTimerRef.current = setTimeout(() => {
+          updateAppIconProgress({ active: false });
+        }, 1500);
+      }
     } finally {
       clearInterval(progressPollRef.current);
       setDownloadingPaths(prev => {
@@ -549,30 +825,211 @@ export function FileManagerSession({ session, visible, update, focusMode, onTogg
     } catch {}
   };
 
-  const handleUploadFiles = async (fileList) => {
-    const token = tokenRef.current;
-    const files = Array.from(fileList || []).filter(Boolean);
-    if (!token || files.length === 0) return;
+  const executeUploadBatch = async (files, startIndex = 0, resumeInitial = false, priorLoadedBytes = 0) => {
+    const cleanFiles = Array.from(files || []).filter(Boolean);
+    if (!tokenRef.current && startIndex === 0 && !resumeInitial) return;
+    if (cleanFiles.length === 0) return;
+
+    clearTimeout(errorFlashTimerRef.current);
+    clearInterval(progressPollRef.current);
+    setPausedTransfer(null);
+
+    const maxAutoRetries = 3;
+    let index = startIndex;
+    let resumeCurrent = resumeInitial;
+    let knownLoaded = priorLoadedBytes;
+
     try {
-      for (let i = 0; i < files.length; i += 1) {
-        const file = files[i];
-        showBanner({
-          kind: 'progress',
-          text: `Mengunggah ${file.name} (${i + 1}/${files.length})…`,
-        });
-        await postFileUpload(token, currentPath, file);
+      while (index < cleanFiles.length) {
+        const file = cleanFiles[index];
+        const batchSuffix = cleanFiles.length > 1 ? ` (${index + 1}/${cleanFiles.length})` : '';
+        const startedAt = Date.now();
+        let fileDone = false;
+
+        for (let attempt = 0; attempt <= maxAutoRetries && !fileDone; attempt += 1) {
+          if (!mountedRef.current) return;
+          let activeToken = tokenRef.current;
+          if (!activeToken || resumeCurrent) {
+            try {
+              activeToken = await reconnectSessionSilently();
+            } catch (recErr) {
+              const online = typeof navigator === 'undefined' || navigator.onLine;
+              if (!isTransientTransferError(recErr?.status || 0, recErr?.message, online) || attempt >= maxAutoRetries) {
+                throw Object.assign(new Error(String(recErr?.message || recErr)), {
+                  index,
+                  loadedBytes: knownLoaded,
+                });
+              }
+              const waitPct = file.size > 0 ? Math.min(100, Math.round((knownLoaded / file.size) * 100)) : null;
+              updateAppIconProgress({ paused: true, percent: waitPct, label: file.name, arrow: '↑' });
+              showBanner({
+                kind: 'warning',
+                text: `Menyambung ulang untuk melanjutkan unggah ${file.name}${batchSuffix}…`,
+                waitingRetry: true,
+              });
+              const outcome = await waitForSignalRecovery(transferRetryDelayMs(attempt), (msg) => {
+                showBanner({ kind: 'warning', text: `${msg} (${file.name})`, waitingRetry: true });
+              });
+              if (outcome === 'cancelled' || !mountedRef.current) return;
+              continue;
+            }
+          }
+
+          const poller = startProgressPoller({
+            getToken: () => tokenRef.current,
+            label: file.name,
+            totalSize: Number(file.size) || 0,
+            baselineLoaded: knownLoaded,
+            startedAt,
+            verb: resumeCurrent ? 'Melanjutkan unggah' : 'Mengunggah',
+            arrow: '↑',
+            batchSuffix,
+          });
+
+          try {
+            await postFileUpload(activeToken, currentPath, file, resumeCurrent);
+            poller.stop();
+            fileDone = true;
+            index += 1;
+            resumeCurrent = false;
+            knownLoaded = 0;
+          } catch (err) {
+            poller.stop();
+            const snap = poller.snapshot();
+            knownLoaded = Math.max(knownLoaded, Number(err?.loadedBytes) || snap.loadedBytes || 0);
+            const transient = isTransientTransferError(
+              err?.status ?? 0,
+              err?.message || String(err),
+              typeof navigator === 'undefined' || navigator.onLine,
+            );
+            if (!transient || attempt >= maxAutoRetries) {
+              err.index = index;
+              err.loadedBytes = knownLoaded;
+              err.transient = transient;
+              throw err;
+            }
+            resumeCurrent = true;
+            const waitPct = file.size > 0 ? Math.min(100, Math.round((knownLoaded / file.size) * 100)) : null;
+            const waitDelay = transferRetryDelayMs(attempt);
+            updateAppIconProgress({ paused: true, percent: waitPct, label: file.name, arrow: '↑' });
+            showBanner({
+              kind: 'warning',
+              text: `Kendala jaringan saat mengunggah ${file.name}${batchSuffix}${waitPct !== null ? ` (${waitPct}%)` : ''}. Melanjutkan otomatis dalam ${Math.round(waitDelay / 1000)} dtk…`,
+              waitingRetry: true,
+            });
+            const outcome = await waitForSignalRecovery(waitDelay, (msg) => {
+              showBanner({
+                kind: 'warning',
+                text: `${msg} (${file.name}${batchSuffix})`,
+                waitingRetry: true,
+              });
+            });
+            if (outcome === 'cancelled' || !mountedRef.current) {
+              updateAppIconProgress({ active: false });
+              showBanner({ kind: 'error', text: `Unggahan ${file.name} dibatalkan.` }, 3200);
+              return;
+            }
+          }
+        }
       }
+
+      updateAppIconProgress({ active: false });
       showBanner({
         kind: 'done',
-        text: files.length === 1
-          ? `Berhasil mengunggah ${files[0].name}.`
-          : `${files.length} file berhasil diunggah.`,
-      }, 3200);
+        text: cleanFiles.length === 1
+          ? `Berhasil mengunggah ${cleanFiles[0].name}.`
+          : `${cleanFiles.length} file berhasil diunggah.`,
+      }, 3600);
       await loadDirectory(currentPath);
     } catch (error) {
-      showBanner({ kind: 'error', text: String(error?.message || error) }, 6000);
+      const failedIdx = Number.isInteger(error?.index) ? error.index : index;
+      const failedFile = cleanFiles[failedIdx] || cleanFiles[0];
+      const loaded = Number(error?.loadedBytes) || knownLoaded;
+      const total = Number(failedFile?.size) || 0;
+      const reason = String(error?.message || error);
+      const transient = error?.transient ?? isTransientTransferError(error?.status ?? 0, reason, typeof navigator === 'undefined' || navigator.onLine);
+      if (transient) {
+        const pausedPct = total > 0 ? Math.min(100, Math.round((loaded / total) * 100)) : null;
+        setPausedTransfer({
+          kind: 'upload',
+          files: cleanFiles,
+          index: failedIdx,
+          loadedBytes: loaded,
+          totalSize: total,
+          reason,
+        });
+        updateAppIconProgress({ paused: true, percent: pausedPct, label: failedFile?.name || 'Upload', arrow: '↑' });
+        showBanner({
+          kind: 'warning',
+          text: `Unggahan ${failedFile?.name || 'file'}${cleanFiles.length > 1 ? ` (${failedIdx + 1}/${cleanFiles.length})` : ''} tertunda${pausedPct !== null ? ` di ${pausedPct}%` : ''}: ${reason}`,
+        });
+      } else {
+        showBanner({ kind: 'error', text: reason }, 6000);
+        updateAppIconProgress({ active: false, error: true });
+        errorFlashTimerRef.current = setTimeout(() => {
+          updateAppIconProgress({ active: false });
+        }, 1500);
+      }
+    } finally {
+      clearInterval(progressPollRef.current);
     }
   };
+
+  const handleUploadFiles = (fileList) => {
+    executeUploadBatch(fileList, 0, false, 0);
+  };
+
+  executeDownloadRef.current = executeDownload;
+  executeUploadBatchRef.current = executeUploadBatch;
+
+  const resumePausedTransfer = React.useCallback(() => {
+    const paused = pausedTransferRef.current;
+    if (!paused) return;
+    if (paused.kind === 'download') {
+      executeDownloadRef.current?.(paused.entry, paused.targetMode, paused.targetDir, paused);
+    } else if (paused.kind === 'upload') {
+      executeUploadBatchRef.current?.(paused.files, paused.index, true, paused.loadedBytes);
+    }
+  }, []);
+
+  const discardPausedTransfer = () => {
+    const paused = pausedTransferRef.current;
+    setPausedTransfer(null);
+    updateAppIconProgress({ active: false });
+    if (paused?.kind === 'download') {
+      fetch(gatewayUrl('/api/files/download/discard'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          transferId: paused.transferId,
+          downloadDir: paused.targetMode === 'folder' ? paused.targetDir : '',
+        }),
+      }).catch(() => {});
+    }
+    setBanner(null);
+  };
+
+  useEffect(() => {
+    if (!pausedTransfer || typeof window === 'undefined') return undefined;
+    let timer = null;
+    const onOnline = () => {
+      showBanner({
+        kind: 'warning',
+        text: `Sinyal kembali stabil — melanjutkan ${pausedTransfer.kind === 'download' ? pausedTransfer.entry.name : pausedTransfer.files[pausedTransfer.index]?.name || 'transfer'}…`,
+      });
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        if (pausedTransferRef.current) {
+          resumePausedTransfer();
+        }
+      }, 1500);
+    };
+    window.addEventListener('online', onOnline);
+    return () => {
+      clearTimeout(timer);
+      window.removeEventListener('online', onOnline);
+    };
+  }, [pausedTransfer, resumePausedTransfer, showBanner]);
 
   const handleCreateFolder = async (event) => {
     event.preventDefault();
@@ -768,14 +1225,36 @@ export function FileManagerSession({ session, visible, update, focusMode, onTogg
           <span>{banner.text}</span>
         </div>
         <div className="transfer-bar-actions">
+          {banner.waitingRetry && recoveryWaitRef.current && (
+            <>
+              <button type="button" className="primary" onClick={() => recoveryWaitRef.current?.triggerNow?.()}>
+                <RefreshCw size={13}/> Coba Sekarang
+              </button>
+              <button type="button" onClick={() => recoveryWaitRef.current?.cancel?.()}>
+                Batalkan
+              </button>
+            </>
+          )}
+          {!banner.waitingRetry && pausedTransfer && (
+            <>
+              <button type="button" className="primary" onClick={resumePausedTransfer}>
+                <RefreshCw size={13}/> Lanjutkan
+              </button>
+              <button type="button" onClick={discardPausedTransfer}>
+                Batalkan
+              </button>
+            </>
+          )}
           {banner.revealPath && !window.__RDP_MOBILE__ && (
             <button type="button" onClick={() => handleRevealSavedFile(banner.revealPath)}>
               <FolderOpen size={13}/> Buka Folder
             </button>
           )}
-          <button type="button" className="icon-btn" aria-label="Tutup notifikasi" onClick={() => setBanner(null)}>
-            <X size={14}/>
-          </button>
+          {!banner.waitingRetry && !pausedTransfer && (
+            <button type="button" className="icon-btn" aria-label="Tutup notifikasi" onClick={() => setBanner(null)}>
+              <X size={14}/>
+            </button>
+          )}
         </div>
         {banner.kind === 'progress' && (
           <div className="fm-progress-track" aria-hidden="true">

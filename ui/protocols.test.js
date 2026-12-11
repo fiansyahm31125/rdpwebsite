@@ -9,12 +9,14 @@ import {
   formatBytes,
   formatDownloadLocationLabel,
   isFileProtocol,
+  isTransientTransferError,
   joinRemotePath,
   normalizeRemotePath,
   parentRemotePath,
   protocolBadge,
   protocolOf,
   sortFileEntries,
+  transferRetryDelayMs,
   validateRemoteEntryName,
 } from './protocols.js';
 
@@ -124,4 +126,20 @@ test('computeTransferMetrics and formatDownloadLocationLabel compute accurate do
   assert.equal(formatDownloadLocationLabel({ mode: 'browser', dir: 'D:\\Backup', canPickDir: true }), 'Browser');
   assert.equal(formatDownloadLocationLabel({ mode: 'ask', dir: '', canPickDir: true }), 'Tanya');
   assert.equal(formatDownloadLocationLabel({ mode: 'folder', dir: 'D:\\Backup', canPickDir: false }), 'Browser');
+});
+
+test('isTransientTransferError distinguishes network drops from permanent rejections', () => {
+  assert.equal(isTransientTransferError(200, 'anything', false), true);
+  assert.equal(isTransientTransferError(0, 'Failed to fetch', true), true);
+  assert.equal(isTransientTransferError(502, 'Koneksi data FTP terputus saat mengunduh.', true), true);
+  assert.equal(isTransientTransferError(401, 'Sesi file manager berakhir.', true), true);
+  assert.equal(isTransientTransferError(502, '530 Login incorrect', true), false);
+  assert.equal(isTransientTransferError(404, 'File tidak ditemukan', true), false);
+  assert.equal(isTransientTransferError(400, 'Nama file tidak valid.', true), false);
+  assert.equal(isTransientTransferError(502, 'Ukuran file melebihi batas unduhan', true), false);
+
+  assert.equal(transferRetryDelayMs(0), 2000);
+  assert.equal(transferRetryDelayMs(1), 4000);
+  assert.equal(transferRetryDelayMs(2), 8000);
+  assert.equal(transferRetryDelayMs(5), 10000);
 });

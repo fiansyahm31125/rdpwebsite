@@ -514,6 +514,7 @@ button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px s
 .transfer-bar.progress { background: color-mix(in srgb, var(--ui-accent) 12%, var(--ui-surface)); color: var(--ui-ink); border-bottom-color: color-mix(in srgb, var(--ui-accent) 35%, var(--ui-border)); }
 .transfer-bar.ready { background: color-mix(in srgb, var(--ui-accent) 10%, var(--ui-surface)); color: var(--ui-ink); }
 .transfer-bar.done { background: color-mix(in srgb, var(--ui-green) 12%, var(--ui-surface)); color: var(--ui-ink); }
+.transfer-bar.warning { background: color-mix(in srgb, #f59e0b 14%, var(--ui-surface)); color: var(--ui-ink); border-bottom-color: color-mix(in srgb, #f59e0b 38%, var(--ui-border)); }
 .transfer-bar.error { background: color-mix(in srgb, var(--ui-danger) 12%, var(--ui-surface)); color: var(--ui-danger); }
 .transfer-bar-actions { display: flex; align-items: center; gap: 6px; }
 .transfer-bar-actions button { padding: 4px 9px; font-size: 12px; border-radius: 7px; }

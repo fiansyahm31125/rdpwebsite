@@ -1151,6 +1151,10 @@ pub fn gateway_router_with_store(
             post(files_download).options(api_preflight),
         )
         .route(
+            "/api/files/download/discard",
+            post(files_discard_download).options(api_preflight),
+        )
+        .route(
             "/api/files/default-download-dir",
             get(files_default_download_dir).options(api_preflight),
         )
@@ -3873,6 +3877,18 @@ struct FilePathRequest {
     size: u64,
     #[serde(default)]
     download_dir: String,
+    #[serde(default)]
+    transfer_id: String,
+    #[serde(default)]
+    resume: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DiscardDownloadRequest {
+    transfer_id: String,
+    #[serde(default)]
+    download_dir: String,
 }
 
 #[derive(Deserialize)]
@@ -4259,6 +4275,23 @@ async fn files_reveal_path(
     with_cors(with_no_store(StatusCode::NO_CONTENT.into_response()), &origin)
 }
 
+async fn files_discard_download(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<DiscardDownloadRequest>,
+) -> Response {
+    let Some(origin) = validated_origin(&state, &headers) else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    let origin = origin.to_owned();
+    let trimmed_dir = request.download_dir.trim();
+    let save_dir = (!trimmed_dir.is_empty()).then(|| PathBuf::from(trimmed_dir));
+    if let Some(part_path) = remote_files::resolve_download_part_path(save_dir.as_deref(), &request.transfer_id) {
+        let _ = tokio::fs::remove_file(part_path).await;
+    }
+    with_cors(with_no_store(StatusCode::NO_CONTENT.into_response()), &origin)
+}
+
 async fn files_download(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -4292,50 +4325,148 @@ async fn files_download(
         }
         Some(path)
     };
+
+    remote_files::sweep_stale_partial_transfers().await;
+    let part_path = remote_files::resolve_download_part_path(save_dir.as_deref(), &request.transfer_id);
+    if !request.resume
+        && let Some(part) = &part_path
+    {
+        let _ = tokio::fs::remove_file(part).await;
+    }
+    let existing_len = match (&part_path, request.resume) {
+        (Some(part), true) => tokio::fs::metadata(part).await.map(|m| m.len()).unwrap_or(0),
+        _ => 0,
+    };
+
+    let mut sink = match &part_path {
+        Some(part) => match remote_files::DownloadSink::open_part(
+            part,
+            existing_len,
+            remote_files::MAX_FILE_DOWNLOAD_BYTES,
+        )
+        .await
+        {
+            Ok(sink) => sink,
+            Err(error) => {
+                return with_cors(
+                    (StatusCode::BAD_GATEWAY, format!("{error:#}")).into_response(),
+                    &origin,
+                );
+            }
+        },
+        None => remote_files::DownloadSink::memory(remote_files::MAX_FILE_DOWNLOAD_BYTES),
+    };
+
     let mut guard = backend.lock().await;
-    progress.start(request.size);
+    progress.start_at(existing_len, request.size);
     let _reset = ResetDownloadProgress(Arc::clone(&progress));
-    let resp = match guard.download_with_progress(&request.path, Some(&progress)).await {
-        Ok(bytes) => {
-            if let Some(dir) = save_dir {
-                let target_path = remote_files::resolve_unique_save_path(&dir, &file_name);
-                match tokio::fs::write(&target_path, &bytes).await {
-                    Ok(()) => {
-                        let saved_name = target_path
-                            .file_name()
-                            .and_then(|s| s.to_str())
-                            .unwrap_or(&file_name)
-                            .to_string();
-                        with_no_store(
-                            Json(serde_json::json!({
-                                "saved": true,
-                                "path": target_path.to_string_lossy().to_string(),
-                                "fileName": saved_name,
-                                "size": bytes.len(),
-                            }))
-                            .into_response(),
+
+    let download_result = guard
+        .download_into_sink(&request.path, existing_len, Some(&progress), &mut sink)
+        .await;
+    drop(guard);
+
+    let resp = match download_result {
+        Ok(()) => {
+            if let Some(part) = part_path {
+                drop(sink);
+                if let Some(dir) = save_dir {
+                    let target_path = remote_files::resolve_unique_save_path(&dir, &file_name);
+                    let total_written = tokio::fs::metadata(&part).await.map(|m| m.len()).unwrap_or(0);
+                    let moved = match tokio::fs::rename(&part, &target_path).await {
+                        Ok(()) => Ok(()),
+                        Err(_) => {
+                            let res = tokio::fs::copy(&part, &target_path).await.map(|_| ());
+                            let _ = tokio::fs::remove_file(&part).await;
+                            res
+                        }
+                    };
+                    match moved {
+                        Ok(()) => {
+                            let saved_name = target_path
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or(&file_name)
+                                .to_string();
+                            with_no_store(
+                                Json(serde_json::json!({
+                                    "saved": true,
+                                    "path": target_path.to_string_lossy().to_string(),
+                                    "fileName": saved_name,
+                                    "size": total_written,
+                                }))
+                                .into_response(),
+                            )
+                        }
+                        Err(error) => (
+                            StatusCode::BAD_GATEWAY,
+                            format!("Gagal memindahkan file ke {}: {error}", target_path.display()),
                         )
+                            .into_response(),
                     }
-                    Err(error) => (
-                        StatusCode::BAD_GATEWAY,
-                        format!("Gagal menyimpan file ke {}: {error}", target_path.display()),
-                    )
-                        .into_response(),
+                } else {
+                    match tokio::fs::read(&part).await {
+                        Ok(bytes) => {
+                            let _ = tokio::fs::remove_file(&part).await;
+                            let mut res = (StatusCode::OK, bytes).into_response();
+                            res.headers_mut().insert(
+                                header::CONTENT_TYPE,
+                                HeaderValue::from_static("application/octet-stream"),
+                            );
+                            let safe_disp = file_name.replace('"', "_");
+                            if let Ok(val) =
+                                HeaderValue::from_str(&format!("attachment; filename=\"{safe_disp}\""))
+                            {
+                                res.headers_mut().insert(header::CONTENT_DISPOSITION, val);
+                            }
+                            with_no_store(res)
+                        }
+                        Err(error) => (
+                            StatusCode::BAD_GATEWAY,
+                            format!("Gagal membaca file unduhan sementara: {error}"),
+                        )
+                            .into_response(),
+                    }
                 }
             } else {
+                let bytes = match sink {
+                    remote_files::DownloadSink::Memory { data, .. } => data,
+                    remote_files::DownloadSink::PartFile { .. } => Vec::new(),
+                };
                 let mut res = (StatusCode::OK, bytes).into_response();
                 res.headers_mut().insert(
                     header::CONTENT_TYPE,
                     HeaderValue::from_static("application/octet-stream"),
                 );
                 let safe_disp = file_name.replace('"', "_");
-                if let Ok(val) = HeaderValue::from_str(&format!("attachment; filename=\"{safe_disp}\"")) {
+                if let Ok(val) =
+                    HeaderValue::from_str(&format!("attachment; filename=\"{safe_disp}\""))
+                {
                     res.headers_mut().insert(header::CONTENT_DISPOSITION, val);
                 }
                 with_no_store(res)
             }
         }
-        Err(error) => (StatusCode::BAD_GATEWAY, format!("{error:#}")).into_response(),
+        Err(error) => {
+            let loaded = sink.written_bytes() as u64;
+            drop(sink);
+            if part_path.is_some() {
+                (
+                    StatusCode::BAD_GATEWAY,
+                    with_no_store(
+                        Json(serde_json::json!({
+                            "message": format!("{error:#}"),
+                            "loadedBytes": loaded,
+                            "resumable": true,
+                        }))
+                        .into_response(),
+                    ),
+                )
+                    .into_response()
+            } else {
+                (StatusCode::BAD_GATEWAY, format!("{error:#}")).into_response()
+            }
+        }
     };
     with_cors(resp, &origin)
 }
@@ -4358,19 +4489,38 @@ async fn files_upload(
     let Some(safe_name) = sanitize_remote_filename(&meta.file_name) else {
         return with_cors((StatusCode::BAD_REQUEST, "Nama file tidak valid.").into_response(), &origin);
     };
-    let Some(backend) = get_file_backend(&state, &meta.token).await else {
+    let Some((backend, progress)) = get_file_session(&state, &meta.token).await else {
         return with_cors(
             (StatusCode::UNAUTHORIZED, "Sesi file manager berakhir. Hubungkan ulang.").into_response(),
             &origin,
         );
     };
     let mut guard = backend.lock().await;
-    let resp = match guard.upload(&meta.path, &safe_name, file_bytes).await {
+    progress.start(file_bytes.len() as u64);
+    let _reset = ResetDownloadProgress(Arc::clone(&progress));
+    let resp = match guard
+        .upload_with_resume(&meta.path, &safe_name, file_bytes, meta.resume, Some(&progress))
+        .await
+    {
         Ok(remote_path) => with_no_store(
             Json(serde_json::json!({ "ok": true, "path": remote_path, "size": file_bytes.len() }))
                 .into_response(),
         ),
-        Err(error) => (StatusCode::BAD_GATEWAY, format!("{error:#}")).into_response(),
+        Err(error) => {
+            let loaded = progress.snapshot().loaded_bytes;
+            (
+                StatusCode::BAD_GATEWAY,
+                with_no_store(
+                    Json(serde_json::json!({
+                        "message": format!("{error:#}"),
+                        "loadedBytes": loaded,
+                        "resumable": true,
+                    }))
+                    .into_response(),
+                ),
+            )
+                .into_response()
+        }
     };
     with_cors(resp, &origin)
 }

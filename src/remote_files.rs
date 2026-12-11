@@ -1,16 +1,20 @@
 use std::{
     collections::HashMap,
+    io::SeekFrom,
     path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Mutex, OwnedSemaphorePermit};
+use tokio::{
+    io::{AsyncSeekExt, AsyncWriteExt},
+    sync::{Mutex, OwnedSemaphorePermit},
+};
 
 use crate::{
     SshTunnelFailure,
@@ -104,6 +108,8 @@ pub(crate) struct FileUploadMeta {
     #[serde(default)]
     pub path: String,
     pub file_name: String,
+    #[serde(default)]
+    pub resume: bool,
 }
 
 pub(crate) enum FileSessionBackend {
@@ -137,9 +143,17 @@ pub(crate) struct DownloadProgressSnapshot {
 
 impl DownloadProgress {
     pub(crate) fn start(&self, total_bytes: u64) {
-        self.loaded_bytes.store(0, Ordering::Release);
+        self.start_at(0, total_bytes);
+    }
+
+    pub(crate) fn start_at(&self, loaded_bytes: u64, total_bytes: u64) {
+        self.loaded_bytes.store(loaded_bytes, Ordering::Release);
         self.total_bytes.store(total_bytes, Ordering::Release);
         self.active.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn set_loaded(&self, loaded_bytes: u64) {
+        self.loaded_bytes.store(loaded_bytes, Ordering::Release);
     }
 
     pub(crate) fn set_total_if_unset(&self, total_bytes: u64) {
@@ -172,37 +186,178 @@ impl DownloadProgress {
     }
 }
 
-pub(crate) async fn read_reqwest_body_with_progress(
+pub(crate) enum DownloadSink {
+    Memory {
+        data: Vec<u8>,
+        max_bytes: usize,
+    },
+    PartFile {
+        file: tokio::fs::File,
+        written: usize,
+        max_bytes: usize,
+    },
+}
+
+impl DownloadSink {
+    pub(crate) fn memory(max_bytes: usize) -> Self {
+        Self::Memory {
+            data: Vec::new(),
+            max_bytes,
+        }
+    }
+
+    pub(crate) async fn open_part(path: &Path, existing_len: u64, max_bytes: usize) -> Result<Self> {
+        ensure!(
+            existing_len <= max_bytes as u64,
+            "Ukuran file parsial melebihi batas maksimum ({max_bytes} byte)."
+        );
+        if let Some(parent) = path.parent() {
+            tokio::fs::create_dir_all(parent)
+                .await
+                .with_context(|| format!("Gagal membuat folder sementara {}", parent.display()))?;
+        }
+        let mut file = tokio::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .read(true)
+            .open(path)
+            .await
+            .with_context(|| format!("Gagal membuka file sementara {}", path.display()))?;
+        file.seek(SeekFrom::Start(existing_len))
+            .await
+            .context("Gagal mengatur posisi file sementara.")?;
+        Ok(Self::PartFile {
+            file,
+            written: existing_len as usize,
+            max_bytes,
+        })
+    }
+
+    pub(crate) async fn reset_to_zero(&mut self) -> Result<()> {
+        match self {
+            Self::Memory { data, .. } => {
+                data.clear();
+                Ok(())
+            }
+            Self::PartFile { file, written, .. } => {
+                file.set_len(0).await.context("Gagal mereset file parsial.")?;
+                file.seek(SeekFrom::Start(0))
+                    .await
+                    .context("Gagal mereset posisi file parsial.")?;
+                *written = 0;
+                Ok(())
+            }
+        }
+    }
+
+    pub(crate) async fn write_chunk(&mut self, chunk: &[u8]) -> Result<()> {
+        if chunk.is_empty() {
+            return Ok(());
+        }
+        match self {
+            Self::Memory { data, max_bytes } => {
+                ensure!(
+                    data.len().saturating_add(chunk.len()) <= *max_bytes,
+                    "Ukuran data melebihi batas maksimum ({max_bytes} byte)."
+                );
+                data.extend_from_slice(chunk);
+                Ok(())
+            }
+            Self::PartFile {
+                file,
+                written,
+                max_bytes,
+            } => {
+                ensure!(
+                    written.saturating_add(chunk.len()) <= *max_bytes,
+                    "Ukuran file melebihi batas unduhan ({max_bytes} byte)."
+                );
+                file.write_all(chunk)
+                    .await
+                    .context("Gagal menulis potongan file unduhan ke disk.")?;
+                *written = written.saturating_add(chunk.len());
+                Ok(())
+            }
+        }
+    }
+
+    pub(crate) async fn flush(&mut self) -> Result<()> {
+        if let Self::PartFile { file, .. } = self {
+            file.flush()
+                .await
+                .context("Gagal menyimpan buffer file unduhan.")?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn written_bytes(&self) -> usize {
+        match self {
+            Self::Memory { data, .. } => data.len(),
+            Self::PartFile { written, .. } => *written,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn into_memory_vec(self) -> Vec<u8> {
+        match self {
+            Self::Memory { data, .. } => data,
+            Self::PartFile { .. } => Vec::new(),
+        }
+    }
+}
+
+pub(crate) async fn read_reqwest_body_into_sink(
     mut resp: reqwest::Response,
     max_bytes: usize,
     progress: Option<&DownloadProgress>,
+    sink: &mut DownloadSink,
     context_msg: &str,
-) -> Result<Vec<u8>> {
+) -> Result<()> {
     if let Some(len) = resp.content_length() {
+        let total = (sink.written_bytes() as u64).saturating_add(len);
         anyhow::ensure!(
-            len as usize <= max_bytes,
+            total <= max_bytes as u64,
             "Ukuran file melebihi batas unduhan ({max_bytes} byte)."
         );
         if let Some(p) = progress {
-            p.set_total_if_unset(len);
+            p.set_total_if_unset(total);
         }
     }
-    let mut out = Vec::with_capacity(
-        resp.content_length()
-            .map(|n| (n as usize).min(max_bytes))
-            .unwrap_or(0),
-    );
-    while let Some(chunk) = resp.chunk().await.with_context(|| context_msg.to_string())? {
-        anyhow::ensure!(
-            out.len().saturating_add(chunk.len()) <= max_bytes,
-            "Ukuran file melebihi batas unduhan ({max_bytes} byte)."
-        );
-        out.extend_from_slice(&chunk);
+    loop {
+        let chunk = match tokio::time::timeout(Duration::from_secs(60), resp.chunk()).await {
+            Ok(Ok(Some(chunk))) => chunk,
+            Ok(Ok(None)) => break,
+            Ok(Err(err)) => {
+                let _ = sink.flush().await;
+                return Err(err).context(context_msg.to_string());
+            }
+            Err(_) => {
+                let _ = sink.flush().await;
+                anyhow::bail!("Koneksi melambat/terhenti saat mengunduh data ({context_msg}).");
+            }
+        };
+        sink.write_chunk(&chunk).await?;
         if let Some(p) = progress {
             p.add_bytes(chunk.len());
         }
     }
-    Ok(out)
+    sink.flush().await?;
+    Ok(())
+}
+
+#[allow(dead_code)]
+pub(crate) async fn read_reqwest_body_with_progress(
+    resp: reqwest::Response,
+    max_bytes: usize,
+    progress: Option<&DownloadProgress>,
+    context_msg: &str,
+) -> Result<Vec<u8>> {
+    let mut sink = DownloadSink::memory(max_bytes);
+    read_reqwest_body_into_sink(resp, max_bytes, progress, &mut sink, context_msg).await?;
+    match sink {
+        DownloadSink::Memory { data, .. } => Ok(data),
+        DownloadSink::PartFile { .. } => Ok(Vec::new()),
+    }
 }
 
 impl FileSessionBackend {
@@ -326,25 +481,53 @@ impl FileSessionBackend {
         self.download_with_progress(path, None).await
     }
 
+    #[allow(dead_code)]
     pub(crate) async fn download_with_progress(
         &mut self,
         path: &str,
         progress: Option<&DownloadProgress>,
     ) -> Result<Vec<u8>> {
-        match self {
-            Self::Sftp(sftp) => sftp.download_with_progress(path, MAX_FILE_DOWNLOAD_BYTES, progress).await,
-            Self::Ftp(ftp) => ftp.download_with_progress(path, MAX_FILE_DOWNLOAD_BYTES, progress).await,
-            Self::WebDav(dav) => dav.download_with_progress(path, MAX_FILE_DOWNLOAD_BYTES, progress).await,
-            Self::S3(s3) => s3.download_with_progress(path, MAX_FILE_DOWNLOAD_BYTES, progress).await,
+        let mut sink = DownloadSink::memory(MAX_FILE_DOWNLOAD_BYTES);
+        self.download_into_sink(path, 0, progress, &mut sink).await?;
+        match sink {
+            DownloadSink::Memory { data, .. } => Ok(data),
+            DownloadSink::PartFile { .. } => Ok(Vec::new()),
         }
     }
 
-    pub(crate) async fn upload(&mut self, dir: &str, file_name: &str, data: &[u8]) -> Result<String> {
+    pub(crate) async fn download_into_sink(
+        &mut self,
+        path: &str,
+        offset: u64,
+        progress: Option<&DownloadProgress>,
+        sink: &mut DownloadSink,
+    ) -> Result<()> {
         match self {
-            Self::Sftp(sftp) => sftp.upload(dir, file_name, data).await,
-            Self::Ftp(ftp) => ftp.upload(dir, file_name, data).await,
-            Self::WebDav(dav) => dav.upload(dir, file_name, data).await,
-            Self::S3(s3) => s3.upload(dir, file_name, data).await,
+            Self::Sftp(sftp) => sftp.download_into_sink(path, offset, progress, sink).await,
+            Self::Ftp(ftp) => ftp.download_into_sink(path, offset, progress, sink).await,
+            Self::WebDav(dav) => dav.download_into_sink(path, offset, progress, sink).await,
+            Self::S3(s3) => s3.download_into_sink(path, offset, progress, sink).await,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) async fn upload(&mut self, dir: &str, file_name: &str, data: &[u8]) -> Result<String> {
+        self.upload_with_resume(dir, file_name, data, false, None).await
+    }
+
+    pub(crate) async fn upload_with_resume(
+        &mut self,
+        dir: &str,
+        file_name: &str,
+        data: &[u8],
+        resume: bool,
+        progress: Option<&DownloadProgress>,
+    ) -> Result<String> {
+        match self {
+            Self::Sftp(sftp) => sftp.upload_with_resume(dir, file_name, data, resume, progress).await,
+            Self::Ftp(ftp) => ftp.upload_with_resume(dir, file_name, data, resume, progress).await,
+            Self::WebDav(dav) => dav.upload_with_progress(dir, file_name, data, progress).await,
+            Self::S3(s3) => s3.upload_with_progress(dir, file_name, data, progress).await,
         }
     }
 
@@ -464,6 +647,52 @@ pub(crate) fn default_downloads_dir() -> Option<PathBuf> {
             return Some(downloads);
         }
         Some(PathBuf::from(home))
+    }
+}
+
+pub(crate) fn sanitize_transfer_id(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric() || *ch == '-' || *ch == '_')
+        .take(48)
+        .collect();
+    (!cleaned.is_empty()).then_some(cleaned)
+}
+
+pub(crate) fn partial_transfers_dir() -> PathBuf {
+    crate::default_data_dir().join("partial-transfers")
+}
+
+pub(crate) fn resolve_download_part_path(
+    save_dir: Option<&Path>,
+    transfer_id: &str,
+) -> Option<PathBuf> {
+    let safe_id = sanitize_transfer_id(transfer_id)?;
+    let short_id = &safe_id[..safe_id.len().min(24)];
+    Some(match save_dir {
+        Some(dir) => dir.join(format!(".shellcrab-{short_id}.part")),
+        None => partial_transfers_dir().join(format!("{safe_id}.part")),
+    })
+}
+
+pub(crate) async fn sweep_stale_partial_transfers() {
+    let dir = partial_transfers_dir();
+    let Ok(mut entries) = tokio::fs::read_dir(&dir).await else {
+        return;
+    };
+    let cutoff = SystemTime::now()
+        .checked_sub(Duration::from_secs(24 * 60 * 60))
+        .unwrap_or(SystemTime::UNIX_EPOCH);
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let Ok(meta) = entry.metadata().await else {
+            continue;
+        };
+        if meta.is_file()
+            && meta.modified().map(|m| m < cutoff).unwrap_or(false)
+        {
+            let _ = tokio::fs::remove_file(entry.path()).await;
+        }
     }
 }
 
@@ -601,5 +830,17 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sanitize_transfer_id_and_part_path_reject_traversal() {
+        assert_eq!(super::sanitize_transfer_id("../abc_123"), Some("abc_123".into()));
+        assert_eq!(super::sanitize_transfer_id("///"), None);
+        assert_eq!(super::sanitize_transfer_id("tr-9f8e-7d6c"), Some("tr-9f8e-7d6c".into()));
+
+        let folder = std::path::Path::new("D:\\Downloads");
+        let p = super::resolve_download_part_path(Some(folder), "tr_001").unwrap();
+        assert_eq!(p, folder.join(".shellcrab-tr_001.part"));
+        assert!(super::resolve_download_part_path(Some(folder), "!!").is_none());
     }
 }

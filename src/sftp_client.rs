@@ -9,7 +9,7 @@ use tokio::{
 
 use crate::{
     SshClientHandler, SshTunnelFailure, open_ssh_client_with_key,
-    remote_files::{DownloadProgress, RemoteFileEntry},
+    remote_files::{DownloadProgress, DownloadSink, MAX_FILE_DOWNLOAD_BYTES, RemoteFileEntry},
 };
 
 const SSH_FXP_INIT: u8 = 1;
@@ -535,16 +535,28 @@ where
         self.download_with_progress(path, max_bytes, None).await
     }
 
+    #[cfg(test)]
     pub(crate) async fn download_with_progress(
         &mut self,
         path: &str,
         max_bytes: usize,
         progress: Option<&DownloadProgress>,
     ) -> Result<Vec<u8>> {
+        let mut sink = DownloadSink::memory(max_bytes);
+        self.download_into_sink(path, 0, progress, &mut sink).await?;
+        Ok(sink.into_memory_vec())
+    }
+
+    pub(crate) async fn download_into_sink(
+        &mut self,
+        path: &str,
+        start_offset: u64,
+        progress: Option<&DownloadProgress>,
+        sink: &mut DownloadSink,
+    ) -> Result<()> {
         let clean = normalize_posix_path(path);
         let handle = self.open_file(&clean, SSH_FXF_READ).await?;
-        let mut offset: u64 = 0;
-        let mut out = Vec::new();
+        let mut offset: u64 = start_offset;
         let mut err_slot: Option<anyhow::Error> = None;
 
         loop {
@@ -586,13 +598,10 @@ where
                     if chunk.is_empty() {
                         break;
                     }
-                    if out.len().saturating_add(chunk.len()) > max_bytes {
-                        err_slot = Some(anyhow::anyhow!(
-                            "Ukuran file melebihi batas unduhan ({max_bytes} byte)."
-                        ));
+                    if let Err(err) = sink.write_chunk(chunk).await {
+                        err_slot = Some(err);
                         break;
                     }
-                    out.extend_from_slice(chunk);
                     offset = offset.saturating_add(chunk.len() as u64);
                     if let Some(p) = progress {
                         p.add_bytes(chunk.len());
@@ -614,22 +623,58 @@ where
             }
         }
 
+        let flush_res = sink.flush().await;
         self.close_handle(&handle).await;
         if let Some(err) = err_slot {
             return Err(err);
         }
-        Ok(out)
+        flush_res?;
+        Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) async fn upload(&mut self, dir: &str, file_name: &str, data: &[u8]) -> Result<String> {
+        self.upload_with_resume(dir, file_name, data, false, None).await
+    }
+
+    pub(crate) async fn upload_with_resume(
+        &mut self,
+        dir: &str,
+        file_name: &str,
+        data: &[u8],
+        resume: bool,
+        progress: Option<&DownloadProgress>,
+    ) -> Result<String> {
         let full_path = join_posix_path(&normalize_posix_path(dir), file_name);
-        let handle = self
-            .open_file(&full_path, SSH_FXF_WRITE | SSH_FXF_CREAT | SSH_FXF_TRUNC)
-            .await?;
-        let mut offset: u64 = 0;
+        let mut start_offset = 0usize;
+        if resume
+            && let Ok(attrs) = self.stat(&full_path).await
+            && !attrs.is_dir()
+        {
+            if attrs.size == data.len() as u64 {
+                if let Some(p) = progress {
+                    p.set_loaded(attrs.size);
+                }
+                return Ok(full_path);
+            }
+            if attrs.size > 0 && (attrs.size as usize) < data.len() {
+                start_offset = attrs.size as usize;
+                if let Some(p) = progress {
+                    p.set_loaded(attrs.size);
+                }
+            }
+        }
+
+        let pflags = if start_offset > 0 {
+            SSH_FXF_WRITE | SSH_FXF_CREAT
+        } else {
+            SSH_FXF_WRITE | SSH_FXF_CREAT | SSH_FXF_TRUNC
+        };
+        let handle = self.open_file(&full_path, pflags).await?;
+        let mut offset: u64 = start_offset as u64;
         let mut write_err: Option<anyhow::Error> = None;
 
-        for chunk in data.chunks(CHUNK_SIZE) {
+        for chunk in data[start_offset..].chunks(CHUNK_SIZE) {
             let mut payload = Vec::with_capacity(16 + handle.len() + chunk.len());
             push_string(&mut payload, &handle);
             payload.extend_from_slice(&offset.to_be_bytes());
@@ -639,6 +684,9 @@ where
                 break;
             }
             offset = offset.saturating_add(chunk.len() as u64);
+            if let Some(p) = progress {
+                p.add_bytes(chunk.len());
+            }
         }
 
         self.close_handle(&handle).await;
@@ -776,24 +824,30 @@ impl SftpSession {
         Ok((resolved, entries))
     }
 
-    #[allow(dead_code)]
-    pub(crate) async fn download(&mut self, path: &str, max_bytes: usize) -> Result<Vec<u8>> {
-        self.download_with_progress(path, max_bytes, None).await
-    }
-
-    pub(crate) async fn download_with_progress(
+    pub(crate) async fn download_into_sink(
         &mut self,
         path: &str,
-        max_bytes: usize,
+        offset: u64,
         progress: Option<&DownloadProgress>,
-    ) -> Result<Vec<u8>> {
+        sink: &mut DownloadSink,
+    ) -> Result<()> {
         self.transport
-            .download_with_progress(path, max_bytes, progress)
+            .download_into_sink(path, offset, progress, sink)
             .await
     }
 
-    pub(crate) async fn upload(&mut self, dir: &str, file_name: &str, data: &[u8]) -> Result<String> {
-        self.transport.upload(dir, file_name, data).await
+    pub(crate) async fn upload_with_resume(
+        &mut self,
+        dir: &str,
+        file_name: &str,
+        data: &[u8],
+        resume: bool,
+        progress: Option<&DownloadProgress>,
+    ) -> Result<String> {
+        let _ = MAX_FILE_DOWNLOAD_BYTES;
+        self.transport
+            .upload_with_resume(dir, file_name, data, resume, progress)
+            .await
     }
 
     pub(crate) async fn mkdir(&mut self, path: &str) -> Result<()> {
@@ -826,8 +880,8 @@ mod tests {
         Cursor, SSH_FILEXFER_ATTR_ACMODTIME, SSH_FILEXFER_ATTR_PERMISSIONS, SSH_FILEXFER_ATTR_SIZE,
         SSH_FX_EOF, SSH_FX_OK, SSH_FXP_ATTRS, SSH_FXP_CLOSE, SSH_FXP_DATA, SSH_FXP_HANDLE,
         SSH_FXP_INIT, SSH_FXP_MKDIR, SSH_FXP_NAME, SSH_FXP_OPEN, SSH_FXP_OPENDIR, SSH_FXP_READ,
-        SSH_FXP_READDIR, SSH_FXP_REALPATH, SSH_FXP_REMOVE, SSH_FXP_RENAME, SSH_FXP_STATUS,
-        SSH_FXP_VERSION, SSH_FXP_WRITE, format_unix_mode, join_posix_path, normalize_posix_path,
+        SSH_FXP_READDIR, SSH_FXP_REALPATH, SSH_FXP_REMOVE, SSH_FXP_RENAME, SSH_FXP_STAT,
+        SSH_FXP_STATUS, SSH_FXP_VERSION, SSH_FXP_WRITE, format_unix_mode, join_posix_path, normalize_posix_path,
         push_string, SftpTransport,
     };
 
@@ -873,7 +927,7 @@ mod tests {
             let mut dirs: Vec<String> = vec!["/home/user/docs".into()];
             let mut readdir_done = false;
             let mut read_done = false;
-            let mut write_buf: Option<(String, Vec<u8>)> = None;
+            let mut write_buf: Option<(String, Vec<u8>, bool)> = None;
 
             while let Some((pkt, body)) = read_frame(&mut server_stream).await {
                 let mut cur = Cursor::new(&body);
@@ -950,13 +1004,42 @@ mod tests {
                             send_frame(&mut server_stream, SSH_FXP_STATUS, &out).await;
                         }
                     }
+                    SSH_FXP_STAT => {
+                        let id = cur.read_u32().unwrap();
+                        let path = cur.read_string().unwrap();
+                        if let Some(data) = files.get(&path) {
+                            let mut out = Vec::new();
+                            out.extend_from_slice(&id.to_be_bytes());
+                            out.extend_from_slice(
+                                &(SSH_FILEXFER_ATTR_SIZE | SSH_FILEXFER_ATTR_PERMISSIONS)
+                                    .to_be_bytes(),
+                            );
+                            out.extend_from_slice(&(data.len() as u64).to_be_bytes());
+                            out.extend_from_slice(&0o100644u32.to_be_bytes());
+                            send_frame(&mut server_stream, SSH_FXP_ATTRS, &out).await;
+                        } else {
+                            let mut out = Vec::new();
+                            out.extend_from_slice(&id.to_be_bytes());
+                            out.extend_from_slice(&SSH_FX_NO_SUCH_FILE_LOCAL.to_be_bytes());
+                            push_string(&mut out, b"missing");
+                            push_string(&mut out, b"");
+                            send_frame(&mut server_stream, SSH_FXP_STATUS, &out).await;
+                        }
+                    }
                     SSH_FXP_OPEN => {
                         let id = cur.read_u32().unwrap();
                         let path = cur.read_string().unwrap();
                         let pflags = cur.read_u32().unwrap();
                         read_done = false;
                         if pflags & super::SSH_FXF_WRITE != 0 {
-                            write_buf = Some((path.clone(), Vec::new()));
+                            let initial = if (pflags & super::SSH_FXF_TRUNC == 0)
+                                && files.contains_key(&path)
+                            {
+                                files[&path].clone()
+                            } else {
+                                Vec::new()
+                            };
+                            write_buf = Some((path.clone(), initial, true));
                         } else if !files.contains_key(&path) {
                             let mut out = Vec::new();
                             out.extend_from_slice(&id.to_be_bytes());
@@ -966,7 +1049,7 @@ mod tests {
                             send_frame(&mut server_stream, SSH_FXP_STATUS, &out).await;
                             continue;
                         } else {
-                            write_buf = Some((path.clone(), files[&path].clone()));
+                            write_buf = Some((path.clone(), files[&path].clone(), false));
                         }
                         let mut out = Vec::new();
                         out.extend_from_slice(&id.to_be_bytes());
@@ -975,9 +1058,15 @@ mod tests {
                     }
                     SSH_FXP_READ => {
                         let id = cur.read_u32().unwrap();
+                        let _h = cur.read_bytes().unwrap();
+                        let off = cur.read_u64().unwrap() as usize;
+                        let _len = cur.read_u32().unwrap();
                         if !read_done {
                             read_done = true;
-                            let bytes = write_buf.as_ref().map(|(_, b)| b.clone()).unwrap_or_default();
+                            let bytes = write_buf
+                                .as_ref()
+                                .map(|(_, b, _)| b.get(off..).unwrap_or(&[]).to_vec())
+                                .unwrap_or_default();
                             let mut out = Vec::new();
                             out.extend_from_slice(&id.to_be_bytes());
                             push_string(&mut out, &bytes);
@@ -994,9 +1083,12 @@ mod tests {
                     SSH_FXP_WRITE => {
                         let id = cur.read_u32().unwrap();
                         let _h = cur.read_bytes().unwrap();
-                        let _off = cur.read_u64().unwrap();
+                        let off = cur.read_u64().unwrap() as usize;
                         let chunk = cur.read_bytes().unwrap();
-                        if let Some((_, buf)) = &mut write_buf {
+                        if let Some((_, buf, true)) = &mut write_buf {
+                            if off < buf.len() {
+                                buf.truncate(off);
+                            }
                             buf.extend_from_slice(chunk);
                         }
                         let mut out = Vec::new();
@@ -1010,10 +1102,11 @@ mod tests {
                         let id = cur.read_u32().unwrap();
                         let h = cur.read_bytes().unwrap();
                         if h == b"file-h"
-                            && let Some((p, data)) = write_buf.take()
-                            && !files.contains_key(&p)
+                            && let Some((p, data, true)) = write_buf.take()
                         {
                             files.insert(p, data);
+                        } else if h == b"file-h" {
+                            write_buf.take();
                         }
                         let mut out = Vec::new();
                         out.extend_from_slice(&id.to_be_bytes());
@@ -1091,6 +1184,30 @@ mod tests {
         transport.delete("/home/user/renamed.txt", false).await.unwrap();
         let err = transport.download("/home/user/renamed.txt", 1024).await.unwrap_err();
         assert!(err.to_string().contains("tidak ditemukan"));
+
+        // Resume SFTP download from offset 6 on hello.txt ("hello-sftp" -> "sftp")
+        let mut sink = crate::remote_files::DownloadSink::memory(1024);
+        sink.write_chunk(b"hello-").await.unwrap();
+        let dl_prog = crate::remote_files::DownloadProgress::default();
+        dl_prog.start_at(6, 10);
+        transport
+            .download_into_sink("/home/user/hello.txt", 6, Some(&dl_prog), &mut sink)
+            .await
+            .unwrap();
+        assert_eq!(sink.into_memory_vec(), b"hello-sftp");
+        assert_eq!(dl_prog.snapshot().loaded_bytes, 10);
+
+        // Resume SFTP upload from partial remote file without truncating
+        transport.upload("/home/user", "resumable.bin", b"abc-").await.unwrap();
+        let up_prog = crate::remote_files::DownloadProgress::default();
+        up_prog.start(9);
+        transport
+            .upload_with_resume("/home/user", "resumable.bin", b"abc-12345", true, Some(&up_prog))
+            .await
+            .unwrap();
+        assert_eq!(up_prog.snapshot().loaded_bytes, 9);
+        let final_up = transport.download("/home/user/resumable.bin", 1024).await.unwrap();
+        assert_eq!(&final_up, b"abc-12345");
 
         drop(transport);
         let _ = server_task.await;

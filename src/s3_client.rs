@@ -2,13 +2,16 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{DateTime, Utc};
-use reqwest::{Method, header};
+use reqwest::{Method, StatusCode, header};
 use sha2::{Digest, Sha256};
 use url::Url;
 
 use crate::{
     ensure_rustls_provider,
-    remote_files::{DownloadProgress, RemoteFileEntry, read_reqwest_body_with_progress},
+    remote_files::{
+        DownloadProgress, DownloadSink, MAX_FILE_DOWNLOAD_BYTES, RemoteFileEntry,
+        read_reqwest_body_into_sink,
+    },
     xml_util::parse_xml,
 };
 
@@ -574,31 +577,63 @@ impl S3Session {
         Ok(keys)
     }
 
-    #[allow(dead_code)]
-    pub(crate) async fn download(&self, key: &str, max_bytes: usize) -> Result<Vec<u8>> {
-        self.download_with_progress(key, max_bytes, None).await
-    }
-
-    pub(crate) async fn download_with_progress(
+    pub(crate) async fn download_into_sink(
         &self,
         key: &str,
-        max_bytes: usize,
+        offset: u64,
         progress: Option<&DownloadProgress>,
-    ) -> Result<Vec<u8>> {
+        sink: &mut DownloadSink,
+    ) -> Result<()> {
         let clean_key = normalize_s3_key(key);
         ensure!(!clean_key.is_empty(), "Key objek S3 tidak boleh kosong.");
-        let resp = self
-            .send_signed(Method::GET, &clean_key, &[], &[], Vec::new())
-            .await?;
-        let status = resp.status();
-        if !status.is_success() {
-            let text = resp.text().await.unwrap_or_default();
-            bail!("{}", parse_s3_error(&text, status.as_u16()));
+        let mut attempt_offset = offset;
+        for attempt in 0..2 {
+            let range_val = (attempt_offset > 0).then(|| format!("bytes={attempt_offset}-"));
+            let extra_headers: Vec<(&str, &str)> = match &range_val {
+                Some(v) => vec![("range", v.as_str())],
+                None => Vec::new(),
+            };
+            let resp = self
+                .send_signed(Method::GET, &clean_key, &[], &extra_headers, Vec::new())
+                .await?;
+            let status = resp.status();
+            if attempt == 0 && attempt_offset > 0 && status == StatusCode::RANGE_NOT_SATISFIABLE {
+                sink.reset_to_zero().await?;
+                if let Some(p) = progress {
+                    p.set_loaded(0);
+                }
+                attempt_offset = 0;
+                continue;
+            }
+            if !status.is_success() {
+                let text = resp.text().await.unwrap_or_default();
+                bail!("{}", parse_s3_error(&text, status.as_u16()));
+            }
+            if attempt_offset > 0 && status == StatusCode::OK {
+                sink.reset_to_zero().await?;
+                if let Some(p) = progress {
+                    p.set_loaded(0);
+                }
+            }
+            return read_reqwest_body_into_sink(
+                resp,
+                MAX_FILE_DOWNLOAD_BYTES,
+                progress,
+                sink,
+                "Gagal mengunduh objek S3.",
+            )
+            .await;
         }
-        read_reqwest_body_with_progress(resp, max_bytes, progress, "Gagal mengunduh objek S3.").await
+        anyhow::bail!("Gagal melanjutkan unduhan S3.");
     }
 
-    pub(crate) async fn upload(&self, prefix: &str, file_name: &str, data: &[u8]) -> Result<String> {
+    pub(crate) async fn upload_with_progress(
+        &self,
+        prefix: &str,
+        file_name: &str,
+        data: &[u8],
+        progress: Option<&DownloadProgress>,
+    ) -> Result<String> {
         let clean_prefix = normalize_s3_prefix(prefix);
         let full_key = format!("{clean_prefix}{}", file_name.trim_matches('/'));
         let resp = self
@@ -608,6 +643,9 @@ impl S3Session {
         if !status.is_success() {
             let text = resp.text().await.unwrap_or_default();
             bail!("{}", parse_s3_error(&text, status.as_u16()));
+        }
+        if let Some(p) = progress {
+            p.set_loaded(data.len() as u64);
         }
         Ok(full_key)
     }

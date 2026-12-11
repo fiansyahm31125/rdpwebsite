@@ -8,7 +8,10 @@ use url::Url;
 
 use crate::{
     ensure_rustls_provider,
-    remote_files::{DownloadProgress, RemoteFileEntry, read_reqwest_body_with_progress},
+    remote_files::{
+        DownloadProgress, DownloadSink, MAX_FILE_DOWNLOAD_BYTES, RemoteFileEntry,
+        read_reqwest_body_into_sink,
+    },
     sftp_client::{join_posix_path, normalize_posix_path},
     xml_util::parse_xml,
 };
@@ -310,31 +313,57 @@ impl WebDavSession {
         Ok((dir, entries))
     }
 
-    #[allow(dead_code)]
-    pub(crate) async fn download(&self, path: &str, max_bytes: usize) -> Result<Vec<u8>> {
-        self.download_with_progress(path, max_bytes, None).await
-    }
-
-    pub(crate) async fn download_with_progress(
+    pub(crate) async fn download_into_sink(
         &self,
         path: &str,
-        max_bytes: usize,
+        offset: u64,
         progress: Option<&DownloadProgress>,
-    ) -> Result<Vec<u8>> {
+        sink: &mut DownloadSink,
+    ) -> Result<()> {
         let url = resolve_webdav_url(&self.base_url, path, false)?;
-        let resp = self
-            .apply_auth(self.client.get(url))
-            .send()
-            .await
-            .context("Gagal mengunduh file WebDAV.")?;
-        if !resp.status().is_success() {
-            return Err(Self::map_http_error(resp.status(), "mengunduh file"));
+        let mut attempt_offset = offset;
+        for attempt in 0..2 {
+            let mut req = self.apply_auth(self.client.get(url.clone()));
+            if attempt_offset > 0 {
+                req = req.header(header::RANGE, format!("bytes={attempt_offset}-"));
+            }
+            let resp = req.send().await.context("Gagal mengunduh file WebDAV.")?;
+            if attempt == 0 && attempt_offset > 0 && resp.status() == StatusCode::RANGE_NOT_SATISFIABLE {
+                sink.reset_to_zero().await?;
+                if let Some(p) = progress {
+                    p.set_loaded(0);
+                }
+                attempt_offset = 0;
+                continue;
+            }
+            if !resp.status().is_success() {
+                return Err(Self::map_http_error(resp.status(), "mengunduh file"));
+            }
+            if attempt_offset > 0 && resp.status() == StatusCode::OK {
+                sink.reset_to_zero().await?;
+                if let Some(p) = progress {
+                    p.set_loaded(0);
+                }
+            }
+            return read_reqwest_body_into_sink(
+                resp,
+                MAX_FILE_DOWNLOAD_BYTES,
+                progress,
+                sink,
+                "Gagal membaca data file WebDAV.",
+            )
+            .await;
         }
-        read_reqwest_body_with_progress(resp, max_bytes, progress, "Gagal membaca data file WebDAV.")
-            .await
+        anyhow::bail!("Gagal melanjutkan unduhan WebDAV.");
     }
 
-    pub(crate) async fn upload(&self, dir: &str, file_name: &str, data: &[u8]) -> Result<String> {
+    pub(crate) async fn upload_with_progress(
+        &self,
+        dir: &str,
+        file_name: &str,
+        data: &[u8],
+        progress: Option<&DownloadProgress>,
+    ) -> Result<String> {
         let full_path = join_posix_path(&normalize_posix_path(dir), file_name);
         let url = resolve_webdav_url(&self.base_url, &full_path, false)?;
         let resp = self
@@ -346,6 +375,9 @@ impl WebDavSession {
             .context("Gagal mengunggah file ke WebDAV.")?;
         if !resp.status().is_success() {
             return Err(Self::map_http_error(resp.status(), "mengunggah file"));
+        }
+        if let Some(p) = progress {
+            p.set_loaded(data.len() as u64);
         }
         Ok(full_path)
     }

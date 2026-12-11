@@ -9,7 +9,7 @@ use tokio::{
 };
 
 use crate::{
-    remote_files::{DownloadProgress, RemoteFileEntry},
+    remote_files::{DownloadProgress, DownloadSink, RemoteFileEntry},
     sftp_client::{join_posix_path, normalize_posix_path},
 };
 
@@ -83,40 +83,84 @@ enum FtpDataStream {
 
 impl FtpDataStream {
     async fn read_all(
-        mut self,
+        self,
         max_bytes: usize,
         progress: Option<&DownloadProgress>,
     ) -> Result<Vec<u8>> {
-        let mut out = Vec::new();
+        let mut sink = DownloadSink::memory(max_bytes);
+        self.read_into_sink(&mut sink, progress).await?;
+        Ok(match sink {
+            DownloadSink::Memory { data, .. } => data,
+            DownloadSink::PartFile { .. } => Vec::new(),
+        })
+    }
+
+    async fn read_into_sink(
+        mut self,
+        sink: &mut DownloadSink,
+        progress: Option<&DownloadProgress>,
+    ) -> Result<()> {
         let mut buf = [0u8; 32 * 1024];
         loop {
-            let n = match &mut self {
-                Self::Plain(s) => s.read(&mut buf).await?,
-                Self::Tls(s) => s.read(&mut buf).await?,
+            let read_res = timeout(Duration::from_secs(60), async {
+                match &mut self {
+                    Self::Plain(s) => s.read(&mut buf).await,
+                    Self::Tls(s) => s.read(&mut buf).await,
+                }
+            })
+            .await;
+            let n = match read_res {
+                Ok(Ok(0)) => break,
+                Ok(Ok(n)) => n,
+                Ok(Err(err)) => {
+                    let _ = sink.flush().await;
+                    return Err(err).context("Koneksi data FTP terputus saat mengunduh.");
+                }
+                Err(_) => {
+                    let _ = sink.flush().await;
+                    bail!("Timeout membaca data FTP (koneksi terhenti).");
+                }
             };
-            if n == 0 {
-                break;
+            if let Err(err) = sink.write_chunk(&buf[..n]).await {
+                let _ = sink.flush().await;
+                return Err(err);
             }
-            if out.len().saturating_add(n) > max_bytes {
-                bail!("Ukuran data melebihi batas maksimum ({max_bytes} byte).");
-            }
-            out.extend_from_slice(&buf[..n]);
             if let Some(p) = progress {
                 p.add_bytes(n);
             }
         }
-        Ok(out)
+        sink.flush().await?;
+        Ok(())
     }
 
-    async fn write_all_and_close(mut self, data: &[u8]) -> Result<()> {
+    async fn write_all_and_close(
+        mut self,
+        data: &[u8],
+        progress: Option<&DownloadProgress>,
+    ) -> Result<()> {
+        for chunk in data.chunks(32 * 1024) {
+            let res = timeout(Duration::from_secs(60), async {
+                match &mut self {
+                    Self::Plain(s) => s.write_all(chunk).await,
+                    Self::Tls(s) => s.write_all(chunk).await,
+                }
+            })
+            .await;
+            match res {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => return Err(err).context("Koneksi data FTP terputus saat mengunggah."),
+                Err(_) => bail!("Timeout mengirim data ke server FTP."),
+            }
+            if let Some(p) = progress {
+                p.add_bytes(chunk.len());
+            }
+        }
         match &mut self {
             Self::Plain(s) => {
-                s.write_all(data).await?;
                 s.flush().await?;
                 s.shutdown().await?;
             }
             Self::Tls(s) => {
-                s.write_all(data).await?;
                 s.flush().await?;
                 s.shutdown().await?;
             }
@@ -616,15 +660,57 @@ impl FtpSession {
         self.download_with_progress(path, max_bytes, None).await
     }
 
+    pub(crate) async fn size(&mut self, path: &str) -> Result<Option<u64>> {
+        let clean = normalize_posix_path(path);
+        ensure_valid_ftp_arg(&clean)?;
+        self.control.write_command(&format!("SIZE {clean}")).await?;
+        let reply = read_ftp_reply(&mut self.control).await?;
+        if reply.code == 213 {
+            let parsed = reply
+                .text
+                .split_whitespace()
+                .next()
+                .and_then(|s| s.parse::<u64>().ok());
+            return Ok(parsed);
+        }
+        Ok(None)
+    }
+
+    #[allow(dead_code)]
     pub(crate) async fn download_with_progress(
         &mut self,
         path: &str,
         max_bytes: usize,
         progress: Option<&DownloadProgress>,
     ) -> Result<Vec<u8>> {
+        let mut sink = DownloadSink::memory(max_bytes);
+        self.download_into_sink(path, 0, progress, &mut sink).await?;
+        Ok(match sink {
+            DownloadSink::Memory { data, .. } => data,
+            DownloadSink::PartFile { .. } => Vec::new(),
+        })
+    }
+
+    pub(crate) async fn download_into_sink(
+        &mut self,
+        path: &str,
+        offset: u64,
+        progress: Option<&DownloadProgress>,
+        sink: &mut DownloadSink,
+    ) -> Result<()> {
         let clean = normalize_posix_path(path);
         ensure_valid_ftp_arg(&clean)?;
         let data_stream = self.open_data_stream().await?;
+        if offset > 0 {
+            self.control.write_command(&format!("REST {offset}")).await?;
+            let rest_reply = read_ftp_reply(&mut self.control).await?;
+            if rest_reply.code != 350 {
+                sink.reset_to_zero().await?;
+                if let Some(p) = progress {
+                    p.set_loaded(0);
+                }
+            }
+        }
         self.control.write_command(&format!("RETR {clean}")).await?;
         let start = read_ftp_reply(&mut self.control).await?;
         ensure!(
@@ -632,35 +718,69 @@ impl FtpSession {
             "Gagal mengunduh file FTP: {}",
             start.text
         );
-        let bytes = timeout(Duration::from_secs(120), data_stream.read_all(max_bytes, progress))
-            .await
-            .context("Timeout mengunduh file FTP.")??;
+        data_stream.read_into_sink(sink, progress).await?;
         let done = read_ftp_reply(&mut self.control).await?;
         ensure!(
             (200..300).contains(&done.code),
             "Transfer unduh FTP tidak lengkap: {}",
             done.text
         );
-        Ok(bytes)
+        Ok(())
     }
 
+    #[allow(dead_code)]
     pub(crate) async fn upload(&mut self, dir: &str, file_name: &str, data: &[u8]) -> Result<String> {
+        self.upload_with_resume(dir, file_name, data, false, None).await
+    }
+
+    pub(crate) async fn upload_with_resume(
+        &mut self,
+        dir: &str,
+        file_name: &str,
+        data: &[u8],
+        resume: bool,
+        progress: Option<&DownloadProgress>,
+    ) -> Result<String> {
         let clean_dir = normalize_posix_path(dir);
         let full_path = join_posix_path(&clean_dir, file_name);
         ensure_valid_ftp_arg(&full_path)?;
+
+        let mut offset = 0usize;
+        if resume
+            && let Some(remote_len) = self.size(&full_path).await.ok().flatten()
+        {
+            if remote_len == data.len() as u64 {
+                if let Some(p) = progress {
+                    p.set_loaded(remote_len);
+                }
+                return Ok(full_path);
+            }
+            if remote_len > 0 && (remote_len as usize) < data.len() {
+                offset = remote_len as usize;
+                if let Some(p) = progress {
+                    p.set_loaded(remote_len);
+                }
+            } else if let Some(p) = progress {
+                p.set_loaded(0);
+            }
+        }
+
         let data_stream = self.open_data_stream().await?;
-        self.control
-            .write_command(&format!("STOR {full_path}"))
-            .await?;
+        let cmd = if offset > 0 {
+            format!("APPE {full_path}")
+        } else {
+            format!("STOR {full_path}")
+        };
+        self.control.write_command(&cmd).await?;
         let start = read_ftp_reply(&mut self.control).await?;
         ensure!(
             start.code == 150 || start.code == 125,
             "Server FTP menolak upload: {}",
             start.text
         );
-        timeout(Duration::from_secs(120), data_stream.write_all_and_close(data))
-            .await
-            .context("Timeout mengunggah file ke server FTP.")??;
+        data_stream
+            .write_all_and_close(&data[offset..], progress)
+            .await?;
         let done = read_ftp_reply(&mut self.control).await?;
         ensure!(
             (200..300).contains(&done.code),
@@ -793,6 +913,7 @@ mod tests {
 
             let mut data_listener: Option<TcpListener> = None;
             let mut stored = Vec::<u8>::new();
+            let mut rest_offset: usize = 0;
             let mut line = String::new();
             while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
                 let cmd = line.trim_end_matches(['\r', '\n']).to_string();
@@ -809,6 +930,15 @@ mod tests {
                     tx.write_all(b"200 OK\r\n").await.unwrap();
                 } else if cmd == "PWD" {
                     tx.write_all(b"257 \"/srv/data\" is current directory\r\n")
+                        .await
+                        .unwrap();
+                } else if cmd.starts_with("SIZE ") {
+                    tx.write_all(format!("213 {}\r\n", stored.len()).as_bytes())
+                        .await
+                        .unwrap();
+                } else if cmd.starts_with("REST ") {
+                    rest_offset = cmd[5..].trim().parse::<usize>().unwrap_or(0);
+                    tx.write_all(format!("350 Restarting at {rest_offset}\r\n").as_bytes())
                         .await
                         .unwrap();
                 } else if cmd == "EPSV" {
@@ -836,12 +966,21 @@ mod tests {
                     stored.clear();
                     ds.read_to_end(&mut stored).await.unwrap();
                     tx.write_all(b"226 Store complete\r\n").await.unwrap();
+                } else if cmd.starts_with("APPE ") {
+                    tx.write_all(b"150 Ok to append data\r\n").await.unwrap();
+                    let (mut ds, _) = data_listener.take().unwrap().accept().await.unwrap();
+                    let mut extra = Vec::new();
+                    ds.read_to_end(&mut extra).await.unwrap();
+                    stored.extend_from_slice(&extra);
+                    tx.write_all(b"226 Append complete\r\n").await.unwrap();
                 } else if cmd.starts_with("RETR ") {
                     tx.write_all(b"150 Opening BINARY mode data connection\r\n")
                         .await
                         .unwrap();
                     let (mut ds, _) = data_listener.take().unwrap().accept().await.unwrap();
-                    ds.write_all(&stored).await.unwrap();
+                    let off = rest_offset.min(stored.len());
+                    rest_offset = 0;
+                    ds.write_all(&stored[off..]).await.unwrap();
                     drop(ds);
                     tx.write_all(b"226 Transfer complete\r\n").await.unwrap();
                 } else if cmd.starts_with("MKD ") {
@@ -887,6 +1026,29 @@ mod tests {
             .unwrap();
         assert_eq!(&downloaded, b"payload-123");
         assert_eq!(progress.snapshot().loaded_bytes, 11);
+
+        // Resume download from offset 8 ("123") via FTP REST
+        let mut sink = crate::remote_files::DownloadSink::memory(1024);
+        sink.write_chunk(b"payload-").await.unwrap();
+        let dl_prog = crate::remote_files::DownloadProgress::default();
+        dl_prog.start_at(8, 11);
+        ftp.download_into_sink("/srv/data/up.txt", 8, Some(&dl_prog), &mut sink)
+            .await
+            .unwrap();
+        assert_eq!(sink.into_memory_vec(), b"payload-123");
+        assert_eq!(dl_prog.snapshot().loaded_bytes, 11);
+
+        // Upload partial first ("part-"), then resume with full payload ("part-resumed") via SIZE + APPE
+        ftp.upload("/srv/data", "partial.bin", b"part-").await.unwrap();
+        let up_prog = crate::remote_files::DownloadProgress::default();
+        up_prog.start(12);
+        ftp.upload_with_resume("/srv/data", "partial.bin", b"part-resumed", true, Some(&up_prog))
+            .await
+            .unwrap();
+        assert_eq!(up_prog.snapshot().loaded_bytes, 12);
+        let full_resumed = ftp.download_with_progress("/srv/data/partial.bin", 1024, None).await.unwrap();
+        assert_eq!(&full_resumed, b"part-resumed");
+        ftp.delete("/srv/data/partial.bin", false).await.unwrap();
 
         ftp.mkdir("/srv/data/newdir").await.unwrap();
         ftp.rename("/srv/data/up.txt", "/srv/data/moved.txt").await.unwrap();

@@ -194,3 +194,21 @@ export function formatDownloadLocationLabel({ mode = 'ask', dir = '', canPickDir
   }
   return 'Tanya';
 }
+
+export function isTransientTransferError(status = 0, message = '', online = true) {
+  if (!online) return true;
+  const code = Number(status) || 0;
+  const msg = String(message || '');
+  if (code === 400 || code === 403 || code === 404) return false;
+  if (/530\s+login|autentikasi|ditolak|tidak ditemukan|tidak valid|melebihi batas/i.test(msg)) {
+    return false;
+  }
+  if (code === 0 || code === 401 || code === 408 || code === 429 || code === 502 || code === 503 || code === 504) {
+    return true;
+  }
+  return /network|failed to fetch|load failed|timeout|timed out|terputus|terhenti|melambat|reset|broken pipe|eof|connection|offline|tidak dapat dijangkau|berakhir/i.test(msg);
+}
+
+export function transferRetryDelayMs(attempt = 0) {
+  return Math.min(10000, 2000 * (2 ** Math.max(0, Number(attempt) || 0)));
+}
