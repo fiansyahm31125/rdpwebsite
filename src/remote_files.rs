@@ -1,6 +1,10 @@
 use std::{
     collections::HashMap,
-    sync::Arc,
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -111,8 +115,94 @@ pub(crate) enum FileSessionBackend {
 
 pub(crate) struct ActiveFileSession {
     pub backend: Arc<Mutex<FileSessionBackend>>,
+    pub download_progress: Arc<DownloadProgress>,
     pub last_used: Instant,
     pub _permit: OwnedSemaphorePermit,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct DownloadProgress {
+    active: AtomicBool,
+    loaded_bytes: AtomicU64,
+    total_bytes: AtomicU64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct DownloadProgressSnapshot {
+    pub active: bool,
+    pub loaded_bytes: u64,
+    pub total_bytes: u64,
+}
+
+impl DownloadProgress {
+    pub(crate) fn start(&self, total_bytes: u64) {
+        self.loaded_bytes.store(0, Ordering::Release);
+        self.total_bytes.store(total_bytes, Ordering::Release);
+        self.active.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn set_total_if_unset(&self, total_bytes: u64) {
+        if total_bytes > 0 {
+            let _ = self.total_bytes.compare_exchange(
+                0,
+                total_bytes,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+        }
+    }
+
+    pub(crate) fn add_bytes(&self, bytes: usize) {
+        if bytes > 0 {
+            self.loaded_bytes.fetch_add(bytes as u64, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn finish(&self) {
+        self.active.store(false, Ordering::Release);
+    }
+
+    pub(crate) fn snapshot(&self) -> DownloadProgressSnapshot {
+        DownloadProgressSnapshot {
+            active: self.active.load(Ordering::Acquire),
+            loaded_bytes: self.loaded_bytes.load(Ordering::Acquire),
+            total_bytes: self.total_bytes.load(Ordering::Acquire),
+        }
+    }
+}
+
+pub(crate) async fn read_reqwest_body_with_progress(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+    progress: Option<&DownloadProgress>,
+    context_msg: &str,
+) -> Result<Vec<u8>> {
+    if let Some(len) = resp.content_length() {
+        anyhow::ensure!(
+            len as usize <= max_bytes,
+            "Ukuran file melebihi batas unduhan ({max_bytes} byte)."
+        );
+        if let Some(p) = progress {
+            p.set_total_if_unset(len);
+        }
+    }
+    let mut out = Vec::with_capacity(
+        resp.content_length()
+            .map(|n| (n as usize).min(max_bytes))
+            .unwrap_or(0),
+    );
+    while let Some(chunk) = resp.chunk().await.with_context(|| context_msg.to_string())? {
+        anyhow::ensure!(
+            out.len().saturating_add(chunk.len()) <= max_bytes,
+            "Ukuran file melebihi batas unduhan ({max_bytes} byte)."
+        );
+        out.extend_from_slice(&chunk);
+        if let Some(p) = progress {
+            p.add_bytes(chunk.len());
+        }
+    }
+    Ok(out)
 }
 
 impl FileSessionBackend {
@@ -231,12 +321,21 @@ impl FileSessionBackend {
         }
     }
 
+    #[allow(dead_code)]
     pub(crate) async fn download(&mut self, path: &str) -> Result<Vec<u8>> {
+        self.download_with_progress(path, None).await
+    }
+
+    pub(crate) async fn download_with_progress(
+        &mut self,
+        path: &str,
+        progress: Option<&DownloadProgress>,
+    ) -> Result<Vec<u8>> {
         match self {
-            Self::Sftp(sftp) => sftp.download(path, MAX_FILE_DOWNLOAD_BYTES).await,
-            Self::Ftp(ftp) => ftp.download(path, MAX_FILE_DOWNLOAD_BYTES).await,
-            Self::WebDav(dav) => dav.download(path, MAX_FILE_DOWNLOAD_BYTES).await,
-            Self::S3(s3) => s3.download(path, MAX_FILE_DOWNLOAD_BYTES).await,
+            Self::Sftp(sftp) => sftp.download_with_progress(path, MAX_FILE_DOWNLOAD_BYTES, progress).await,
+            Self::Ftp(ftp) => ftp.download_with_progress(path, MAX_FILE_DOWNLOAD_BYTES, progress).await,
+            Self::WebDav(dav) => dav.download_with_progress(path, MAX_FILE_DOWNLOAD_BYTES, progress).await,
+            Self::S3(s3) => s3.download_with_progress(path, MAX_FILE_DOWNLOAD_BYTES, progress).await,
         }
     }
 
@@ -337,6 +436,62 @@ impl FileSessionBackend {
     }
 }
 
+pub(crate) fn default_downloads_dir() -> Option<PathBuf> {
+    #[cfg(target_os = "android")]
+    {
+        return None;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let home = std::env::var_os("USERPROFILE").filter(|v| !v.is_empty())?;
+        let downloads = PathBuf::from(&home).join("Downloads");
+        if downloads.is_dir() {
+            return Some(downloads);
+        }
+        return Some(PathBuf::from(home));
+    }
+    #[cfg(all(unix, not(target_os = "android")))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_DOWNLOAD_DIR").filter(|v| !v.is_empty()) {
+            let p = PathBuf::from(xdg);
+            if p.is_dir() {
+                return Some(p);
+            }
+        }
+        let home = std::env::var_os("HOME").filter(|v| !v.is_empty())?;
+        let downloads = PathBuf::from(&home).join("Downloads");
+        if downloads.is_dir() {
+            return Some(downloads);
+        }
+        Some(PathBuf::from(home))
+    }
+}
+
+pub(crate) fn resolve_unique_save_path(dir: &Path, file_name: &str) -> PathBuf {
+    let candidate = dir.join(file_name);
+    if !candidate.exists() {
+        return candidate;
+    }
+    let path_obj = Path::new(file_name);
+    let stem = path_obj
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("file");
+    let ext = path_obj.extension().and_then(|s| s.to_str());
+    for index in 1..10_000 {
+        let numbered = match ext {
+            Some(ext) if !ext.is_empty() => format!("{stem} ({index}).{ext}"),
+            _ => format!("{stem} ({index})"),
+        };
+        let next = dir.join(numbered);
+        if !next.exists() {
+            return next;
+        }
+    }
+    candidate
+}
+
 pub(crate) fn parse_file_upload_envelope(body: &[u8]) -> Result<(FileUploadMeta, &[u8])> {
     ensure!(body.len() >= 4, "Payload upload tidak lengkap.");
     let meta_len = u32::from_be_bytes([body[0], body[1], body[2], body[3]]) as usize;
@@ -394,5 +549,57 @@ mod tests {
         assert_eq!(parsed.path, "/uploads");
         assert_eq!(parsed.file_name, "report.csv");
         assert_eq!(payload, b"col1,col2\n1,2\n");
+    }
+
+    #[test]
+    fn download_progress_tracks_bytes_and_resets_cleanly() {
+        let progress = super::DownloadProgress::default();
+        assert!(!progress.snapshot().active);
+        progress.start(0);
+        progress.set_total_if_unset(4096);
+        progress.add_bytes(1024);
+        progress.add_bytes(512);
+        assert_eq!(
+            progress.snapshot(),
+            super::DownloadProgressSnapshot {
+                active: true,
+                loaded_bytes: 1536,
+                total_bytes: 4096,
+            }
+        );
+        progress.finish();
+        assert_eq!(progress.snapshot().active, false);
+        assert_eq!(progress.snapshot().loaded_bytes, 1536);
+    }
+
+    #[test]
+    fn resolve_unique_save_path_avoids_overwrite_collisions() {
+        let dir = std::env::temp_dir().join(format!(
+            "shellcrab-save-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = super::resolve_unique_save_path(&dir, "report.csv");
+        assert_eq!(first, dir.join("report.csv"));
+        std::fs::write(&first, b"a").unwrap();
+
+        let second = super::resolve_unique_save_path(&dir, "report.csv");
+        assert_eq!(second, dir.join("report (1).csv"));
+        std::fs::write(&second, b"b").unwrap();
+
+        let third = super::resolve_unique_save_path(&dir, "report.csv");
+        assert_eq!(third, dir.join("report (2).csv"));
+
+        let no_ext = super::resolve_unique_save_path(&dir, "README");
+        std::fs::write(&no_ext, b"c").unwrap();
+        assert_eq!(
+            super::resolve_unique_save_path(&dir, "README"),
+            dir.join("README (1)")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

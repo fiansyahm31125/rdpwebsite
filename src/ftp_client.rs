@@ -9,7 +9,7 @@ use tokio::{
 };
 
 use crate::{
-    remote_files::RemoteFileEntry,
+    remote_files::{DownloadProgress, RemoteFileEntry},
     sftp_client::{join_posix_path, normalize_posix_path},
 };
 
@@ -82,7 +82,11 @@ enum FtpDataStream {
 }
 
 impl FtpDataStream {
-    async fn read_all(mut self, max_bytes: usize) -> Result<Vec<u8>> {
+    async fn read_all(
+        mut self,
+        max_bytes: usize,
+        progress: Option<&DownloadProgress>,
+    ) -> Result<Vec<u8>> {
         let mut out = Vec::new();
         let mut buf = [0u8; 32 * 1024];
         loop {
@@ -97,6 +101,9 @@ impl FtpDataStream {
                 bail!("Ukuran data melebihi batas maksimum ({max_bytes} byte).");
             }
             out.extend_from_slice(&buf[..n]);
+            if let Some(p) = progress {
+                p.add_bytes(n);
+            }
         }
         Ok(out)
     }
@@ -570,7 +577,7 @@ impl FtpSession {
             "Server FTP menolak LIST: {}",
             start.text
         );
-        let raw_bytes = timeout(Duration::from_secs(60), data_stream.read_all(8 * 1024 * 1024))
+        let raw_bytes = timeout(Duration::from_secs(60), data_stream.read_all(8 * 1024 * 1024, None))
             .await
             .context("Timeout membaca daftar file FTP.")??;
         let done = read_ftp_reply(&mut self.control).await?;
@@ -591,7 +598,7 @@ impl FtpSession {
             drop(data_stream);
             bail!("MLSD tidak didukung: {}", start.text);
         }
-        let raw_bytes = timeout(Duration::from_secs(60), data_stream.read_all(8 * 1024 * 1024))
+        let raw_bytes = timeout(Duration::from_secs(60), data_stream.read_all(8 * 1024 * 1024, None))
             .await
             .context("Timeout membaca MLSD FTP.")??;
         let done = read_ftp_reply(&mut self.control).await?;
@@ -604,7 +611,17 @@ impl FtpSession {
         Ok(parse_mlsd_listing(&text, dir))
     }
 
+    #[allow(dead_code)]
     pub(crate) async fn download(&mut self, path: &str, max_bytes: usize) -> Result<Vec<u8>> {
+        self.download_with_progress(path, max_bytes, None).await
+    }
+
+    pub(crate) async fn download_with_progress(
+        &mut self,
+        path: &str,
+        max_bytes: usize,
+        progress: Option<&DownloadProgress>,
+    ) -> Result<Vec<u8>> {
         let clean = normalize_posix_path(path);
         ensure_valid_ftp_arg(&clean)?;
         let data_stream = self.open_data_stream().await?;
@@ -615,7 +632,7 @@ impl FtpSession {
             "Gagal mengunduh file FTP: {}",
             start.text
         );
-        let bytes = timeout(Duration::from_secs(120), data_stream.read_all(max_bytes))
+        let bytes = timeout(Duration::from_secs(120), data_stream.read_all(max_bytes, progress))
             .await
             .context("Timeout mengunduh file FTP.")??;
         let done = read_ftp_reply(&mut self.control).await?;
@@ -862,8 +879,14 @@ mod tests {
         assert!(entries.iter().any(|e| e.name == "a.txt" && e.size == 5));
 
         ftp.upload("/srv/data", "up.txt", b"payload-123").await.unwrap();
-        let downloaded = ftp.download("/srv/data/up.txt", 1024).await.unwrap();
+        let progress = crate::remote_files::DownloadProgress::default();
+        progress.start(11);
+        let downloaded = ftp
+            .download_with_progress("/srv/data/up.txt", 1024, Some(&progress))
+            .await
+            .unwrap();
         assert_eq!(&downloaded, b"payload-123");
+        assert_eq!(progress.snapshot().loaded_bytes, 11);
 
         ftp.mkdir("/srv/data/newdir").await.unwrap();
         ftp.rename("/srv/data/up.txt", "/srv/data/moved.txt").await.unwrap();

@@ -16,7 +16,11 @@ mod desktop {
         response::{IntoResponse, Response},
     };
     use serde::{Deserialize, Serialize};
-    use tauri::{AppHandle, Manager, RunEvent, WebviewUrl, WebviewWindowBuilder, ipc::Channel};
+    use tauri::{
+        AppHandle, Manager, RunEvent, WebviewUrl, WebviewWindowBuilder,
+        ipc::Channel,
+        window::{ProgressBarState, ProgressBarStatus},
+    };
     use tauri_plugin_updater::{Update, UpdaterExt};
     use tokio::{
         sync::{Mutex, watch},
@@ -716,6 +720,27 @@ mod desktop {
     }
 
     #[tauri::command]
+    pub(crate) fn set_taskbar_progress(
+        window: tauri::Window,
+        status: String,
+        progress: Option<u64>,
+    ) -> Result<(), String> {
+        let parsed = match status.trim().to_ascii_lowercase().as_str() {
+            "normal" => ProgressBarStatus::Normal,
+            "indeterminate" => ProgressBarStatus::Indeterminate,
+            "paused" => ProgressBarStatus::Paused,
+            "error" => ProgressBarStatus::Error,
+            _ => ProgressBarStatus::None,
+        };
+        window
+            .set_progress_bar(ProgressBarState {
+                status: Some(parsed),
+                progress: progress.map(|value| value.min(100)),
+            })
+            .map_err(|error| format!("Gagal memperbarui progres taskbar: {error}"))
+    }
+
+    #[tauri::command]
     pub(crate) async fn set_updater_token(
         state: tauri::State<'_, UpdaterState>,
         token: String,
@@ -852,6 +877,7 @@ mod desktop {
                 set_web_mode,
                 open_web_mode_url,
                 open_releases_page,
+                set_taskbar_progress,
                 set_updater_token,
                 check_app_update,
                 install_app_update,

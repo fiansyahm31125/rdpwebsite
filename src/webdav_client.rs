@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use chrono::{DateTime, Utc};
 use reqwest::{Method, StatusCode, header};
@@ -8,7 +8,7 @@ use url::Url;
 
 use crate::{
     ensure_rustls_provider,
-    remote_files::RemoteFileEntry,
+    remote_files::{DownloadProgress, RemoteFileEntry, read_reqwest_body_with_progress},
     sftp_client::{join_posix_path, normalize_posix_path},
     xml_util::parse_xml,
 };
@@ -310,7 +310,17 @@ impl WebDavSession {
         Ok((dir, entries))
     }
 
+    #[allow(dead_code)]
     pub(crate) async fn download(&self, path: &str, max_bytes: usize) -> Result<Vec<u8>> {
+        self.download_with_progress(path, max_bytes, None).await
+    }
+
+    pub(crate) async fn download_with_progress(
+        &self,
+        path: &str,
+        max_bytes: usize,
+        progress: Option<&DownloadProgress>,
+    ) -> Result<Vec<u8>> {
         let url = resolve_webdav_url(&self.base_url, path, false)?;
         let resp = self
             .apply_auth(self.client.get(url))
@@ -320,20 +330,8 @@ impl WebDavSession {
         if !resp.status().is_success() {
             return Err(Self::map_http_error(resp.status(), "mengunduh file"));
         }
-        if let Some(len) = resp.content_length()
-            && len as usize > max_bytes
-        {
-            bail!("Ukuran file melebihi batas unduhan ({max_bytes} byte).");
-        }
-        let bytes = resp
-            .bytes()
+        read_reqwest_body_with_progress(resp, max_bytes, progress, "Gagal membaca data file WebDAV.")
             .await
-            .context("Gagal membaca data file WebDAV.")?;
-        ensure!(
-            bytes.len() <= max_bytes,
-            "Ukuran file melebihi batas unduhan ({max_bytes} byte)."
-        );
-        Ok(bytes.to_vec())
     }
 
     pub(crate) async fn upload(&self, dir: &str, file_name: &str, data: &[u8]) -> Result<String> {

@@ -1151,6 +1151,22 @@ pub fn gateway_router_with_store(
             post(files_download).options(api_preflight),
         )
         .route(
+            "/api/files/default-download-dir",
+            get(files_default_download_dir).options(api_preflight),
+        )
+        .route(
+            "/api/files/pick-download-dir",
+            post(files_pick_download_dir).options(api_preflight),
+        )
+        .route(
+            "/api/files/reveal",
+            post(files_reveal_path).options(api_preflight),
+        )
+        .route(
+            "/api/files/progress",
+            post(files_progress).options(api_preflight),
+        )
+        .route(
             "/api/files/upload",
             post(files_upload)
                 .options(api_preflight)
@@ -3848,9 +3864,26 @@ struct TokenOnlyRequest {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct FilePathRequest {
     token: String,
     #[serde(default)]
+    path: String,
+    #[serde(default)]
+    size: u64,
+    #[serde(default)]
+    download_dir: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PickDownloadDirRequest {
+    #[serde(default)]
+    initial_dir: String,
+}
+
+#[derive(Deserialize)]
+struct RevealPathRequest {
     path: String,
 }
 
@@ -3882,14 +3915,29 @@ struct FileDeleteRequest {
     is_dir: bool,
 }
 
+async fn get_file_session(
+    state: &AppState,
+    token: &str,
+) -> Option<(
+    Arc<Mutex<remote_files::FileSessionBackend>>,
+    Arc<remote_files::DownloadProgress>,
+)> {
+    let mut guard = state.file_sessions.lock().await;
+    let entry = guard.get_mut(token.trim())?;
+    entry.last_used = Instant::now();
+    Some((
+        Arc::clone(&entry.backend),
+        Arc::clone(&entry.download_progress),
+    ))
+}
+
 async fn get_file_backend(
     state: &AppState,
     token: &str,
 ) -> Option<Arc<Mutex<remote_files::FileSessionBackend>>> {
-    let mut guard = state.file_sessions.lock().await;
-    let entry = guard.get_mut(token.trim())?;
-    entry.last_used = Instant::now();
-    Some(Arc::clone(&entry.backend))
+    get_file_session(state, token)
+        .await
+        .map(|(backend, _)| backend)
 }
 
 async fn files_connect(
@@ -3928,6 +3976,7 @@ async fn files_connect(
         token.clone(),
         remote_files::ActiveFileSession {
             backend: Arc::new(Mutex::new(backend)),
+            download_progress: Arc::new(remote_files::DownloadProgress::default()),
             last_used: Instant::now(),
             _permit: permit,
         },
@@ -3989,6 +4038,227 @@ async fn files_list(
     with_cors(resp, &origin)
 }
 
+struct ResetDownloadProgress(Arc<remote_files::DownloadProgress>);
+
+impl Drop for ResetDownloadProgress {
+    fn drop(&mut self) {
+        self.0.finish();
+    }
+}
+
+async fn files_progress(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<TokenOnlyRequest>,
+) -> Response {
+    let Some(origin) = validated_origin(&state, &headers) else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    let origin = origin.to_owned();
+    let Some((_, progress)) = get_file_session(&state, &request.token).await else {
+        return with_cors(
+            (StatusCode::UNAUTHORIZED, "Sesi file manager berakhir. Hubungkan ulang.").into_response(),
+            &origin,
+        );
+    };
+    with_cors(
+        with_no_store(Json(progress.snapshot()).into_response()),
+        &origin,
+    )
+}
+
+async fn files_default_download_dir(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(origin) = validated_origin(&state, &headers) else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    let origin = origin.to_owned();
+    let default_dir = remote_files::default_downloads_dir()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let can_pick_dir = !cfg!(target_os = "android");
+    with_cors(
+        with_no_store(
+            Json(serde_json::json!({
+                "defaultDir": default_dir,
+                "canPickDir": can_pick_dir,
+            }))
+            .into_response(),
+        ),
+        &origin,
+    )
+}
+
+async fn pick_folder_blocking(initial_dir: String) -> Result<Option<String>, String> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let script = r#"
+Add-Type -AssemblyName System.Windows.Forms
+[System.Windows.Forms.Application]::EnableVisualStyles()
+$dlg = New-Object System.Windows.Forms.FolderBrowserDialog
+$dlg.Description = 'Pilih folder tujuan penyimpanan hasil unduhan ShellCrab'
+$dlg.ShowNewFolderButton = $true
+$initial = $env:SHELLCRAB_PICK_INITIAL
+if ($initial -and (Test-Path -LiteralPath $initial -PathType Container)) {
+    $dlg.SelectedPath = $initial
+}
+$result = $dlg.ShowDialog()
+if ($result -eq [System.Windows.Forms.DialogResult]::OK) {
+    [Console]::OutputEncoding = [System::Text.Encoding]::UTF8
+    Write-Output $dlg.SelectedPath
+}
+"#;
+        let output = tokio::task::spawn_blocking(move || {
+            let mut cmd = std::process::Command::new("powershell.exe");
+            cmd.args(["-NoProfile", "-STA", "-Command", script])
+                .creation_flags(CREATE_NO_WINDOW);
+            if !initial_dir.trim().is_empty() {
+                cmd.env("SHELLCRAB_PICK_INITIAL", initial_dir.trim());
+            }
+            cmd.output()
+        })
+        .await
+        .map_err(|e| format!("Gagal membuka dialog folder: {e}"))?
+        .map_err(|e| format!("Gagal menjalankan dialog folder: {e}"))?;
+        if !output.status.success() {
+            return Err("Dialog pemilihan folder ditutup karena kesalahan sistem.".to_string());
+        }
+        let chosen = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        return Ok((!chosen.is_empty()).then_some(chosen));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = initial_dir;
+        let output = tokio::task::spawn_blocking(|| {
+            std::process::Command::new("osascript")
+                .args([
+                    "-e",
+                    "POSIX path of (choose folder with prompt \"Pilih folder tujuan unduhan ShellCrab\")",
+                ])
+                .output()
+        })
+        .await
+        .map_err(|e| format!("Gagal membuka dialog folder: {e}"))?
+        .map_err(|e| format!("Gagal menjalankan dialog folder: {e}"))?;
+        if !output.status.success() {
+            return Ok(None);
+        }
+        let chosen = String::from_utf8_lossy(&output.stdout)
+            .trim()
+            .trim_end_matches('/')
+            .to_string();
+        return Ok((!chosen.is_empty()).then_some(if chosen.is_empty() { "/".to_string() } else { chosen }));
+    }
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
+    {
+        let output = tokio::task::spawn_blocking(move || {
+            let mut cmd = std::process::Command::new("zenity");
+            cmd.args([
+                "--file-selection",
+                "--directory",
+                "--title=Pilih folder tujuan unduhan ShellCrab",
+            ]);
+            if !initial_dir.trim().is_empty() {
+                cmd.arg(format!("--filename={}/", initial_dir.trim().trim_end_matches('/')));
+            }
+            match cmd.output() {
+                Ok(out) => Ok(out),
+                Err(_) => std::process::Command::new("kdialog")
+                    .args(["--getexistingdirectory", if initial_dir.trim().is_empty() { "." } else { initial_dir.trim() }])
+                    .output(),
+            }
+        })
+        .await
+        .map_err(|e| format!("Gagal membuka dialog folder: {e}"))?
+        .map_err(|e| format!("Tidak ditemukan pemilih folder native (zenity/kdialog): {e}"))?;
+        if !output.status.success() {
+            return Ok(None);
+        }
+        let chosen = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        return Ok((!chosen.is_empty()).then_some(chosen));
+    }
+    #[cfg(target_os = "android")]
+    {
+        let _ = initial_dir;
+        Err("Pemilih folder PC tidak tersedia di Android.".to_string())
+    }
+}
+
+async fn files_pick_download_dir(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<PickDownloadDirRequest>,
+) -> Response {
+    let Some(origin) = validated_origin(&state, &headers) else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    let origin = origin.to_owned();
+    let resp = match pick_folder_blocking(request.initial_dir).await {
+        Ok(Some(path)) => with_no_store(
+            Json(serde_json::json!({ "path": path, "cancelled": false })).into_response(),
+        ),
+        Ok(None) => with_no_store(
+            Json(serde_json::json!({ "path": null, "cancelled": true })).into_response(),
+        ),
+        Err(msg) => (StatusCode::BAD_REQUEST, msg).into_response(),
+    };
+    with_cors(resp, &origin)
+}
+
+async fn files_reveal_path(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<RevealPathRequest>,
+) -> Response {
+    let Some(origin) = validated_origin(&state, &headers) else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    let origin = origin.to_owned();
+    let raw = request.path.trim();
+    if raw.is_empty() {
+        return with_cors((StatusCode::BAD_REQUEST, "Path tidak valid.").into_response(), &origin);
+    }
+    let path = PathBuf::from(raw);
+    if !path.exists() {
+        return with_cors((StatusCode::NOT_FOUND, "File atau folder tidak ditemukan.").into_response(), &origin);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let _ = std::process::Command::new("explorer.exe")
+            .arg(if path.is_file() {
+                format!("/select,{}", path.display())
+            } else {
+                path.display().to_string()
+            })
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut cmd = std::process::Command::new("open");
+        if path.is_file() {
+            cmd.arg("-R");
+        }
+        let _ = cmd.arg(&path).spawn();
+    }
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
+    {
+        let target = if path.is_file() {
+            path.parent().unwrap_or(&path)
+        } else {
+            path.as_path()
+        };
+        let _ = std::process::Command::new("xdg-open").arg(target).spawn();
+    }
+    with_cors(with_no_store(StatusCode::NO_CONTENT.into_response()), &origin)
+}
+
 async fn files_download(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -3998,26 +4268,72 @@ async fn files_download(
         return StatusCode::FORBIDDEN.into_response();
     };
     let origin = origin.to_owned();
-    let Some(backend) = get_file_backend(&state, &request.token).await else {
+    let Some((backend, progress)) = get_file_session(&state, &request.token).await else {
         return with_cors(
             (StatusCode::UNAUTHORIZED, "Sesi file manager berakhir. Hubungkan ulang.").into_response(),
             &origin,
         );
     };
     let file_name = sanitize_remote_filename(&request.path).unwrap_or_else(|| "download.bin".into());
-    let mut guard = backend.lock().await;
-    let resp = match guard.download(&request.path).await {
-        Ok(bytes) => {
-            let mut res = (StatusCode::OK, bytes).into_response();
-            res.headers_mut().insert(
-                header::CONTENT_TYPE,
-                HeaderValue::from_static("application/octet-stream"),
+    let target_dir = request.download_dir.trim();
+    let save_dir = if target_dir.is_empty() {
+        None
+    } else {
+        let path = PathBuf::from(target_dir);
+        if !path.is_dir() {
+            return with_cors(
+                (
+                    StatusCode::BAD_REQUEST,
+                    format!("Folder tujuan unduhan tidak ditemukan: {target_dir}"),
+                )
+                    .into_response(),
+                &origin,
             );
-            let safe_disp = file_name.replace('"', "_");
-            if let Ok(val) = HeaderValue::from_str(&format!("attachment; filename=\"{safe_disp}\"")) {
-                res.headers_mut().insert(header::CONTENT_DISPOSITION, val);
+        }
+        Some(path)
+    };
+    let mut guard = backend.lock().await;
+    progress.start(request.size);
+    let _reset = ResetDownloadProgress(Arc::clone(&progress));
+    let resp = match guard.download_with_progress(&request.path, Some(&progress)).await {
+        Ok(bytes) => {
+            if let Some(dir) = save_dir {
+                let target_path = remote_files::resolve_unique_save_path(&dir, &file_name);
+                match tokio::fs::write(&target_path, &bytes).await {
+                    Ok(()) => {
+                        let saved_name = target_path
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or(&file_name)
+                            .to_string();
+                        with_no_store(
+                            Json(serde_json::json!({
+                                "saved": true,
+                                "path": target_path.to_string_lossy().to_string(),
+                                "fileName": saved_name,
+                                "size": bytes.len(),
+                            }))
+                            .into_response(),
+                        )
+                    }
+                    Err(error) => (
+                        StatusCode::BAD_GATEWAY,
+                        format!("Gagal menyimpan file ke {}: {error}", target_path.display()),
+                    )
+                        .into_response(),
+                }
+            } else {
+                let mut res = (StatusCode::OK, bytes).into_response();
+                res.headers_mut().insert(
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("application/octet-stream"),
+                );
+                let safe_disp = file_name.replace('"', "_");
+                if let Ok(val) = HeaderValue::from_str(&format!("attachment; filename=\"{safe_disp}\"")) {
+                    res.headers_mut().insert(header::CONTENT_DISPOSITION, val);
+                }
+                with_no_store(res)
             }
-            with_no_store(res)
         }
         Err(error) => (StatusCode::BAD_GATEWAY, format!("{error:#}")).into_response(),
     };

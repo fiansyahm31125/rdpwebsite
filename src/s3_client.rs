@@ -6,7 +6,11 @@ use reqwest::{Method, header};
 use sha2::{Digest, Sha256};
 use url::Url;
 
-use crate::{ensure_rustls_provider, remote_files::RemoteFileEntry, xml_util::parse_xml};
+use crate::{
+    ensure_rustls_provider,
+    remote_files::{DownloadProgress, RemoteFileEntry, read_reqwest_body_with_progress},
+    xml_util::parse_xml,
+};
 
 fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
     let mut k_pad = [0u8; 64];
@@ -570,7 +574,17 @@ impl S3Session {
         Ok(keys)
     }
 
+    #[allow(dead_code)]
     pub(crate) async fn download(&self, key: &str, max_bytes: usize) -> Result<Vec<u8>> {
+        self.download_with_progress(key, max_bytes, None).await
+    }
+
+    pub(crate) async fn download_with_progress(
+        &self,
+        key: &str,
+        max_bytes: usize,
+        progress: Option<&DownloadProgress>,
+    ) -> Result<Vec<u8>> {
         let clean_key = normalize_s3_key(key);
         ensure!(!clean_key.is_empty(), "Key objek S3 tidak boleh kosong.");
         let resp = self
@@ -581,17 +595,7 @@ impl S3Session {
             let text = resp.text().await.unwrap_or_default();
             bail!("{}", parse_s3_error(&text, status.as_u16()));
         }
-        if let Some(len) = resp.content_length()
-            && len as usize > max_bytes
-        {
-            bail!("Ukuran objek S3 melebihi batas unduhan ({max_bytes} byte).");
-        }
-        let bytes = resp.bytes().await.context("Gagal mengunduh objek S3.")?;
-        ensure!(
-            bytes.len() <= max_bytes,
-            "Ukuran objek S3 melebihi batas unduhan ({max_bytes} byte)."
-        );
-        Ok(bytes.to_vec())
+        read_reqwest_body_with_progress(resp, max_bytes, progress, "Gagal mengunduh objek S3.").await
     }
 
     pub(crate) async fn upload(&self, prefix: &str, file_name: &str, data: &[u8]) -> Result<String> {

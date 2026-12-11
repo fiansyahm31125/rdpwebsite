@@ -7,7 +7,10 @@ use tokio::{
     time::timeout,
 };
 
-use crate::{SshClientHandler, SshTunnelFailure, open_ssh_client_with_key, remote_files::RemoteFileEntry};
+use crate::{
+    SshClientHandler, SshTunnelFailure, open_ssh_client_with_key,
+    remote_files::{DownloadProgress, RemoteFileEntry},
+};
 
 const SSH_FXP_INIT: u8 = 1;
 const SSH_FXP_VERSION: u8 = 2;
@@ -527,7 +530,17 @@ where
         }
     }
 
+    #[cfg(test)]
     pub(crate) async fn download(&mut self, path: &str, max_bytes: usize) -> Result<Vec<u8>> {
+        self.download_with_progress(path, max_bytes, None).await
+    }
+
+    pub(crate) async fn download_with_progress(
+        &mut self,
+        path: &str,
+        max_bytes: usize,
+        progress: Option<&DownloadProgress>,
+    ) -> Result<Vec<u8>> {
         let clean = normalize_posix_path(path);
         let handle = self.open_file(&clean, SSH_FXF_READ).await?;
         let mut offset: u64 = 0;
@@ -581,6 +594,9 @@ where
                     }
                     out.extend_from_slice(chunk);
                     offset = offset.saturating_add(chunk.len() as u64);
+                    if let Some(p) = progress {
+                        p.add_bytes(chunk.len());
+                    }
                 }
                 SSH_FXP_STATUS => {
                     let code = cur.read_u32().unwrap_or(4);
@@ -760,8 +776,20 @@ impl SftpSession {
         Ok((resolved, entries))
     }
 
+    #[allow(dead_code)]
     pub(crate) async fn download(&mut self, path: &str, max_bytes: usize) -> Result<Vec<u8>> {
-        self.transport.download(path, max_bytes).await
+        self.download_with_progress(path, max_bytes, None).await
+    }
+
+    pub(crate) async fn download_with_progress(
+        &mut self,
+        path: &str,
+        max_bytes: usize,
+        progress: Option<&DownloadProgress>,
+    ) -> Result<Vec<u8>> {
+        self.transport
+            .download_with_progress(path, max_bytes, progress)
+            .await
     }
 
     pub(crate) async fn upload(&mut self, dir: &str, file_name: &str, data: &[u8]) -> Result<String> {

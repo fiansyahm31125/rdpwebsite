@@ -1,4 +1,5 @@
 import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
+import { invoke, isTauri } from '@tauri-apps/api/core';
 import {
   ArrowUp,
   ArrowUpDown,
@@ -7,7 +8,10 @@ import {
   Download,
   File as FileIcon,
   Folder,
+  FolderDown,
+  FolderOpen,
   FolderPlus,
+  Loader2,
   Maximize2,
   Minimize2,
   Pencil,
@@ -19,8 +23,10 @@ import {
 } from 'lucide-react';
 import {
   breadcrumbSegments,
+  computeTransferMetrics,
   destination,
   formatBytes,
+  formatDownloadLocationLabel,
   formatModifiedDate,
   joinRemotePath,
   normalizeRemotePath,
@@ -30,6 +36,39 @@ import {
   sortFileEntries,
   validateRemoteEntryName,
 } from './protocols';
+
+const DOWNLOAD_PREF_KEY = 'rdpworkspace.downloadLocation.v1';
+
+function readDownloadPref() {
+  try {
+    const raw = localStorage.getItem(DOWNLOAD_PREF_KEY);
+    if (!raw) return { mode: 'ask', dir: '' };
+    const parsed = JSON.parse(raw);
+    const mode = parsed?.mode === 'folder' || parsed?.mode === 'browser' ? parsed.mode : 'ask';
+    return { mode, dir: String(parsed?.dir || '').trim() };
+  } catch {
+    return { mode: 'ask', dir: '' };
+  }
+}
+
+function saveDownloadPref(pref) {
+  try {
+    localStorage.setItem(DOWNLOAD_PREF_KEY, JSON.stringify({
+      mode: pref?.mode === 'folder' || pref?.mode === 'browser' ? pref.mode : 'ask',
+      dir: String(pref?.dir || '').trim(),
+    }));
+  } catch {}
+}
+
+function buildProgressFaviconDataUrl(percent, isError = false) {
+  const pct = typeof percent === 'number' && Number.isFinite(percent)
+    ? Math.max(0, Math.min(100, Math.round(percent)))
+    : null;
+  const fillWidth = pct !== null ? Math.max(6, Math.round((pct / 100) * 52)) : 30;
+  const fillX = pct !== null ? 6 : 17;
+  const barColor = isError ? '%23ffa5ae' : '%2360d6a0';
+  return `data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%23131b2e'/%3E%3Crect x='14' y='13' width='36' height='30' rx='6' fill='%23ff6e4a'/%3E%3Crect x='18' y='17' width='28' height='22' rx='3.5' fill='%23131b2e'/%3E%3Cpath d='M32 21v12m0 0-5-5m5 5 5-5' stroke='%2388aaff' stroke-width='3' stroke-linecap='round' stroke-linejoin='round' fill='none'/%3E%3Crect x='6' y='49' width='52' height='9' rx='4.5' fill='%23242d3c'/%3E%3Crect x='${fillX}' y='49' width='${fillWidth}' height='9' rx='4.5' fill='${barColor}'/%3E%3C/svg%3E`;
+}
 
 function gatewayUrl(path) {
   return new URL(path, window.__RDP_GATEWAY__ || location.href);
@@ -78,6 +117,10 @@ export function FileManagerSession({ session, visible, update, focusMode, onTogg
   const fileInputRef = useRef(null);
   const dragDepthRef = useRef(0);
   const bannerTimerRef = useRef(null);
+  const progressPollRef = useRef(null);
+  const errorFlashTimerRef = useRef(null);
+  const originalTitleRef = useRef('');
+  const originalFaviconRef = useRef('');
   const captionId = useId();
 
   const [status, setStatus] = useState('Menghubungkan');
@@ -87,6 +130,16 @@ export function FileManagerSession({ session, visible, update, focusMode, onTogg
   const [entries, setEntries] = useState([]);
   const [truncated, setTruncated] = useState(false);
   const [loading, setLoading] = useState(false);
+  const [downloadingPaths, setDownloadingPaths] = useState({});
+  const [downloadPref, setDownloadPref] = useState(readDownloadPref);
+  const [envDownloadInfo, setEnvDownloadInfo] = useState(() => ({
+    defaultDir: '',
+    canPickDir: !window.__RDP_MOBILE__,
+  }));
+  const [targetModalMode, setTargetModalMode] = useState('folder');
+  const [targetModalDir, setTargetModalDir] = useState('');
+  const [targetModalRemember, setTargetModalRemember] = useState(false);
+  const [pickingDir, setPickingDir] = useState(false);
   const [filterText, setFilterText] = useState('');
   const [sortCol, setSortCol] = useState('name');
   const [sortDir, setSortDir] = useState('ascending');
@@ -99,6 +152,65 @@ export function FileManagerSession({ session, visible, update, focusMode, onTogg
   const [reconnectTick, setReconnectTick] = useState(0);
 
   const live = status === 'Terhubung';
+
+  const updateAppIconProgress = React.useCallback(({ active = false, percent = null, label = '', error = false } = {}) => {
+    if (typeof document !== 'undefined') {
+      if (!originalTitleRef.current) originalTitleRef.current = document.title || 'ShellCrab';
+      const iconEl = document.querySelector('link[rel="icon"]');
+      if (iconEl && !originalFaviconRef.current) {
+        originalFaviconRef.current = iconEl.getAttribute('href') || '';
+      }
+      if (active) {
+        document.title = percent !== null
+          ? `↓ ${percent}% · ${label || 'Mengunduh'} — ShellCrab`
+          : `↓ ${label || 'Mengunduh'} — ShellCrab`;
+        if (iconEl) iconEl.setAttribute('href', buildProgressFaviconDataUrl(percent, false));
+      } else if (error) {
+        document.title = originalTitleRef.current;
+        if (iconEl) iconEl.setAttribute('href', buildProgressFaviconDataUrl(100, true));
+      } else {
+        document.title = originalTitleRef.current;
+        if (iconEl && originalFaviconRef.current) {
+          iconEl.setAttribute('href', originalFaviconRef.current);
+        }
+      }
+    }
+    if (isTauri() && !window.__RDP_MOBILE__) {
+      const statusStr = error
+        ? 'error'
+        : !active
+          ? 'none'
+          : percent !== null
+            ? 'normal'
+            : 'indeterminate';
+      invoke('set_taskbar_progress', {
+        status: statusStr,
+        progress: active && percent !== null ? percent : null,
+      }).catch(() => {});
+    }
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    if (!window.__RDP_MOBILE__) {
+      fetch(gatewayUrl('/api/files/default-download-dir'))
+        .then(r => (r.ok ? r.json() : null))
+        .then(data => {
+          if (!active || !data) return;
+          setEnvDownloadInfo({
+            defaultDir: String(data.defaultDir || ''),
+            canPickDir: Boolean(data.canPickDir),
+          });
+        })
+        .catch(() => {});
+    }
+    return () => {
+      active = false;
+      clearInterval(progressPollRef.current);
+      clearTimeout(errorFlashTimerRef.current);
+      updateAppIconProgress({ active: false });
+    };
+  }, [updateAppIconProgress]);
 
   const showBanner = React.useCallback((next, autoHideMs = 0) => {
     clearTimeout(bannerTimerRef.current);
@@ -232,32 +344,209 @@ export function FileManagerSession({ session, visible, update, focusMode, onTogg
     setLiveStatus(`Diurutkan berdasarkan ${col}, ${nextDir}, ${sortedEntries.length} baris`);
   };
 
-  const handleDownload = async (entry) => {
+  const executeDownload = async (entry, targetMode, targetDir) => {
     const token = tokenRef.current;
     if (!token || entry.isDir) return;
+    if (downloadingPaths[entry.path]) return;
+
+    const totalSize = Number(entry.size) || 0;
+    const startedAt = Date.now();
+    clearTimeout(errorFlashTimerRef.current);
+    clearInterval(progressPollRef.current);
+    setDownloadingPaths(prev => ({ ...prev, [entry.path]: true }));
+
+    const renderProgress = (loadedBytes, knownTotalBytes) => {
+      const elapsedMs = Date.now() - startedAt;
+      const metrics = computeTransferMetrics({
+        loadedBytes,
+        totalBytes: knownTotalBytes || totalSize,
+        elapsedMs,
+      });
+      const elapsedSec = Math.max(1, Math.round(elapsedMs / 1000));
+      let text;
+      if (metrics.loaded > 0 && metrics.knownTotal) {
+        const speedText = metrics.speedBps > 0 ? ` · ${formatBytes(metrics.speedBps)}/d` : '';
+        text = `Mengunduh ${entry.name} — ${formatBytes(metrics.loaded)} / ${formatBytes(metrics.total)} (${metrics.percent}%)${speedText}`;
+      } else if (metrics.loaded > 0) {
+        const speedText = metrics.speedBps > 0 ? ` · ${formatBytes(metrics.speedBps)}/d` : '';
+        text = `Mengunduh ${entry.name} — ${formatBytes(metrics.loaded)}${speedText}`;
+      } else if (metrics.knownTotal) {
+        text = `Menyiapkan unduhan ${entry.name} (${formatBytes(metrics.total)}) · ${elapsedSec} dtk…`;
+      } else {
+        text = `Mengunduh ${entry.name} · ${elapsedSec} dtk…`;
+      }
+      showBanner({
+        kind: 'progress',
+        text,
+        percent: metrics.percent,
+      });
+      updateAppIconProgress({
+        active: true,
+        percent: metrics.percent,
+        label: entry.name,
+      });
+    };
+
+    renderProgress(0, totalSize);
+    progressPollRef.current = setInterval(() => {
+      fetch(gatewayUrl('/api/files/progress'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token }),
+      })
+        .then(r => (r.ok ? r.json() : null))
+        .then(data => {
+          if (data && data.active) {
+            renderProgress(data.loadedBytes, data.totalBytes || totalSize);
+          } else {
+            renderProgress(0, totalSize);
+          }
+        })
+        .catch(() => {});
+    }, 250);
+
     try {
-      showBanner({ kind: 'progress', text: `Mengunduh ${entry.name}…` });
+      const useFolder = targetMode === 'folder' && Boolean(String(targetDir || '').trim());
       const resp = await fetch(gatewayUrl('/api/files/download'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ token, path: entry.path }),
+        body: JSON.stringify({
+          token,
+          path: entry.path,
+          size: totalSize,
+          downloadDir: useFolder ? String(targetDir).trim() : '',
+        }),
       });
       if (!resp.ok) {
         throw new Error((await resp.text()).trim() || `Gagal mengunduh ${entry.name}`);
       }
-      const blob = await resp.blob();
-      const objUrl = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = objUrl;
-      a.download = entry.name;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      setTimeout(() => URL.revokeObjectURL(objUrl), 5000);
-      showBanner({ kind: 'done', text: `Berhasil mengunduh ${entry.name} (${formatBytes(blob.size)}).` }, 3200);
+      clearInterval(progressPollRef.current);
+      if (useFolder) {
+        const savedInfo = await resp.json();
+        showBanner({
+          kind: 'done',
+          text: `Berhasil mengunduh ${savedInfo.fileName || entry.name} (${formatBytes(savedInfo.size)}) ke ${savedInfo.path}`,
+          revealPath: savedInfo.path,
+        }, 7000);
+        updateAppIconProgress({ active: false });
+      } else {
+        const blob = await resp.blob();
+        const objUrl = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = objUrl;
+        a.download = entry.name;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(objUrl), 5000);
+        showBanner({ kind: 'done', text: `Berhasil mengunduh ${entry.name} (${formatBytes(blob.size)}).` }, 4200);
+        updateAppIconProgress({ active: false });
+      }
     } catch (error) {
+      clearInterval(progressPollRef.current);
       showBanner({ kind: 'error', text: String(error?.message || error) }, 6000);
+      updateAppIconProgress({ active: false, error: true });
+      errorFlashTimerRef.current = setTimeout(() => {
+        updateAppIconProgress({ active: false });
+      }, 1500);
+    } finally {
+      clearInterval(progressPollRef.current);
+      setDownloadingPaths(prev => {
+        const next = { ...prev };
+        delete next[entry.path];
+        return next;
+      });
     }
+  };
+
+  const openDownloadTargetModal = (entry = null) => {
+    const fallbackDir = downloadPref.dir || envDownloadInfo.defaultDir || '';
+    const initialMode = downloadPref.mode === 'browser' && !entry
+      ? 'browser'
+      : (fallbackDir && envDownloadInfo.canPickDir ? 'folder' : 'browser');
+    setTargetModalMode(initialMode);
+    setTargetModalDir(fallbackDir);
+    setTargetModalRemember(downloadPref.mode !== 'ask');
+    setModalError('');
+    setActionModal({ type: 'download-target', entry });
+  };
+
+  const handleDownload = (entry) => {
+    const token = tokenRef.current;
+    if (!token || entry.isDir || downloadingPaths[entry.path]) return;
+    if (!window.__RDP_MOBILE__ && envDownloadInfo.canPickDir && (downloadPref.mode === 'ask' || (downloadPref.mode === 'folder' && !downloadPref.dir))) {
+      openDownloadTargetModal(entry);
+      return;
+    }
+    const mode = !window.__RDP_MOBILE__ && downloadPref.mode === 'folder' && downloadPref.dir ? 'folder' : 'browser';
+    executeDownload(entry, mode, downloadPref.dir);
+  };
+
+  const handlePickDownloadDir = async () => {
+    setModalError('');
+    setPickingDir(true);
+    try {
+      const resp = await fetch(gatewayUrl('/api/files/pick-download-dir'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ initialDir: targetModalDir || envDownloadInfo.defaultDir || '' }),
+      });
+      if (!resp.ok) {
+        throw new Error((await resp.text()).trim() || 'Gagal membuka pemilih folder.');
+      }
+      const data = await resp.json();
+      if (!data.cancelled && data.path) {
+        setTargetModalMode('folder');
+        setTargetModalDir(data.path);
+      }
+    } catch (error) {
+      setModalError(String(error?.message || error));
+    } finally {
+      setPickingDir(false);
+    }
+  };
+
+  const handleConfirmDownloadTarget = (event) => {
+    event.preventDefault();
+    const trimmedDir = targetModalDir.trim();
+    if (targetModalMode === 'folder' && !trimmedDir) {
+      setModalError('Pilih atau isi folder tujuan unduhan terlebih dahulu.');
+      return;
+    }
+    const pendingEntry = actionModal?.entry || null;
+    const nextPref = targetModalRemember || !pendingEntry
+      ? {
+          mode: !pendingEntry && !targetModalRemember ? 'ask' : targetModalMode,
+          dir: trimmedDir || downloadPref.dir,
+        }
+      : { mode: 'ask', dir: trimmedDir || downloadPref.dir };
+    setDownloadPref(nextPref);
+    saveDownloadPref(nextPref);
+    setActionModal(null);
+    setModalError('');
+    if (pendingEntry) {
+      executeDownload(pendingEntry, targetModalMode, trimmedDir);
+    } else {
+      showBanner({
+        kind: 'done',
+        text: nextPref.mode === 'folder'
+          ? `Lokasi unduh default diatur ke: ${trimmedDir}`
+          : nextPref.mode === 'browser'
+            ? 'Unduhan diatur langsung lewat browser.'
+            : 'ShellCrab akan menanyakan lokasi setiap kali mengunduh.',
+      }, 3200);
+    }
+  };
+
+  const handleRevealSavedFile = async (revealPath) => {
+    if (!revealPath) return;
+    try {
+      await fetch(gatewayUrl('/api/files/reveal'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ path: revealPath }),
+      });
+    } catch {}
   };
 
   const handleUploadFiles = async (fileList) => {
@@ -399,6 +688,16 @@ export function FileManagerSession({ session, visible, update, focusMode, onTogg
         <button type="button" disabled={!live} onClick={() => fileInputRef.current?.click()} title="Unggah file ke folder ini">
           <Upload size={15}/> <span>Unggah</span>
         </button>
+        {!window.__RDP_MOBILE__ && envDownloadInfo.canPickDir && (
+          <button
+            type="button"
+            disabled={!live}
+            onClick={() => openDownloadTargetModal(null)}
+            title={downloadPref.mode === 'folder' && downloadPref.dir ? `Lokasi simpan: ${downloadPref.dir}` : 'Atur lokasi folder penyimpanan hasil unduhan'}
+          >
+            <FolderDown size={15}/> <span>Tujuan: {formatDownloadLocationLabel({ ...downloadPref, canPickDir: envDownloadInfo.canPickDir })}</span>
+          </button>
+        )}
         {!live && status === 'Terputus' && (
           <button type="button" className="primary" onClick={() => setReconnectTick(t => t + 1)}>
             <RefreshCw size={15}/> <span>Hubungkan ulang</span>
@@ -464,12 +763,28 @@ export function FileManagerSession({ session, visible, update, focusMode, onTogg
 
     {banner && (
       <div className={'transfer-bar ' + banner.kind} role="status">
-        <span>{banner.text}</span>
+        <div className="transfer-bar-main">
+          {banner.kind === 'progress' && <Loader2 size={15} className="spin" aria-hidden="true"/>}
+          <span>{banner.text}</span>
+        </div>
         <div className="transfer-bar-actions">
+          {banner.revealPath && !window.__RDP_MOBILE__ && (
+            <button type="button" onClick={() => handleRevealSavedFile(banner.revealPath)}>
+              <FolderOpen size={13}/> Buka Folder
+            </button>
+          )}
           <button type="button" className="icon-btn" aria-label="Tutup notifikasi" onClick={() => setBanner(null)}>
             <X size={14}/>
           </button>
         </div>
+        {banner.kind === 'progress' && (
+          <div className="fm-progress-track" aria-hidden="true">
+            <div
+              className={'fm-progress-fill' + (typeof banner.percent === 'number' ? '' : ' indeterminate')}
+              style={typeof banner.percent === 'number' ? { width: `${banner.percent}%` } : undefined}
+            />
+          </div>
+        )}
       </div>
     )}
 
@@ -537,14 +852,16 @@ export function FileManagerSession({ session, visible, update, focusMode, onTogg
                     {loading ? 'Memuat daftar file…' : filterText ? 'Tidak ada item yang cocok dengan filter.' : 'Folder ini kosong.'}
                   </td>
                 </tr>
-              ) : sortedEntries.map(entry => (
+              ) : sortedEntries.map(entry => {
+                const isDownloading = Boolean(downloadingPaths[entry.path]);
+                return (
                 <tr
                   key={entry.path}
-                  className={entry.isDir ? 'is-dir' : 'is-file'}
+                  className={(entry.isDir ? 'is-dir' : 'is-file') + (isDownloading ? ' is-downloading' : '')}
                   onDoubleClick={() => {
                     if (entry.isDir) {
                       loadDirectory(entry.path);
-                    } else {
+                    } else if (!isDownloading) {
                       handleDownload(entry);
                     }
                   }}
@@ -553,6 +870,7 @@ export function FileManagerSession({ session, visible, update, focusMode, onTogg
                     <button
                       type="button"
                       className="fm-entry-link"
+                      disabled={isDownloading}
                       onClick={() => {
                         if (entry.isDir) {
                           loadDirectory(entry.path);
@@ -560,13 +878,16 @@ export function FileManagerSession({ session, visible, update, focusMode, onTogg
                           handleDownload(entry);
                         }
                       }}
-                      title={entry.isDir ? `Buka folder ${entry.name}` : `Unduh ${entry.name}`}
+                      title={entry.isDir ? `Buka folder ${entry.name}` : isDownloading ? `Sedang mengunduh ${entry.name}…` : `Unduh ${entry.name}`}
                     >
                       {entry.isDir
                         ? <Folder size={16} className="fm-icon-dir" aria-hidden="true"/>
-                        : <FileIcon size={16} className="fm-icon-file" aria-hidden="true"/>}
+                        : isDownloading
+                          ? <Loader2 size={16} className="fm-icon-downloading spin" aria-hidden="true"/>
+                          : <FileIcon size={16} className="fm-icon-file" aria-hidden="true"/>}
                       <span>{entry.name}</span>
-                      {entry.permissions && <code className="fm-perm">{entry.permissions}</code>}
+                      {isDownloading && <span className="fm-downloading-pill">Mengunduh…</span>}
+                      {!isDownloading && entry.permissions && <code className="fm-perm">{entry.permissions}</code>}
                     </button>
                   </th>
                   <td className="col-size" data-value={entry.size}>
@@ -578,8 +899,15 @@ export function FileManagerSession({ session, visible, update, focusMode, onTogg
                   <td className="col-actions">
                     <div className="fm-row-actions">
                       {!entry.isDir && (
-                        <button type="button" className="icon-btn" title="Unduh" aria-label={`Unduh ${entry.name}`} onClick={() => handleDownload(entry)}>
-                          <Download size={14}/>
+                        <button
+                          type="button"
+                          className="icon-btn"
+                          disabled={isDownloading}
+                          title={isDownloading ? 'Sedang mengunduh…' : 'Unduh'}
+                          aria-label={isDownloading ? `Sedang mengunduh ${entry.name}` : `Unduh ${entry.name}`}
+                          onClick={() => handleDownload(entry)}
+                        >
+                          {isDownloading ? <Loader2 size={14} className="spin"/> : <Download size={14}/>}
                         </button>
                       )}
                       <button
@@ -610,7 +938,8 @@ export function FileManagerSession({ session, visible, update, focusMode, onTogg
                     </div>
                   </td>
                 </tr>
-              ))}
+                );
+              })}
             </tbody>
           </table>
         </div>
@@ -665,6 +994,69 @@ export function FileManagerSession({ session, visible, update, focusMode, onTogg
           <footer>
             <button type="button" onClick={() => setActionModal(null)}>Batal</button>
             <button type="submit" className="primary">Simpan</button>
+          </footer>
+        </form>
+      </ModalDialog>
+    )}
+
+    {actionModal?.type === 'download-target' && (
+      <ModalDialog
+        title={actionModal.entry ? `Unduh "${actionModal.entry.name}"` : 'Lokasi Tujuan Unduhan'}
+        subtitle={actionModal.entry ? `Ukuran: ${actionModal.entry.size ? formatBytes(actionModal.entry.size) : 'Tidak diketahui'}. Pilih lokasi penyimpanan hasil unduhan.` : 'Tentukan lokasi penyimpanan saat mengunduh file.'}
+        close={() => setActionModal(null)}
+      >
+        <form onSubmit={handleConfirmDownloadTarget}>
+          <div className="download-target-options">
+            <label className="mode-choice download-mode-item">
+              <input
+                type="radio"
+                name="download-target-mode"
+                value="folder"
+                checked={targetModalMode === 'folder'}
+                onChange={() => setTargetModalMode('folder')}
+              />
+              <span>Simpan langsung ke folder PC</span>
+            </label>
+            <label className="mode-choice download-mode-item">
+              <input
+                type="radio"
+                name="download-target-mode"
+                value="browser"
+                checked={targetModalMode === 'browser'}
+                onChange={() => setTargetModalMode('browser')}
+              />
+              <span>Unduh standar browser</span>
+            </label>
+          </div>
+          {targetModalMode === 'folder' && (
+            <label>
+              Folder tujuan di komputer
+              <div className="download-dir-row">
+                <input
+                  value={targetModalDir}
+                  onChange={event => setTargetModalDir(event.target.value)}
+                  placeholder="C:\Users\Nama\Downloads"
+                />
+                <button type="button" disabled={pickingDir} onClick={handlePickDownloadDir}>
+                  <FolderOpen size={14}/> {pickingDir ? 'Membuka…' : 'Pilih Folder…'}
+                </button>
+              </div>
+            </label>
+          )}
+          <label className="checkbox-field">
+            <input
+              type="checkbox"
+              checked={targetModalRemember}
+              onChange={event => setTargetModalRemember(event.target.checked)}
+            />
+            <span>Simpan sebagai default (langsung unduh tanpa bertanya lagi)</span>
+          </label>
+          {modalError && <p role="alert" className="form-error">{modalError}</p>}
+          <footer>
+            <button type="button" onClick={() => setActionModal(null)}>Batal</button>
+            <button type="submit" className="primary">
+              {actionModal.entry ? <><Download size={14}/> Mulai Unduh</> : 'Simpan Pengaturan'}
+            </button>
           </footer>
         </form>
       </ModalDialog>

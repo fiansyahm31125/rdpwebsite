@@ -174,3 +174,23 @@ export function sortFileEntries(entries, column = 'name', direction = 'ascending
     return factor * nameCollator.compare(a.name || '', b.name || '');
   });
 }
+
+export function computeTransferMetrics({ loadedBytes = 0, totalBytes = 0, elapsedMs = 0 } = {}) {
+  const loaded = Math.max(0, Number(loadedBytes) || 0);
+  const total = Math.max(0, Number(totalBytes) || 0);
+  const knownTotal = total > 0;
+  const percent = knownTotal ? Math.max(0, Math.min(100, Math.round((loaded / total) * 100))) : null;
+  const secs = Math.max(0, Number(elapsedMs) || 0) / 1000;
+  const speedBps = secs >= 0.4 && loaded > 0 ? loaded / secs : 0;
+  return { loaded, total, knownTotal, percent, speedBps };
+}
+
+export function formatDownloadLocationLabel({ mode = 'ask', dir = '', canPickDir = true } = {}) {
+  if (!canPickDir || mode === 'browser') return 'Browser';
+  if (mode === 'folder' && String(dir || '').trim()) {
+    const trimmed = String(dir).trim().replace(/[\\/]+$/, '');
+    const parts = trimmed.split(/[\\/]/).filter(Boolean);
+    return parts.at(-1) || String(dir).trim();
+  }
+  return 'Tanya';
+}

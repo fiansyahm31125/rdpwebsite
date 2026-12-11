@@ -3,9 +3,11 @@ import assert from 'node:assert/strict';
 import {
   PROTOCOLS,
   breadcrumbSegments,
+  computeTransferMetrics,
   defaultPortForProtocol,
   destination,
   formatBytes,
+  formatDownloadLocationLabel,
   isFileProtocol,
   joinRemotePath,
   normalizeRemotePath,
@@ -101,4 +103,25 @@ test('sortFileEntries keeps folders first and sorts naturally', () => {
 
   const byModDesc = sortFileEntries(items, 'modified', 'descending').map(i => i.name);
   assert.deepEqual(byModDesc, ['alpha', 'zeta', 'file2.txt', 'file10.txt']);
+});
+
+test('computeTransferMetrics and formatDownloadLocationLabel compute accurate download progress', () => {
+  const half = computeTransferMetrics({ loadedBytes: 5120, totalBytes: 10240, elapsedMs: 2000 });
+  assert.equal(half.knownTotal, true);
+  assert.equal(half.percent, 50);
+  assert.equal(half.speedBps, 2560);
+
+  const clamped = computeTransferMetrics({ loadedBytes: 1200, totalBytes: 1000, elapsedMs: 1000 });
+  assert.equal(clamped.percent, 100);
+
+  const unknown = computeTransferMetrics({ loadedBytes: 2048, totalBytes: 0, elapsedMs: 100 });
+  assert.equal(unknown.knownTotal, false);
+  assert.equal(unknown.percent, null);
+  assert.equal(unknown.speedBps, 0);
+
+  assert.equal(formatDownloadLocationLabel({ mode: 'folder', dir: 'D:\\Backup\\FTP\\', canPickDir: true }), 'FTP');
+  assert.equal(formatDownloadLocationLabel({ mode: 'folder', dir: '/home/user/Downloads', canPickDir: true }), 'Downloads');
+  assert.equal(formatDownloadLocationLabel({ mode: 'browser', dir: 'D:\\Backup', canPickDir: true }), 'Browser');
+  assert.equal(formatDownloadLocationLabel({ mode: 'ask', dir: '', canPickDir: true }), 'Tanya');
+  assert.equal(formatDownloadLocationLabel({ mode: 'folder', dir: 'D:\\Backup', canPickDir: false }), 'Browser');
 });
