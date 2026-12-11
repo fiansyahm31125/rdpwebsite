@@ -6,6 +6,7 @@ mod ssh_terminal;
 mod tls_util;
 mod virtual_clipboard;
 mod webdav_client;
+mod win_folder_picker;
 mod xml_util;
 
 use std::{
@@ -4110,41 +4111,9 @@ async fn files_default_download_dir(
 async fn pick_folder_blocking(initial_dir: String) -> Result<Option<String>, String> {
     #[cfg(target_os = "windows")]
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let script = r#"
-Add-Type -AssemblyName System.Windows.Forms
-[System.Windows.Forms.Application]::EnableVisualStyles()
-$dlg = New-Object System.Windows.Forms.FolderBrowserDialog
-$dlg.Description = 'Pilih folder tujuan penyimpanan hasil unduhan ShellCrab'
-$dlg.ShowNewFolderButton = $true
-$initial = $env:SHELLCRAB_PICK_INITIAL
-if ($initial -and (Test-Path -LiteralPath $initial -PathType Container)) {
-    $dlg.SelectedPath = $initial
-}
-$result = $dlg.ShowDialog()
-if ($result -eq [System.Windows.Forms.DialogResult]::OK) {
-    [Console]::OutputEncoding = [System::Text.Encoding]::UTF8
-    Write-Output $dlg.SelectedPath
-}
-"#;
-        let output = tokio::task::spawn_blocking(move || {
-            let mut cmd = std::process::Command::new("powershell.exe");
-            cmd.args(["-NoProfile", "-STA", "-Command", script])
-                .creation_flags(CREATE_NO_WINDOW);
-            if !initial_dir.trim().is_empty() {
-                cmd.env("SHELLCRAB_PICK_INITIAL", initial_dir.trim());
-            }
-            cmd.output()
-        })
-        .await
-        .map_err(|e| format!("Gagal membuka dialog folder: {e}"))?
-        .map_err(|e| format!("Gagal menjalankan dialog folder: {e}"))?;
-        if !output.status.success() {
-            return Err("Dialog pemilihan folder ditutup karena kesalahan sistem.".to_string());
-        }
-        let chosen = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        return Ok((!chosen.is_empty()).then_some(chosen));
+        return tokio::task::spawn_blocking(move || win_folder_picker::pick_folder(&initial_dir))
+            .await
+            .map_err(|e| format!("Gagal membuka dialog folder: {e}"))?;
     }
     #[cfg(target_os = "macos")]
     {
@@ -4338,11 +4307,16 @@ async fn files_download(
         _ => 0,
     };
 
+    let max_part_bytes = if save_dir.is_some() {
+        remote_files::MAX_DISK_DOWNLOAD_BYTES
+    } else {
+        remote_files::MAX_FILE_DOWNLOAD_BYTES as u64
+    };
     let mut sink = match &part_path {
         Some(part) => match remote_files::DownloadSink::open_part(
             part,
             existing_len,
-            remote_files::MAX_FILE_DOWNLOAD_BYTES,
+            max_part_bytes,
         )
         .await
         {
@@ -4448,7 +4422,7 @@ async fn files_download(
             }
         }
         Err(error) => {
-            let loaded = sink.written_bytes() as u64;
+            let loaded = sink.written_bytes();
             drop(sink);
             if part_path.is_some() {
                 (

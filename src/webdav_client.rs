@@ -9,8 +9,7 @@ use url::Url;
 use crate::{
     ensure_rustls_provider,
     remote_files::{
-        DownloadProgress, DownloadSink, MAX_FILE_DOWNLOAD_BYTES, RemoteFileEntry,
-        read_reqwest_body_into_sink,
+        DownloadProgress, DownloadSink, RemoteFileEntry, read_reqwest_body_into_sink,
     },
     sftp_client::{join_posix_path, normalize_posix_path},
     xml_util::parse_xml,
@@ -345,9 +344,10 @@ impl WebDavSession {
                     p.set_loaded(0);
                 }
             }
+            let max_bytes = sink.max_bytes();
             return read_reqwest_body_into_sink(
                 resp,
-                MAX_FILE_DOWNLOAD_BYTES,
+                max_bytes,
                 progress,
                 sink,
                 "Gagal membaca data file WebDAV.",

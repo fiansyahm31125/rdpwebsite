@@ -1530,6 +1530,9 @@ export function FileManagerSession({ session, visible, update, focusMode, onTogg
             />
             <span>Simpan sebagai default (langsung unduh tanpa bertanya lagi)</span>
           </label>
+          {actionModal.entry && Number(actionModal.entry.size) > 256 * 1024 * 1024 && (
+            <p className="appearance-hint">File berukuran besar ({formatBytes(actionModal.entry.size)}). Gunakan "Simpan langsung ke folder PC" agar streaming langsung ke disk hingga 16 GB dengan RAM ringan.</p>
+          )}
           {modalError && <p role="alert" className="form-error">{modalError}</p>}
           <footer>
             <button type="button" onClick={() => setActionModal(null)}>Batal</button>

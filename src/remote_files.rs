@@ -26,7 +26,11 @@ use crate::{
     webdav_client::WebDavSession,
 };
 
+#[cfg(target_pointer_width = "64")]
+pub(crate) const MAX_FILE_DOWNLOAD_BYTES: usize = 1024 * 1024 * 1024;
+#[cfg(not(target_pointer_width = "64"))]
 pub(crate) const MAX_FILE_DOWNLOAD_BYTES: usize = 256 * 1024 * 1024;
+pub(crate) const MAX_DISK_DOWNLOAD_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 const FILE_SESSION_TTL: Duration = Duration::from_secs(30 * 60);
 
 #[derive(Debug, Clone, Serialize)]
@@ -193,8 +197,8 @@ pub(crate) enum DownloadSink {
     },
     PartFile {
         file: tokio::fs::File,
-        written: usize,
-        max_bytes: usize,
+        written: u64,
+        max_bytes: u64,
     },
 }
 
@@ -206,9 +210,16 @@ impl DownloadSink {
         }
     }
 
-    pub(crate) async fn open_part(path: &Path, existing_len: u64, max_bytes: usize) -> Result<Self> {
+    pub(crate) fn max_bytes(&self) -> u64 {
+        match self {
+            Self::Memory { max_bytes, .. } => *max_bytes as u64,
+            Self::PartFile { max_bytes, .. } => *max_bytes,
+        }
+    }
+
+    pub(crate) async fn open_part(path: &Path, existing_len: u64, max_bytes: u64) -> Result<Self> {
         ensure!(
-            existing_len <= max_bytes as u64,
+            existing_len <= max_bytes,
             "Ukuran file parsial melebihi batas maksimum ({max_bytes} byte)."
         );
         if let Some(parent) = path.parent() {
@@ -228,7 +239,7 @@ impl DownloadSink {
             .context("Gagal mengatur posisi file sementara.")?;
         Ok(Self::PartFile {
             file,
-            written: existing_len as usize,
+            written: existing_len,
             max_bytes,
         })
     }
@@ -268,14 +279,15 @@ impl DownloadSink {
                 written,
                 max_bytes,
             } => {
+                let next_written = written.saturating_add(chunk.len() as u64);
                 ensure!(
-                    written.saturating_add(chunk.len()) <= *max_bytes,
+                    next_written <= *max_bytes,
                     "Ukuran file melebihi batas unduhan ({max_bytes} byte)."
                 );
                 file.write_all(chunk)
                     .await
                     .context("Gagal menulis potongan file unduhan ke disk.")?;
-                *written = written.saturating_add(chunk.len());
+                *written = next_written;
                 Ok(())
             }
         }
@@ -290,9 +302,9 @@ impl DownloadSink {
         Ok(())
     }
 
-    pub(crate) fn written_bytes(&self) -> usize {
+    pub(crate) fn written_bytes(&self) -> u64 {
         match self {
-            Self::Memory { data, .. } => data.len(),
+            Self::Memory { data, .. } => data.len() as u64,
             Self::PartFile { written, .. } => *written,
         }
     }
@@ -308,15 +320,15 @@ impl DownloadSink {
 
 pub(crate) async fn read_reqwest_body_into_sink(
     mut resp: reqwest::Response,
-    max_bytes: usize,
+    max_bytes: u64,
     progress: Option<&DownloadProgress>,
     sink: &mut DownloadSink,
     context_msg: &str,
 ) -> Result<()> {
     if let Some(len) = resp.content_length() {
-        let total = (sink.written_bytes() as u64).saturating_add(len);
+        let total = sink.written_bytes().saturating_add(len);
         anyhow::ensure!(
-            total <= max_bytes as u64,
+            total <= max_bytes,
             "Ukuran file melebihi batas unduhan ({max_bytes} byte)."
         );
         if let Some(p) = progress {
@@ -353,7 +365,7 @@ pub(crate) async fn read_reqwest_body_with_progress(
     context_msg: &str,
 ) -> Result<Vec<u8>> {
     let mut sink = DownloadSink::memory(max_bytes);
-    read_reqwest_body_into_sink(resp, max_bytes, progress, &mut sink, context_msg).await?;
+    read_reqwest_body_into_sink(resp, max_bytes as u64, progress, &mut sink, context_msg).await?;
     match sink {
         DownloadSink::Memory { data, .. } => Ok(data),
         DownloadSink::PartFile { .. } => Ok(Vec::new()),
@@ -842,5 +854,38 @@ mod tests {
         let p = super::resolve_download_part_path(Some(folder), "tr_001").unwrap();
         assert_eq!(p, folder.join(".shellcrab-tr_001.part"));
         assert!(super::resolve_download_part_path(Some(folder), "!!").is_none());
+    }
+
+    #[tokio::test]
+    async fn part_file_sink_supports_multi_gb_disk_limits_and_resume() {
+        let dir = std::env::temp_dir().join(format!(
+            "shellcrab-part-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let part = dir.join(".shellcrab-large.part");
+        let mut sink = super::DownloadSink::open_part(&part, 0, super::MAX_DISK_DOWNLOAD_BYTES)
+            .await
+            .unwrap();
+        assert_eq!(sink.max_bytes(), 16 * 1024 * 1024 * 1024);
+        sink.write_chunk(b"hello-").await.unwrap();
+        sink.flush().await.unwrap();
+        drop(sink);
+
+        let existing = tokio::fs::metadata(&part).await.unwrap().len();
+        assert_eq!(existing, 6);
+        let mut resumed =
+            super::DownloadSink::open_part(&part, existing, super::MAX_DISK_DOWNLOAD_BYTES)
+                .await
+                .unwrap();
+        resumed.write_chunk(b"world").await.unwrap();
+        resumed.flush().await.unwrap();
+        assert_eq!(resumed.written_bytes(), 11);
+        drop(resumed);
+
+        assert_eq!(tokio::fs::read(&part).await.unwrap(), b"hello-world");
+        let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 }
