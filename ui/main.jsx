@@ -496,6 +496,53 @@ function RdpSession({ session, visible, update, onZoomChange, onRdpResolutionCha
   const stageRemoteRdpFilesRef = useRef(stageRemoteRdpFiles);
   stageRemoteRdpFilesRef.current = stageRemoteRdpFiles;
 
+  useEffect(() => {
+    const clip = navigator.clipboard;
+    if (!clip || typeof clip.write !== 'function') return undefined;
+    const origWrite = clip.write.bind(clip);
+    const wrappedWrite = async (items) => {
+      let pngBlob = null;
+      if (Array.isArray(items)) {
+        for (const item of items) {
+          if (item && Array.isArray(item.types) && item.types.includes('image/png')) {
+            try {
+              pngBlob = await item.getType('image/png');
+              if (pngBlob && pngBlob.size > 0) break;
+            } catch {}
+          }
+        }
+      }
+      try {
+        return await origWrite(items);
+      } catch (err) {
+        if (pngBlob && pngBlob.size > 0) {
+          const resp = await fetch(gatewayUrl('/api/clipboard/remote/image'), {
+            method: 'POST',
+            headers: { 'Content-Type': 'image/png' },
+            body: pngBlob,
+          });
+          if (resp.ok) {
+            const data = await resp.json().catch(() => null);
+            if (data?.sequence) lastClipSeqRef.current = data.sequence;
+            showBanner({ kind: 'done', text: 'Gambar disalin dari RDP — langsung tekan Ctrl+V di komputer Anda.' }, 3000);
+            return;
+          }
+        }
+        throw err;
+      }
+    };
+    try {
+      clip.write = wrappedWrite;
+    } catch {
+      return undefined;
+    }
+    return () => {
+      if (clip.write === wrappedWrite) {
+        try { clip.write = origWrite; } catch {}
+      }
+    };
+  }, [showBanner]);
+
   const saveRemoteClipboard = React.useCallback(async () => {
     try {
       await interaction.current?.saveRemoteClipboardData();
@@ -1461,6 +1508,12 @@ function VncSession({ session, visible, update, onZoomChange, onVncResolutionCha
           text: data?.mode === 'virtual'
             ? `${data.count || 1} item disalin dari VNC — langsung tekan Ctrl+V di folder PC.`
             : `${data.count || 1} item dari VNC siap ditempel di PC — langsung tekan Ctrl+V di folder tujuan.`,
+        }, 3200);
+      } else if (data?.kind === 'image') {
+        if (data?.sequence) lastClipSeqRef.current = data.sequence;
+        showBanner({
+          kind: 'done',
+          text: 'Gambar disalin dari VNC — langsung tekan Ctrl+V di komputer Anda.',
         }, 3200);
       }
     } catch {} finally {

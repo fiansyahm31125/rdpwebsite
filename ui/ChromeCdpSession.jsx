@@ -136,6 +136,7 @@ export function ChromeCdpSession({
   const [status, setStatus] = useState('Menghubungkan');
   const [detail, setDetail] = useState('');
   const [browserName, setBrowserName] = useState('');
+  const [connectionMode, setConnectionMode] = useState('');
   const [targets, setTargets] = useState([]);
   const [activeTargetId, setActiveTargetId] = useState('');
   const [addressInput, setAddressInput] = useState('');
@@ -214,6 +215,7 @@ export function ChromeCdpSession({
       const data = await resp.json();
       const list = Array.isArray(data.targets) ? data.targets : [];
       setBrowserName(data.browser || 'Chrome');
+      setConnectionMode(data.mode || '');
       setTargets(list);
       setActiveTargetId((current) => {
         if (preferredTargetId && list.some(item => item.id === preferredTargetId)) {
@@ -648,28 +650,34 @@ export function ChromeCdpSession({
       const resp = await fetch(gatewayUrl('/api/chrome/launch'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ port, url: 'https://www.google.com' }),
+        body: JSON.stringify({ port, url: 'chrome://inspect/#remote-debugging' }),
       });
       if (!resp.ok) {
-        throw new Error((await resp.text()).trim() || 'Gagal meluncurkan Chrome Mode Debug.');
+        throw new Error((await resp.text()).trim() || 'Gagal membuka Chrome profil utama.');
       }
       const result = await resp.json();
-      showBanner({
-        kind: 'done',
-        text: result.alreadyRunning
-          ? `Chrome CDP sudah aktif di 127.0.0.1:${port}.`
-          : `Chrome Mode Debug dibuka di port ${port} (profil terpisah).`,
-      }, 3200);
-      await loadTargets();
+      if (result.needsRemoteDebugToggle) {
+        setDetail(result.message || 'Aktifkan remote debugging di tab Chrome yang baru dibuka, lalu klik Coba Hubungkan Ulang.');
+        showBanner({
+          kind: 'ready',
+          text: result.message || 'Aktifkan remote debugging di Chrome utama lalu klik Coba Hubungkan Ulang.',
+        }, 8000);
+      } else {
+        showBanner({
+          kind: 'done',
+          text: result.message || `Chrome profil utama terhubung di port ${port}.`,
+        }, 3200);
+        await loadTargets();
+      }
     } catch (error) {
-      setDetail(error?.message || 'Gagal meluncurkan Chrome.');
-      showBanner({ kind: 'error', text: error?.message || 'Gagal meluncurkan Chrome.' }, 5000);
+      setDetail(error?.message || 'Gagal membuka Chrome.');
+      showBanner({ kind: 'error', text: error?.message || 'Gagal membuka Chrome.' }, 5000);
     } finally {
       setLaunching(false);
     }
   };
 
-  const subtitleText = `${host}:${port}${browserName ? ` · ${browserName}` : ''}${frameSize ? ` · ${frameSize.width}×${frameSize.height}` : ''} · Background CDP${liteMode ? ' · Ringan' : ''}`;
+  const subtitleText = `${host}:${port}${browserName ? ` · ${browserName}` : ''}${connectionMode === 'main-profile' ? ' · Profil Utama' : ''}${frameSize ? ` · ${frameSize.width}×${frameSize.height}` : ''} · Background CDP${liteMode ? ' · Ringan' : ''}`;
   const canvasStyle = scaleMode === 'real'
     ? {
         width: frameSize ? `${Math.round((frameSize.width * zoom) / 100)}px` : 'auto',
@@ -790,7 +798,7 @@ export function ChromeCdpSession({
           <div className="chrome-overlay-actions">
             {localTarget && (
               <button type="button" className="primary" onClick={handleLaunchLocalChrome} disabled={launching}>
-                <Play size={15}/> {launching ? 'Membuka Chrome…' : `Buka Chrome (Mode Debug :${port})`}
+                <Play size={15}/> {launching ? 'Membuka Chrome…' : 'Buka Chrome Profil Utama'}
               </button>
             )}
             <button type="button" onClick={() => loadTargets()} disabled={refreshingTabs}>
@@ -799,9 +807,9 @@ export function ChromeCdpSession({
           </div>
           {localTarget && (
             <div className="chrome-help-box">
-              <strong>Cara memakai Chrome yang sudah terbuka:</strong>
-              <span>1. Klik <em>Buka Chrome (Mode Debug)</em> di atas (profil terpisah, tidak mengganggu Chrome utama), atau</span>
-              <span>2. Di Chrome versi baru, buka <code>chrome://inspect/#remote-debugging</code> lalu aktifkan debugging, atau jalankan Chrome dengan flag <code>--remote-debugging-port={port}</code>.</span>
+              <strong>Cara menghubungkan ke Chrome profil utama Anda:</strong>
+              <span>1. Di Chrome utama yang sedang terbuka, buka <code>chrome://inspect/#remote-debugging</code> lalu centang <em>Allow remote debugging for this browser</em>.</span>
+              <span>2. Klik <em>Coba Hubungkan Ulang</em> (jika muncul popup izin di Chrome, klik <em>Allow</em> sekali saja — ShellCrab otomatis membaca <code>DevToolsActivePort</code> profil utama).</span>
             </div>
           )}
         </div>

@@ -1,5 +1,10 @@
 use std::{
+    collections::HashMap,
     path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
@@ -10,7 +15,10 @@ use axum::{
 };
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
-use tokio::time::{sleep, timeout};
+use tokio::{
+    sync::{Mutex, mpsc, oneshot},
+    time::{sleep, timeout},
+};
 use tokio_tungstenite::{
     connect_async_with_config,
     tungstenite::{
@@ -19,8 +27,9 @@ use tokio_tungstenite::{
     },
 };
 
-const CDP_HTTP_TIMEOUT: Duration = Duration::from_secs(6);
-const CDP_WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
+const CDP_HTTP_TIMEOUT: Duration = Duration::from_secs(4);
+const CDP_WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const CDP_RPC_TIMEOUT: Duration = Duration::from_secs(15);
 const CDP_MAX_MESSAGE_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -95,6 +104,7 @@ pub struct ChromeTargetsResponse {
     pub port: u16,
     pub browser: String,
     pub protocol_version: String,
+    pub mode: String,
     pub targets: Vec<ChromeTargetInfo>,
 }
 
@@ -103,9 +113,228 @@ pub struct ChromeTargetsResponse {
 pub struct ChromeLaunchResponse {
     pub launched: bool,
     pub already_running: bool,
+    pub needs_remote_debug_toggle: bool,
     pub executable: String,
     pub port: u16,
-    pub user_data_dir: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DevToolsActivePortInfo {
+    pub port: u16,
+    pub ws_path: String,
+    pub browser_label: String,
+}
+
+/// Persistent browser-level CDP WebSocket manager so Chrome 136+ main-profile
+/// debugging (`chrome://inspect/#remote-debugging` / `DevToolsActivePort`)
+/// reuses a single approved WebSocket across tab polls and attached screencasts.
+#[derive(Default)]
+pub struct ChromeBrowserPool {
+    connections: Mutex<HashMap<String, Arc<BrowserWsConn>>>,
+}
+
+struct BrowserWsConn {
+    ws_url: String,
+    next_id: AtomicU64,
+    outbound_tx: mpsc::UnboundedSender<String>,
+    pending_rpc: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<serde_json::Value>>>>>,
+    session_routes: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<String>>>>,
+    closed: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl BrowserWsConn {
+    async fn connect(ws_url: String, port: u16) -> Result<Arc<Self>> {
+        let mut request = ws_url
+            .as_str()
+            .into_client_request()
+            .context("URL Browser WebSocket Chrome CDP tidak valid.")?;
+        if let Ok(hv) = HeaderValue::from_str(&cdp_host_header(port)) {
+            request.headers_mut().insert("Host", hv);
+        }
+
+        let mut ws_config = WebSocketConfig::default();
+        ws_config.max_message_size = Some(CDP_MAX_MESSAGE_BYTES);
+        ws_config.max_frame_size = Some(CDP_MAX_MESSAGE_BYTES);
+
+        let (stream, _) = timeout(
+            CDP_WS_CONNECT_TIMEOUT,
+            connect_async_with_config(request, Some(ws_config), false),
+        )
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "Timeout menunggu koneksi ke Chrome utama. Jika muncul popup izin debugging di Chrome, klik 'Allow'."
+            )
+        })?
+        .with_context(|| {
+            format!("Gagal terhubung ke Browser WebSocket Chrome di 127.0.0.1:{port}.")
+        })?;
+
+        let (mut ws_tx, mut ws_rx) = stream.split();
+        let (outbound_tx, mut outbound_rx) = mpsc::unbounded_channel::<String>();
+        let pending_rpc: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<serde_json::Value>>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let session_routes: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<String>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        let pending_writer = Arc::clone(&pending_rpc);
+        let routes_writer = Arc::clone(&session_routes);
+        let closed_writer = Arc::clone(&closed);
+
+        tokio::spawn(async move {
+            while let Some(text) = outbound_rx.recv().await {
+                if ws_tx.send(TungMessage::Text(text.into())).await.is_err() {
+                    break;
+                }
+            }
+            closed_writer.store(true, Ordering::SeqCst);
+            let mut waiters = pending_writer.lock().await;
+            for (_, tx) in waiters.drain() {
+                let _ = tx.send(Err(anyhow::anyhow!("Koneksi Chrome CDP terputus.")));
+            }
+            routes_writer.lock().await.clear();
+        });
+
+        let pending_reader = Arc::clone(&pending_rpc);
+        let routes_reader = Arc::clone(&session_routes);
+        let closed_reader = Arc::clone(&closed);
+
+        tokio::spawn(async move {
+            while let Some(Ok(msg)) = ws_rx.next().await {
+                let text = match msg {
+                    TungMessage::Text(t) => t.to_string(),
+                    TungMessage::Close(_) => break,
+                    _ => continue,
+                };
+                let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) else {
+                    continue;
+                };
+
+                // Route messages belonging to an attached flat session first
+                if let Some(session_id) = val.get("sessionId").and_then(|v| v.as_str()) {
+                    let tx_opt = routes_reader.lock().await.get(session_id).cloned();
+                    if let Some(tx) = tx_opt {
+                        let _ = tx.send(text);
+                        continue;
+                    }
+                }
+
+                // Otherwise resolve browser-level RPC waiter by `id`
+                if let Some(id) = val.get("id").and_then(|v| v.as_u64()) {
+                    if let Some(waiter) = pending_reader.lock().await.remove(&id) {
+                        if let Some(err) = val.get("error") {
+                            let msg = err
+                                .get("message")
+                                .and_then(|m| m.as_str())
+                                .unwrap_or("Perintah CDP ditolak oleh Chrome.");
+                            let _ = waiter.send(Err(anyhow::anyhow!("{msg}")));
+                        } else {
+                            let result = val
+                                .get("result")
+                                .cloned()
+                                .unwrap_or(serde_json::Value::Object(Default::default()));
+                            let _ = waiter.send(Ok(result));
+                        }
+                    }
+                }
+            }
+
+            closed_reader.store(true, Ordering::SeqCst);
+            let mut waiters = pending_reader.lock().await;
+            for (_, tx) in waiters.drain() {
+                let _ = tx.send(Err(anyhow::anyhow!("Koneksi Chrome CDP berakhir.")));
+            }
+            routes_reader.lock().await.clear();
+        });
+
+        Ok(Arc::new(Self {
+            ws_url,
+            next_id: AtomicU64::new(100_000),
+            outbound_tx,
+            pending_rpc,
+            session_routes,
+            closed,
+        }))
+    }
+
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
+    }
+
+    async fn call(&self, method: &str, params: serde_json::Value) -> Result<serde_json::Value> {
+        ensure!(!self.is_closed(), "Koneksi Chrome CDP sudah tertutup.");
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = oneshot::channel();
+        self.pending_rpc.lock().await.insert(id, tx);
+
+        let payload = serde_json::json!({
+            "id": id,
+            "method": method,
+            "params": params,
+        })
+        .to_string();
+
+        if self.outbound_tx.send(payload).is_err() {
+            self.pending_rpc.lock().await.remove(&id);
+            bail!("Gagal mengirim perintah ke Chrome CDP.");
+        }
+
+        match timeout(CDP_RPC_TIMEOUT, rx).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => bail!("Koneksi Chrome CDP terputus saat menunggu respons."),
+            Err(_) => {
+                self.pending_rpc.lock().await.remove(&id);
+                bail!(
+                    "Timeout menunggu respons dari Chrome. Jika muncul dialog izin debugging di Chrome, klik 'Allow'."
+                );
+            }
+        }
+    }
+
+    async fn register_session(&self, session_id: String, tx: mpsc::UnboundedSender<String>) {
+        self.session_routes.lock().await.insert(session_id, tx);
+    }
+
+    async fn unregister_session(&self, session_id: &str) {
+        self.session_routes.lock().await.remove(session_id);
+    }
+
+    fn send_raw(&self, text: String) -> Result<()> {
+        ensure!(!self.is_closed(), "Koneksi Chrome CDP sudah tertutup.");
+        self.outbound_tx
+            .send(text)
+            .map_err(|_| anyhow::anyhow!("Gagal meneruskan pesan ke Chrome CDP."))
+    }
+}
+
+impl ChromeBrowserPool {
+    async fn get_or_connect(&self, port: u16, ws_path: &str) -> Result<Arc<BrowserWsConn>> {
+        let ws_url = format!("{}{}", build_ws_base("127.0.0.1", port), ws_path);
+        let key = format!("127.0.0.1:{port}");
+        {
+            let guard = self.connections.lock().await;
+            if let Some(existing) = guard.get(&key) {
+                if !existing.is_closed() && existing.ws_url == ws_url {
+                    return Ok(Arc::clone(existing));
+                }
+            }
+        }
+        let fresh = BrowserWsConn::connect(ws_url, port).await?;
+        self.connections
+            .lock()
+            .await
+            .insert(key, Arc::clone(&fresh));
+        Ok(fresh)
+    }
+
+    async fn evict(&self, port: u16) {
+        self.connections
+            .lock()
+            .await
+            .remove(&format!("127.0.0.1:{port}"));
+    }
 }
 
 fn default_cdp_host() -> String {
@@ -114,6 +343,11 @@ fn default_cdp_host() -> String {
 
 fn default_cdp_port() -> u16 {
     9222
+}
+
+pub fn is_loopback_host(host: &str) -> bool {
+    let trimmed = host.trim().to_ascii_lowercase();
+    trimmed == "127.0.0.1" || trimmed == "localhost" || trimmed == "::1" || trimmed == "[::1]"
 }
 
 pub fn validate_target_id(raw: &str) -> Result<String> {
@@ -145,6 +379,69 @@ pub fn normalize_cdp_url(raw: &str) -> String {
     format!("https://{trimmed}")
 }
 
+pub fn parse_devtools_active_port(raw: &str, browser_label: &str) -> Option<DevToolsActivePortInfo> {
+    let mut lines = raw.lines().map(str::trim).filter(|line| !line.is_empty());
+    let port: u16 = lines.next()?.parse().ok()?;
+    let ws_path = lines.next()?;
+    if port == 0 || !ws_path.starts_with("/devtools/browser/") {
+        return None;
+    }
+    Some(DevToolsActivePortInfo {
+        port,
+        ws_path: ws_path.to_string(),
+        browser_label: browser_label.to_string(),
+    })
+}
+
+fn default_browser_user_data_dirs() -> Vec<(&'static str, PathBuf)> {
+    let mut out = Vec::new();
+    #[cfg(target_os = "windows")]
+    if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
+        let base = PathBuf::from(local_app_data);
+        out.push(("Chrome", base.join(r"Google\Chrome\User Data")));
+        out.push(("Brave", base.join(r"BraveSoftware\Brave-Browser\User Data")));
+        out.push(("Edge", base.join(r"Microsoft\Edge\User Data")));
+        out.push(("Chromium", base.join(r"Chromium\User Data")));
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(home) = std::env::var_os("HOME") {
+        let base = PathBuf::from(home).join("Library/Application Support");
+        out.push(("Chrome", base.join("Google/Chrome")));
+        out.push(("Brave", base.join("BraveSoftware/Brave-Browser")));
+        out.push(("Edge", base.join("Microsoft Edge")));
+        out.push(("Chromium", base.join("Chromium")));
+    }
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
+    if let Some(home) = std::env::var_os("HOME") {
+        let base = PathBuf::from(home).join(".config");
+        out.push(("Chrome", base.join("google-chrome")));
+        out.push(("Brave", base.join("BraveSoftware/Brave-Browser")));
+        out.push(("Chromium", base.join("chromium")));
+        out.push(("Edge", base.join("microsoft-edge")));
+    }
+    out
+}
+
+pub fn discover_devtools_active_port(requested_port: u16) -> Option<DevToolsActivePortInfo> {
+    let mut fallback = None;
+    for (label, dir) in default_browser_user_data_dirs() {
+        let file = dir.join("DevToolsActivePort");
+        let Ok(raw) = std::fs::read_to_string(&file) else {
+            continue;
+        };
+        let Some(info) = parse_devtools_active_port(&raw, label) else {
+            continue;
+        };
+        if info.port == requested_port {
+            return Some(info);
+        }
+        if fallback.is_none() {
+            fallback = Some(info);
+        }
+    }
+    fallback.filter(|info| requested_port == 9222 || info.port == requested_port)
+}
+
 fn build_http_base(host: &str, port: u16) -> String {
     if host.contains(':') && !host.starts_with('[') {
         format!("http://[{host}]:{port}")
@@ -173,8 +470,7 @@ fn build_cdp_http_client() -> Result<reqwest::Client> {
         .context("Gagal membuat HTTP client untuk Chrome CDP.")
 }
 
-pub async fn fetch_targets(host: &str, port: u16) -> Result<ChromeTargetsResponse> {
-    ensure!(port > 0, "Port Chrome CDP tidak valid.");
+async fn fetch_targets_via_http(host: &str, port: u16) -> Result<ChromeTargetsResponse> {
     let client = build_cdp_http_client()?;
     let base = build_http_base(host, port);
     let host_header = cdp_host_header(port);
@@ -186,7 +482,7 @@ pub async fn fetch_targets(host: &str, port: u16) -> Result<ChromeTargetsRespons
         .await
         .with_context(|| {
             format!(
-                "Chrome CDP tidak terjangkau di {host}:{port}. Pastikan Chrome sudah dibuka dengan --remote-debugging-port={port}."
+                "Chrome CDP tidak terjangkau di {host}:{port}. Aktifkan chrome://inspect/#remote-debugging di Chrome utama."
             )
         })?;
 
@@ -246,48 +542,179 @@ pub async fn fetch_targets(host: &str, port: u16) -> Result<ChromeTargetsRespons
         port,
         browser,
         protocol_version,
+        mode: "http".to_string(),
         targets,
     })
 }
 
-pub async fn open_new_tab(host: &str, port: u16, raw_url: &str) -> Result<ChromeTargetInfo> {
+async fn fetch_targets_via_browser_ws(
+    pool: &ChromeBrowserPool,
+    active: &DevToolsActivePortInfo,
+) -> Result<ChromeTargetsResponse> {
+    let conn = pool.get_or_connect(active.port, &active.ws_path).await?;
+    let version_res = match conn
+        .call("Browser.getVersion", serde_json::json!({}))
+        .await
+    {
+        Ok(v) => v,
+        Err(err) => {
+            pool.evict(active.port).await;
+            return Err(err);
+        }
+    };
+    let targets_res = match conn
+        .call("Target.getTargets", serde_json::json!({}))
+        .await
+    {
+        Ok(v) => v,
+        Err(err) => {
+            pool.evict(active.port).await;
+            return Err(err);
+        }
+    };
+
+    let browser = version_res
+        .get("product")
+        .and_then(|v| v.as_str())
+        .unwrap_or(&active.browser_label)
+        .to_string();
+    let protocol_version = version_res
+        .get("protocolVersion")
+        .and_then(|v| v.as_str())
+        .unwrap_or("1.3")
+        .to_string();
+
+    let mut targets = Vec::new();
+    if let Some(items) = targets_res.get("targetInfos").and_then(|v| v.as_array()) {
+        for item in items {
+            let target_type = item
+                .get("type")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
+            if target_type != "page" {
+                continue;
+            }
+            let Some(id) = item.get("targetId").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            targets.push(ChromeTargetInfo {
+                id: id.to_string(),
+                title: item
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_string(),
+                url: item
+                    .get("url")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_string(),
+                target_type: target_type.to_string(),
+                favicon_url: None,
+                web_socket_debugger_url: None,
+            });
+        }
+    }
+
+    Ok(ChromeTargetsResponse {
+        host: "127.0.0.1".to_string(),
+        port: active.port,
+        browser,
+        protocol_version,
+        mode: "main-profile".to_string(),
+        targets,
+    })
+}
+
+pub async fn fetch_targets(
+    pool: &ChromeBrowserPool,
+    host: &str,
+    port: u16,
+) -> Result<ChromeTargetsResponse> {
     ensure!(port > 0, "Port Chrome CDP tidak valid.");
+    match fetch_targets_via_http(host, port).await {
+        Ok(resp) => Ok(resp),
+        Err(http_err) => {
+            if is_loopback_host(host) {
+                if let Some(active) = discover_devtools_active_port(port) {
+                    return fetch_targets_via_browser_ws(pool, &active).await;
+                }
+            }
+            Err(http_err)
+        }
+    }
+}
+
+pub async fn open_new_tab(
+    pool: &ChromeBrowserPool,
+    host: &str,
+    port: u16,
+    raw_url: &str,
+) -> Result<ChromeTargetInfo> {
+    ensure!(port > 0, "Port Chrome CDP tidak valid.");
+    let target_url = normalize_cdp_url(raw_url);
+
     let client = build_cdp_http_client()?;
     let base = build_http_base(host, port);
     let host_header = cdp_host_header(port);
-    let target_url = normalize_cdp_url(raw_url);
     let encoded = url::form_urlencoded::byte_serialize(target_url.as_bytes()).collect::<String>();
     let endpoint = format!("{base}/json/new?{encoded}");
 
-    let mut resp = client
-        .put(&endpoint)
-        .header(reqwest::header::HOST, &host_header)
-        .send()
-        .await
-        .with_context(|| format!("Gagal membuka tab baru di Chrome {host}:{port}."))?;
-
-    if resp.status() == reqwest::StatusCode::METHOD_NOT_ALLOWED {
-        resp = client
-            .get(&endpoint)
+    let http_attempt = async {
+        let mut resp = client
+            .put(&endpoint)
             .header(reqwest::header::HOST, &host_header)
             .send()
-            .await
-            .with_context(|| format!("Gagal membuka tab baru di Chrome {host}:{port}."))?;
+            .await?;
+        if resp.status() == reqwest::StatusCode::METHOD_NOT_ALLOWED {
+            resp = client
+                .get(&endpoint)
+                .header(reqwest::header::HOST, &host_header)
+                .send()
+                .await?;
+        }
+        if !resp.status().is_success() {
+            bail!("HTTP {}", resp.status().as_u16());
+        }
+        let body = resp.bytes().await?;
+        Ok::<ChromeTargetInfo, anyhow::Error>(serde_json::from_slice(&body)?)
     }
+    .await;
 
-    if !resp.status().is_success() {
-        bail!("Chrome menolak permintaan tab baru (HTTP {}).", resp.status().as_u16());
+    match http_attempt {
+        Ok(tab) => Ok(tab),
+        Err(http_err) => {
+            if is_loopback_host(host) {
+                if let Some(active) = discover_devtools_active_port(port) {
+                    let conn = pool.get_or_connect(active.port, &active.ws_path).await?;
+                    let res = conn
+                        .call("Target.createTarget", serde_json::json!({ "url": target_url }))
+                        .await?;
+                    let id = res
+                        .get("targetId")
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| anyhow::anyhow!("Chrome tidak mengembalikan ID tab baru."))?;
+                    return Ok(ChromeTargetInfo {
+                        id: id.to_string(),
+                        title: String::new(),
+                        url: target_url,
+                        target_type: "page".to_string(),
+                        favicon_url: None,
+                        web_socket_debugger_url: None,
+                    });
+                }
+            }
+            Err(http_err).context(format!("Gagal membuka tab baru di Chrome {host}:{port}."))
+        }
     }
-
-    let body = resp
-        .bytes()
-        .await
-        .context("Gagal membaca respons tab baru Chrome.")?;
-    serde_json::from_slice::<ChromeTargetInfo>(&body)
-        .context("Respons tab baru Chrome tidak valid.")
 }
 
-pub async fn close_tab(host: &str, port: u16, target_id: &str) -> Result<()> {
+pub async fn close_tab(
+    pool: &ChromeBrowserPool,
+    host: &str,
+    port: u16,
+    target_id: &str,
+) -> Result<()> {
     ensure!(port > 0, "Port Chrome CDP tidak valid.");
     let id = validate_target_id(target_id)?;
     let client = build_cdp_http_client()?;
@@ -295,20 +722,34 @@ pub async fn close_tab(host: &str, port: u16, target_id: &str) -> Result<()> {
     let host_header = cdp_host_header(port);
     let endpoint = format!("{base}/json/close/{id}");
 
-    let resp = client
+    let ok = client
         .get(&endpoint)
         .header(reqwest::header::HOST, &host_header)
         .send()
         .await
-        .with_context(|| format!("Gagal menutup tab Chrome di {host}:{port}."))?;
-
-    if !resp.status().is_success() {
-        bail!("Gagal menutup tab Chrome (HTTP {}).", resp.status().as_u16());
+        .map(|r| r.status().is_success())
+        .unwrap_or(false);
+    if ok {
+        return Ok(());
     }
-    Ok(())
+
+    if is_loopback_host(host) {
+        if let Some(active) = discover_devtools_active_port(port) {
+            let conn = pool.get_or_connect(active.port, &active.ws_path).await?;
+            conn.call("Target.closeTarget", serde_json::json!({ "targetId": id }))
+                .await?;
+            return Ok(());
+        }
+    }
+    bail!("Gagal menutup tab Chrome di {host}:{port}.");
 }
 
-pub async fn activate_tab(host: &str, port: u16, target_id: &str) -> Result<()> {
+pub async fn activate_tab(
+    pool: &ChromeBrowserPool,
+    host: &str,
+    port: u16,
+    target_id: &str,
+) -> Result<()> {
     ensure!(port > 0, "Port Chrome CDP tidak valid.");
     let id = validate_target_id(target_id)?;
     let client = build_cdp_http_client()?;
@@ -316,17 +757,29 @@ pub async fn activate_tab(host: &str, port: u16, target_id: &str) -> Result<()> 
     let host_header = cdp_host_header(port);
     let endpoint = format!("{base}/json/activate/{id}");
 
-    let resp = client
+    let ok = client
         .get(&endpoint)
         .header(reqwest::header::HOST, &host_header)
         .send()
         .await
-        .with_context(|| format!("Gagal mengaktifkan tab Chrome di {host}:{port}."))?;
-
-    if !resp.status().is_success() {
-        bail!("Gagal mengaktifkan tab Chrome (HTTP {}).", resp.status().as_u16());
+        .map(|r| r.status().is_success())
+        .unwrap_or(false);
+    if ok {
+        return Ok(());
     }
-    Ok(())
+
+    if is_loopback_host(host) {
+        if let Some(active) = discover_devtools_active_port(port) {
+            let conn = pool.get_or_connect(active.port, &active.ws_path).await?;
+            conn.call(
+                "Target.activateTarget",
+                serde_json::json!({ "targetId": id }),
+            )
+            .await?;
+            return Ok(());
+        }
+    }
+    bail!("Gagal mengaktifkan tab Chrome di {host}:{port}.");
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -398,26 +851,29 @@ fn find_chrome_executable() -> Option<PathBuf> {
     }
 }
 
-pub async fn launch_local_chrome(port: u16, raw_url: &str, data_dir: PathBuf) -> Result<ChromeLaunchResponse> {
+pub async fn launch_local_chrome(
+    pool: &ChromeBrowserPool,
+    port: u16,
+    raw_url: &str,
+) -> Result<ChromeLaunchResponse> {
     ensure!(port > 0, "Port Chrome CDP tidak valid.");
 
     #[cfg(any(target_os = "android", target_os = "ios"))]
     {
-        let _ = (raw_url, data_dir);
+        let _ = (pool, raw_url);
         bail!("Meluncurkan Chrome lokal hanya didukung di perangkat desktop (Windows, Linux, macOS).");
     }
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
-        let profile_dir = data_dir.join(format!("chrome-cdp-profile-{port}"));
-
-        if fetch_targets("127.0.0.1", port).await.is_ok() {
+        if fetch_targets(pool, "127.0.0.1", port).await.is_ok() {
             return Ok(ChromeLaunchResponse {
                 launched: false,
                 already_running: true,
+                needs_remote_debug_toggle: false,
                 executable: String::new(),
                 port,
-                user_data_dir: profile_dir.to_string_lossy().into_owned(),
+                message: format!("Chrome profil utama sudah aktif di port {port}."),
             });
         }
 
@@ -427,25 +883,17 @@ pub async fn launch_local_chrome(port: u16, raw_url: &str, data_dir: PathBuf) ->
             )
         })?;
 
-        std::fs::create_dir_all(&profile_dir).with_context(|| {
-            format!(
-                "Gagal membuat direktori profil Chrome CDP di {}",
-                profile_dir.display()
-            )
-        })?;
-
         let start_url = if raw_url.trim().is_empty() {
-            "https://www.google.com".to_string()
+            "chrome://inspect/#remote-debugging".to_string()
         } else {
             normalize_cdp_url(raw_url)
         };
 
+        // Launch using the user's MAIN Chrome profile (no separate --user-data-dir).
+        // On Chrome < 136 / Brave, --remote-debugging-port works directly; on Chrome 136+,
+        // opening chrome://inspect/#remote-debugging lets the user toggle remote debugging in 1 click.
         let mut cmd = std::process::Command::new(&executable);
         cmd.arg(format!("--remote-debugging-port={port}"))
-            .arg("--remote-debugging-address=127.0.0.1")
-            .arg(format!("--user-data-dir={}", profile_dir.display()))
-            .arg("--no-first-run")
-            .arg("--no-default-browser-check")
             .arg(&start_url)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
@@ -462,27 +910,33 @@ pub async fn launch_local_chrome(port: u16, raw_url: &str, data_dir: PathBuf) ->
         cmd.spawn()
             .with_context(|| format!("Gagal menjalankan {}", executable.display()))?;
 
-        for _ in 0..24 {
+        for _ in 0..12 {
             sleep(Duration::from_millis(250)).await;
-            if fetch_targets("127.0.0.1", port).await.is_ok() {
+            if fetch_targets(pool, "127.0.0.1", port).await.is_ok() {
                 return Ok(ChromeLaunchResponse {
                     launched: true,
                     already_running: false,
+                    needs_remote_debug_toggle: false,
                     executable: executable.to_string_lossy().into_owned(),
                     port,
-                    user_data_dir: profile_dir.to_string_lossy().into_owned(),
+                    message: format!("Chrome profil utama terhubung di port {port}."),
                 });
             }
         }
 
-        bail!(
-            "Chrome sudah dijalankan ({}), tetapi port CDP 127.0.0.1:{port} belum merespons dalam 6 detik. Coba tekan 'Coba Lagi'.",
-            executable.display()
-        );
+        Ok(ChromeLaunchResponse {
+            launched: true,
+            already_running: false,
+            needs_remote_debug_toggle: true,
+            executable: executable.to_string_lossy().into_owned(),
+            port,
+            message: "Tab chrome://inspect/#remote-debugging sudah dibuka di Chrome utama Anda. Centang 'Allow remote debugging for this browser', lalu klik 'Coba Hubungkan Ulang'.".to_string(),
+        })
     }
 }
 
 pub async fn relay_cdp_websocket(
+    pool: Arc<ChromeBrowserPool>,
     client_socket: WebSocket,
     host: String,
     port: u16,
@@ -502,107 +956,204 @@ pub async fn relay_cdp_websocket(
         }
     };
 
-    let ws_url = format!("{}/devtools/page/{target_id}", build_ws_base(&host, port));
-    let mut request = match ws_url.into_client_request() {
-        Ok(req) => req,
+    // First try direct page-level WebSocket (/devtools/page/<targetId>) for classic CDP.
+    let page_ws_url = format!("{}/devtools/page/{target_id}", build_ws_base(&host, port));
+    let mut ws_config = WebSocketConfig::default();
+    ws_config.max_message_size = Some(CDP_MAX_MESSAGE_BYTES);
+    ws_config.max_frame_size = Some(CDP_MAX_MESSAGE_BYTES);
+
+    let direct_upstream = if let Ok(mut request) = page_ws_url.into_client_request() {
+        if let Ok(hv) = HeaderValue::from_str(&cdp_host_header(port)) {
+            request.headers_mut().insert("Host", hv);
+        }
+        timeout(
+            Duration::from_secs(3),
+            connect_async_with_config(request, Some(ws_config), false),
+        )
+        .await
+        .ok()
+        .and_then(|res| res.ok())
+        .map(|(stream, _)| stream)
+    } else {
+        None
+    };
+
+    if let Some(upstream) = direct_upstream {
+        let (mut client_tx, mut client_rx) = client_socket.split();
+        let (mut upstream_tx, mut upstream_rx) = upstream.split();
+
+        let client_to_upstream = async {
+            while let Some(Ok(msg)) = client_rx.next().await {
+                let mapped = match msg {
+                    AxumMessage::Text(text) => TungMessage::Text(text.to_string().into()),
+                    AxumMessage::Binary(bytes) => TungMessage::Binary(bytes),
+                    AxumMessage::Ping(bytes) => TungMessage::Ping(bytes),
+                    AxumMessage::Pong(bytes) => TungMessage::Pong(bytes),
+                    AxumMessage::Close(_) => {
+                        let _ = upstream_tx.send(TungMessage::Close(None)).await;
+                        break;
+                    }
+                };
+                if upstream_tx.send(mapped).await.is_err() {
+                    break;
+                }
+            }
+        };
+
+        let upstream_to_client = async {
+            while let Some(Ok(msg)) = upstream_rx.next().await {
+                let mapped = match msg {
+                    TungMessage::Text(text) => AxumMessage::Text(text.to_string().into()),
+                    TungMessage::Binary(bytes) => AxumMessage::Binary(bytes),
+                    TungMessage::Ping(bytes) => AxumMessage::Ping(bytes),
+                    TungMessage::Pong(bytes) => AxumMessage::Pong(bytes),
+                    TungMessage::Close(_) => {
+                        let _ = client_tx.send(AxumMessage::Close(None)).await;
+                        break;
+                    }
+                    TungMessage::Frame(_) => continue,
+                };
+                if client_tx.send(mapped).await.is_err() {
+                    break;
+                }
+            }
+        };
+
+        tokio::select! {
+            _ = client_to_upstream => {}
+            _ = upstream_to_client => {}
+        }
+        return;
+    }
+
+    // Fallback: Chrome 136+ main-profile Browser-level CDP via DevToolsActivePort (flatten session).
+    if !is_loopback_host(&host) {
+        let mut ws = client_socket;
+        let _ = ws
+            .send(AxumMessage::Close(Some(CloseFrame {
+                code: 1011,
+                reason: format!("Gagal terhubung ke tab Chrome CDP di {host}:{port}.").into(),
+            })))
+            .await;
+        return;
+    }
+
+    let Some(active) = discover_devtools_active_port(port) else {
+        let mut ws = client_socket;
+        let _ = ws
+            .send(AxumMessage::Close(Some(CloseFrame {
+                code: 1011,
+                reason: "DevToolsActivePort tidak ditemukan. Aktifkan chrome://inspect/#remote-debugging di Chrome utama.".into(),
+            })))
+            .await;
+        return;
+    };
+
+    let conn = match pool.get_or_connect(active.port, &active.ws_path).await {
+        Ok(c) => c,
         Err(error) => {
             let mut ws = client_socket;
             let _ = ws
                 .send(AxumMessage::Close(Some(CloseFrame {
                     code: 1011,
-                    reason: format!("URL WebSocket CDP tidak valid: {error}").into(),
+                    reason: error.to_string().into(),
                 })))
                 .await;
             return;
         }
     };
 
-    if let Ok(hv) = HeaderValue::from_str(&cdp_host_header(port)) {
-        request.headers_mut().insert("Host", hv);
-    }
-
-    let mut ws_config = WebSocketConfig::default();
-    ws_config.max_message_size = Some(CDP_MAX_MESSAGE_BYTES);
-    ws_config.max_frame_size = Some(CDP_MAX_MESSAGE_BYTES);
-
-    let upstream = match timeout(
-        CDP_WS_CONNECT_TIMEOUT,
-        connect_async_with_config(request, Some(ws_config), false),
-    )
-    .await
+    let attach_res = match conn
+        .call(
+            "Target.attachToTarget",
+            serde_json::json!({ "targetId": target_id, "flatten": true }),
+        )
+        .await
     {
-        Ok(Ok((stream, _))) => stream,
-        Ok(Err(error)) => {
+        Ok(v) => v,
+        Err(error) => {
             let mut ws = client_socket;
             let _ = ws
                 .send(AxumMessage::Close(Some(CloseFrame {
                     code: 1011,
-                    reason: format!("Gagal terhubung ke tab Chrome CDP: {error}").into(),
-                })))
-                .await;
-            return;
-        }
-        Err(_) => {
-            let mut ws = client_socket;
-            let _ = ws
-                .send(AxumMessage::Close(Some(CloseFrame {
-                    code: 1011,
-                    reason: "Timeout saat menghubungkan WebSocket Chrome CDP.".into(),
+                    reason: format!("Gagal attach ke tab Chrome: {error}").into(),
                 })))
                 .await;
             return;
         }
     };
+
+    let Some(session_id) = attach_res
+        .get("sessionId")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+    else {
+        let mut ws = client_socket;
+        let _ = ws
+            .send(AxumMessage::Close(Some(CloseFrame {
+                code: 1011,
+                reason: "Chrome tidak mengembalikan sessionId saat attach tab.".into(),
+            })))
+            .await;
+        return;
+    };
+
+    let (session_tx, mut session_rx) = mpsc::unbounded_channel::<String>();
+    conn.register_session(session_id.clone(), session_tx).await;
 
     let (mut client_tx, mut client_rx) = client_socket.split();
-    let (mut upstream_tx, mut upstream_rx) = upstream.split();
+    let conn_in = Arc::clone(&conn);
+    let sid_in = session_id.clone();
 
-    let client_to_upstream = async {
+    let client_to_browser = async move {
         while let Some(Ok(msg)) = client_rx.next().await {
-            let mapped = match msg {
-                AxumMessage::Text(text) => TungMessage::Text(text.to_string().into()),
-                AxumMessage::Binary(bytes) => TungMessage::Binary(bytes),
-                AxumMessage::Ping(bytes) => TungMessage::Ping(bytes),
-                AxumMessage::Pong(bytes) => TungMessage::Pong(bytes),
-                AxumMessage::Close(_) => {
-                    let _ = upstream_tx.send(TungMessage::Close(None)).await;
-                    break;
+            match msg {
+                AxumMessage::Text(text) => {
+                    if let Ok(mut json) = serde_json::from_str::<serde_json::Value>(text.as_str()) {
+                        if let Some(obj) = json.as_object_mut() {
+                            obj.insert(
+                                "sessionId".to_string(),
+                                serde_json::Value::String(sid_in.clone()),
+                            );
+                            if conn_in.send_raw(json.to_string()).is_err() {
+                                break;
+                            }
+                        }
+                    }
                 }
-            };
-            if upstream_tx.send(mapped).await.is_err() {
-                break;
+                AxumMessage::Close(_) => break,
+                _ => {}
             }
         }
     };
 
-    let upstream_to_client = async {
-        while let Some(Ok(msg)) = upstream_rx.next().await {
-            let mapped = match msg {
-                TungMessage::Text(text) => AxumMessage::Text(text.to_string().into()),
-                TungMessage::Binary(bytes) => AxumMessage::Binary(bytes),
-                TungMessage::Ping(bytes) => AxumMessage::Ping(bytes),
-                TungMessage::Pong(bytes) => AxumMessage::Pong(bytes),
-                TungMessage::Close(_) => {
-                    let _ = client_tx.send(AxumMessage::Close(None)).await;
-                    break;
-                }
-                TungMessage::Frame(_) => continue,
-            };
-            if client_tx.send(mapped).await.is_err() {
+    let browser_to_client = async move {
+        while let Some(text) = session_rx.recv().await {
+            if client_tx.send(AxumMessage::Text(text.into())).await.is_err() {
                 break;
             }
         }
     };
 
     tokio::select! {
-        _ = client_to_upstream => {}
-        _ = upstream_to_client => {}
+        _ = client_to_browser => {}
+        _ = browser_to_client => {}
     }
+
+    conn.unregister_session(&session_id).await;
+    let _ = conn
+        .call(
+            "Target.detachFromTarget",
+            serde_json::json!({ "sessionId": session_id }),
+        )
+        .await;
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{normalize_cdp_url, validate_target_id};
+    use super::{
+        is_loopback_host, normalize_cdp_url, parse_devtools_active_port, validate_target_id,
+    };
 
     #[test]
     fn validates_chrome_target_ids_safely() {
@@ -620,7 +1171,26 @@ mod tests {
     fn normalizes_navigation_urls() {
         assert_eq!(normalize_cdp_url(""), "about:blank");
         assert_eq!(normalize_cdp_url("example.com"), "https://example.com");
-        assert_eq!(normalize_cdp_url("http://localhost:3000"), "http://localhost:3000");
+        assert_eq!(
+            normalize_cdp_url("http://localhost:3000"),
+            "http://localhost:3000"
+        );
         assert_eq!(normalize_cdp_url("chrome://settings"), "chrome://settings");
+    }
+
+    #[test]
+    fn parses_devtools_active_port_file() {
+        let sample = "9222\n/devtools/browser/96d341f0-345e-4205-8cd6-410fa83ac30f\n";
+        let info = parse_devtools_active_port(sample, "Chrome").unwrap();
+        assert_eq!(info.port, 9222);
+        assert_eq!(
+            info.ws_path,
+            "/devtools/browser/96d341f0-345e-4205-8cd6-410fa83ac30f"
+        );
+        assert_eq!(info.browser_label, "Chrome");
+        assert!(parse_devtools_active_port("invalid\n/foo", "Chrome").is_none());
+        assert!(is_loopback_host("127.0.0.1"));
+        assert!(is_loopback_host("localhost"));
+        assert!(!is_loopback_host("192.168.1.5"));
     }
 }

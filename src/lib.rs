@@ -220,6 +220,7 @@ struct AppState {
     ssh_sessions: Arc<Mutex<HashMap<String, ActiveSshSession>>>,
     ssh_terminals: Arc<Mutex<HashMap<String, ssh_terminal::PendingSshTerminal>>>,
     file_sessions: Arc<Mutex<HashMap<String, remote_files::ActiveFileSession>>>,
+    chrome_pool: Arc<chrome_cdp::ChromeBrowserPool>,
     store: Arc<WorkspaceStore>,
     clipboard_snapshot: Arc<Mutex<Option<ClipboardSnapshot>>>,
     remote_staging: Arc<Mutex<HashMap<String, StagedRemoteClipboard>>>,
@@ -276,7 +277,20 @@ const MAX_CLIPBOARD_DIR_DEPTH: usize = 12;
 const MAX_CLIPBOARD_SINGLE_FILE_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_REMOTE_CLIPBOARD_BATCH_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_REMOTE_CLIPBOARD_CHUNK_BYTES: usize = 16 * 1024 * 1024;
+const MAX_CLIPBOARD_IMAGE_BYTES: usize = 24 * 1024 * 1024;
 const STAGED_REMOTE_TTL_SECS: u64 = 600;
+
+fn bmp_to_dib(bmp: &[u8]) -> Option<&[u8]> {
+    if bmp.len() > 54 && &bmp[0..2] == b"BM" {
+        Some(&bmp[14..])
+    } else {
+        None
+    }
+}
+
+fn is_valid_png(bytes: &[u8]) -> bool {
+    bytes.len() >= 8 && &bytes[0..8] == b"\x89PNG\r\n\x1a\n"
+}
 
 fn remote_clipboard_staging_root() -> PathBuf {
     std::env::temp_dir().join("rdp-workspace-clipboard")
@@ -438,6 +452,7 @@ mod os_clipboard {
 
     use super::{MAX_CLIPBOARD_TEXT_BYTES, OsClipboardContent, build_windows_dropfiles_payload};
 
+    const CF_DIB: u32 = 8;
     const CF_UNICODETEXT: u32 = 13;
     const CF_HDROP: u32 = 15;
     const GHND: u32 = 0x0042;
@@ -525,6 +540,71 @@ mod os_clipboard {
                 if res.is_null() {
                     unsafe {
                         GlobalFree(h_effect);
+                    }
+                }
+            }
+        }
+
+        Ok(unsafe { GetClipboardSequenceNumber() }.to_string())
+    }
+
+    pub fn write_os_clipboard_image(png_bytes: &[u8], bmp_bytes: Option<&[u8]>) -> Result<String> {
+        ensure!(!png_bytes.is_empty(), "Data gambar clipboard kosong.");
+        let png_fmt_name: Vec<u16> = "PNG\0".encode_utf16().collect();
+        let png_fmt = unsafe { RegisterClipboardFormatW(png_fmt_name.as_ptr()) };
+        ensure!(png_fmt != 0, "Gagal mendaftarkan format clipboard PNG Windows.");
+
+        let h_png = unsafe { alloc_clipboard_mem(png_bytes) }?;
+        let dib_slice = bmp_bytes.and_then(super::bmp_to_dib);
+        let h_dib = match dib_slice {
+            Some(dib) => unsafe { alloc_clipboard_mem(dib) }.ok(),
+            None => None,
+        };
+
+        let mut opened = false;
+        for _ in 0..5 {
+            if unsafe { OpenClipboard(null_mut()) } != 0 {
+                opened = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if !opened {
+            unsafe {
+                GlobalFree(h_png);
+                if let Some(h) = h_dib {
+                    GlobalFree(h);
+                }
+            }
+            anyhow::bail!("Gagal membuka clipboard Windows.");
+        }
+
+        {
+            let _guard = ClipboardGuard;
+            if unsafe { EmptyClipboard() } == 0 {
+                unsafe {
+                    GlobalFree(h_png);
+                    if let Some(h) = h_dib {
+                        GlobalFree(h);
+                    }
+                }
+                anyhow::bail!("Gagal mengosongkan clipboard Windows.");
+            }
+            let set_png = unsafe { SetClipboardData(png_fmt, h_png) };
+            if set_png.is_null() {
+                unsafe {
+                    GlobalFree(h_png);
+                    if let Some(h) = h_dib {
+                        GlobalFree(h);
+                    }
+                }
+                anyhow::bail!("Gagal menulis gambar PNG ke clipboard Windows.");
+            }
+            if let Some(h) = h_dib {
+                let set_dib = unsafe { SetClipboardData(CF_DIB, h) };
+                if set_dib.is_null() {
+                    unsafe {
+                        GlobalFree(h);
                     }
                 }
             }
@@ -661,6 +741,43 @@ JSON.stringify({ ok: Boolean(ok), sequence: String(pb.changeCount) });
         Ok(parsed["sequence"].as_str().unwrap_or("0").to_string())
     }
 
+    pub fn write_os_clipboard_image(png_bytes: &[u8], _bmp_bytes: Option<&[u8]>) -> Result<String> {
+        ensure!(!png_bytes.is_empty(), "Data gambar clipboard kosong.");
+        let temp_path = std::env::temp_dir().join(format!(
+            "shellcrab-clip-{:016x}.png",
+            rand::random::<u64>()
+        ));
+        std::fs::write(&temp_path, png_bytes)
+            .context("Gagal menyimpan gambar sementara untuk clipboard macOS.")?;
+        let jxa = r#"
+ObjC.import('AppKit');
+const p = ObjC.unwrap($.NSProcessInfo.processInfo.environment.objectForKey('RDPW_CLIP_IMAGE'));
+const data = $.NSData.dataWithContentsOfFile(p);
+const pb = $.NSPasteboard.generalPasteboard;
+pb.clearContents;
+const ok = data && pb.setDataForType(data, $.NSPasteboardTypePNG);
+JSON.stringify({ ok: Boolean(ok), sequence: String(pb.changeCount) });
+"#;
+        let output = Command::new("osascript")
+            .env("RDPW_CLIP_IMAGE", temp_path.to_string_lossy().as_ref())
+            .args(["-l", "JavaScript", "-e", jxa])
+            .output();
+        let _ = std::fs::remove_file(&temp_path);
+        let output =
+            output.context("Gagal menjalankan osascript untuk menyalin gambar ke clipboard macOS.")?;
+        ensure!(
+            output.status.success(),
+            "Gagal menulis gambar ke NSPasteboard macOS."
+        );
+        let parsed: serde_json::Value = serde_json::from_slice(&output.stdout)
+            .context("Output NSPasteboard macOS tidak valid.")?;
+        ensure!(
+            parsed["ok"].as_bool().unwrap_or(false),
+            "macOS menolak menulis gambar ke clipboard."
+        );
+        Ok(parsed["sequence"].as_str().unwrap_or("0").to_string())
+    }
+
     pub fn read_os_clipboard() -> OsClipboardContent {
         let jxa = r#"
 ObjC.import('AppKit');
@@ -789,6 +906,47 @@ mod os_clipboard {
         )
     }
 
+    pub fn write_os_clipboard_image(png_bytes: &[u8], _bmp_bytes: Option<&[u8]>) -> Result<String> {
+        ensure!(!png_bytes.is_empty(), "Data gambar clipboard kosong.");
+        let prefer_wayland =
+            std::env::var_os("WAYLAND_DISPLAY").is_some_and(|value| !value.is_empty());
+        let candidates: &[(&str, &[&str])] = if prefer_wayland {
+            &[
+                ("wl-copy", &["-t", "image/png"]),
+                ("xclip", &["-selection", "clipboard", "-t", "image/png", "-i"]),
+            ]
+        } else {
+            &[
+                ("xclip", &["-selection", "clipboard", "-t", "image/png", "-i"]),
+                ("wl-copy", &["-t", "image/png"]),
+            ]
+        };
+
+        for (bin, args) in candidates {
+            let Ok(mut child) = Command::new(bin)
+                .args(*args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            else {
+                continue;
+            };
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(png_bytes);
+            }
+            if let Ok(status) = child.wait()
+                && status.success()
+            {
+                return Ok(hash_sequence("image:", png_bytes));
+            }
+        }
+
+        anyhow::bail!(
+            "Tidak ditemukan xclip atau wl-copy untuk menyalin gambar ke clipboard Linux."
+        )
+    }
+
     fn run_clip_cmd(cmd: &str, args: &[&str]) -> Option<Vec<u8>> {
         let output = Command::new(cmd).args(args).output().ok()?;
         if output.status.success() && !output.stdout.is_empty() {
@@ -850,6 +1008,10 @@ mod os_clipboard {
 
     pub fn write_os_clipboard_files(_paths: &[PathBuf]) -> Result<String> {
         bail!("Clipboard file OS langsung hanya tersedia di desktop; gunakan unduh atau salin teks.")
+    }
+
+    pub fn write_os_clipboard_image(_png_bytes: &[u8], _bmp_bytes: Option<&[u8]>) -> Result<String> {
+        bail!("Clipboard gambar OS langsung hanya tersedia di desktop.")
     }
 
     pub fn read_os_clipboard() -> OsClipboardContent {
@@ -1265,6 +1427,12 @@ pub fn gateway_router_with_store(
             post(remote_clipboard_abort).options(api_preflight),
         )
         .route(
+            "/api/clipboard/remote/image",
+            post(remote_clipboard_image)
+                .options(api_preflight)
+                .layer(DefaultBodyLimit::max(MAX_CLIPBOARD_IMAGE_BYTES)),
+        )
+        .route(
             "/api/clipboard/remote/channel",
             get(remote_clipboard_channel_upgrade),
         )
@@ -1285,6 +1453,7 @@ pub fn gateway_router_with_store(
             ssh_sessions: Arc::new(Mutex::new(HashMap::new())),
             ssh_terminals: Arc::new(Mutex::new(HashMap::new())),
             file_sessions: Arc::new(Mutex::new(HashMap::new())),
+            chrome_pool: Arc::new(crate::chrome_cdp::ChromeBrowserPool::default()),
             store,
             clipboard_snapshot: Arc::new(Mutex::new(None)),
             remote_staging: Arc::new(Mutex::new(HashMap::new())),
@@ -1997,6 +2166,39 @@ enum RemoteClipboardClientMsg {
         #[serde(default)]
         message: String,
     },
+}
+
+async fn remote_clipboard_image(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let Some(origin) = validated_origin(&state, &headers).map(str::to_string) else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    if !is_valid_png(&body) {
+        return with_cors(
+            (StatusCode::BAD_REQUEST, "Payload gambar bukan PNG yang valid.").into_response(),
+            &origin,
+        );
+    }
+    match os_clipboard::write_os_clipboard_image(&body, None) {
+        Ok(sequence) => {
+            clear_staged_clipboard(&state, sequence.clone()).await;
+            with_cors(
+                Json(serde_json::json!({
+                    "sequence": sequence,
+                    "bytes": body.len(),
+                }))
+                .into_response(),
+                &origin,
+            )
+        }
+        Err(error) => with_cors(
+            (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response(),
+            &origin,
+        ),
+    }
 }
 
 #[derive(Deserialize)]
@@ -3387,6 +3589,104 @@ async fn pull_vnc_files_virtual(
     })
 }
 
+fn build_x11_clipboard_image_targets_command(display: &str) -> String {
+    debug_assert!(is_valid_x11_display(display));
+    format!(
+        "d='{display}'; \
+         [ -z \"${{XAUTHORITY:-}}\" ] && [ -f \"$HOME/.Xauthority\" ] && export XAUTHORITY=\"$HOME/.Xauthority\"; \
+         if command -v xclip >/dev/null 2>&1; then \
+           DISPLAY=\"$d\" xclip -o -selection clipboard -t TARGETS 2>/dev/null || true; \
+         elif command -v wl-paste >/dev/null 2>&1; then \
+           wl-paste --list-types 2>/dev/null || true; \
+         fi"
+    )
+}
+
+fn build_x11_clipboard_mime_read_command(display: &str, mime: &str) -> String {
+    debug_assert!(is_valid_x11_display(display));
+    debug_assert!(matches!(mime, "image/png" | "image/bmp"));
+    format!(
+        "d='{display}'; \
+         [ -z \"${{XAUTHORITY:-}}\" ] && [ -f \"$HOME/.Xauthority\" ] && export XAUTHORITY=\"$HOME/.Xauthority\"; \
+         if command -v xclip >/dev/null 2>&1; then \
+           DISPLAY=\"$d\" xclip -o -selection clipboard -t '{mime}' 2>/dev/null || true; \
+         elif command -v wl-paste >/dev/null 2>&1; then \
+           wl-paste -t '{mime}' 2>/dev/null || true; \
+         fi"
+    )
+}
+
+async fn pull_vnc_image_over_ssh(
+    state: &AppState,
+    handle: &Arc<russh::client::Handle<SshClientHandler>>,
+    display: &str,
+    last_signature: &str,
+) -> Result<Option<VncSshClipboardPullResponse>> {
+    let raw_targets = run_ssh_exec_capture(
+        handle,
+        &build_x11_clipboard_image_targets_command(display),
+        Duration::from_secs(4),
+        64 * 1024,
+    )
+    .await?;
+    let targets_text = String::from_utf8_lossy(&raw_targets);
+    let has_png = targets_text.lines().any(|line| line.trim() == "image/png");
+    if !has_png {
+        return Ok(None);
+    }
+    let has_bmp = targets_text.lines().any(|line| line.trim() == "image/bmp");
+
+    let png_bytes = run_ssh_exec_capture(
+        handle,
+        &build_x11_clipboard_mime_read_command(display, "image/png"),
+        Duration::from_secs(12),
+        MAX_CLIPBOARD_IMAGE_BYTES,
+    )
+    .await?;
+    if !is_valid_png(&png_bytes) {
+        return Ok(None);
+    }
+
+    let mut hasher = Sha256::new();
+    hasher.update(b"img:");
+    hasher.update(&png_bytes);
+    let signature = format!("img:{:x}", hasher.finalize());
+    if last_signature == signature {
+        return Ok(Some(VncSshClipboardPullResponse {
+            kind: "unchanged",
+            mode: "image",
+            count: 0,
+            signature: Some(signature),
+            sequence: None,
+        }));
+    }
+
+    let bmp_bytes = if cfg!(target_os = "windows") && has_bmp {
+        run_ssh_exec_capture(
+            handle,
+            &build_x11_clipboard_mime_read_command(display, "image/bmp"),
+            Duration::from_secs(12),
+            MAX_CLIPBOARD_IMAGE_BYTES + 8 * 1024 * 1024,
+        )
+        .await
+        .ok()
+        .filter(|b| bmp_to_dib(b).is_some())
+    } else {
+        None
+    };
+
+    let sequence = os_clipboard::write_os_clipboard_image(&png_bytes, bmp_bytes.as_deref())?;
+    clear_staged_clipboard(state, sequence.clone()).await;
+
+    Ok(Some(VncSshClipboardPullResponse {
+        kind: "image",
+        mode: "image",
+        count: 1,
+        signature: Some(signature),
+        sequence: Some(sequence),
+    }))
+}
+
 async fn pull_vnc_files_over_ssh(
     state: &AppState,
     handle: &Arc<russh::client::Handle<SshClientHandler>>,
@@ -3403,6 +3703,11 @@ async fn pull_vnc_files_over_ssh(
     let uri_text = String::from_utf8_lossy(&raw_uris);
     let remote_paths = parse_remote_uri_list(&uri_text);
     if remote_paths.is_empty() {
+        if let Some(image_resp) =
+            pull_vnc_image_over_ssh(state, handle, display, last_signature).await?
+        {
+            return Ok(image_resp);
+        }
         return Ok(VncSshClipboardPullResponse {
             kind: "none",
             mode: if virtual_clipboard::is_supported() {
@@ -3899,7 +4204,7 @@ async fn chrome_targets_handler(
             &origin,
         );
     };
-    match chrome_cdp::fetch_targets(&host, req.port).await {
+    match chrome_cdp::fetch_targets(&state.chrome_pool, &host, req.port).await {
         Ok(data) => with_cors(Json(data).into_response(), &origin),
         Err(error) => with_cors(
             (StatusCode::BAD_GATEWAY, error.to_string()).into_response(),
@@ -3922,7 +4227,7 @@ async fn chrome_new_tab_handler(
             &origin,
         );
     };
-    match chrome_cdp::open_new_tab(&host, req.port, &req.url).await {
+    match chrome_cdp::open_new_tab(&state.chrome_pool, &host, req.port, &req.url).await {
         Ok(target) => with_cors(Json(target).into_response(), &origin),
         Err(error) => with_cors(
             (StatusCode::BAD_GATEWAY, error.to_string()).into_response(),
@@ -3945,7 +4250,7 @@ async fn chrome_close_tab_handler(
             &origin,
         );
     };
-    match chrome_cdp::close_tab(&host, req.port, &req.target_id).await {
+    match chrome_cdp::close_tab(&state.chrome_pool, &host, req.port, &req.target_id).await {
         Ok(()) => with_cors(Json(serde_json::json!({ "ok": true })).into_response(), &origin),
         Err(error) => with_cors(
             (StatusCode::BAD_GATEWAY, error.to_string()).into_response(),
@@ -3968,7 +4273,7 @@ async fn chrome_activate_tab_handler(
             &origin,
         );
     };
-    match chrome_cdp::activate_tab(&host, req.port, &req.target_id).await {
+    match chrome_cdp::activate_tab(&state.chrome_pool, &host, req.port, &req.target_id).await {
         Ok(()) => with_cors(Json(serde_json::json!({ "ok": true })).into_response(), &origin),
         Err(error) => with_cors(
             (StatusCode::BAD_GATEWAY, error.to_string()).into_response(),
@@ -3985,7 +4290,7 @@ async fn chrome_launch_handler(
     let Some(origin) = validated_origin(&state, &headers).map(str::to_string) else {
         return StatusCode::FORBIDDEN.into_response();
     };
-    match chrome_cdp::launch_local_chrome(req.port, &req.url, default_data_dir()).await {
+    match chrome_cdp::launch_local_chrome(&state.chrome_pool, req.port, &req.url).await {
         Ok(result) => with_cors(Json(result).into_response(), &origin),
         Err(error) => with_cors(
             (StatusCode::BAD_GATEWAY, error.to_string()).into_response(),
@@ -4016,10 +4321,11 @@ async fn chrome_ws_upgrade(
     let Ok(permit) = Arc::clone(&state.sessions).try_acquire_owned() else {
         return (StatusCode::TOO_MANY_REQUESTS, "Terlalu banyak sesi aktif.").into_response();
     };
+    let pool = Arc::clone(&state.chrome_pool);
     ws.max_message_size(32 * 1024 * 1024)
         .on_upgrade(move |socket| async move {
             let _permit = permit;
-            chrome_cdp::relay_cdp_websocket(socket, host, query.port, target_id).await;
+            chrome_cdp::relay_cdp_websocket(pool, socket, host, query.port, target_id).await;
         })
 }
 
@@ -5143,6 +5449,7 @@ mod tests {
             ssh_sessions: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
             ssh_terminals: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
             file_sessions: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
+            chrome_pool: Arc::new(crate::chrome_cdp::ChromeBrowserPool::default()),
             store: WorkspaceStore::open(temp_store_path),
             clipboard_snapshot: Arc::new(tokio::sync::Mutex::new(None)),
             remote_staging: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
@@ -5567,6 +5874,15 @@ mod tests {
 
     #[test]
     fn windows_dropfiles_payload_encodes_header_and_double_null_utf16() {
+        let mut fake_bmp = vec![0u8; 64];
+        fake_bmp[0] = b'B';
+        fake_bmp[1] = b'M';
+        fake_bmp[14] = 40;
+        assert_eq!(super::bmp_to_dib(&fake_bmp).map(|s| s.len()), Some(50));
+        assert_eq!(super::bmp_to_dib(&fake_bmp).map(|s| s[0]), Some(40));
+        assert!(super::bmp_to_dib(b"not-a-bmp").is_none());
+        assert!(super::is_valid_png(b"\x89PNG\r\n\x1a\nrest"));
+        assert!(!super::is_valid_png(b"hello"));
         let p1 = std::path::PathBuf::from(r"C:\Temp\a.txt");
         let p2 = std::path::PathBuf::from(r"C:\Temp\folder");
         let payload = build_windows_dropfiles_payload(&[p1.clone(), p2.clone()]);
