@@ -20,9 +20,10 @@ import {
   validateRemoteEntryName,
 } from './protocols.js';
 
-test('protocol detection, defaults, badges, and destinations work across all 7 protocols', () => {
-  assert.equal(PROTOCOLS.length, 7);
+test('protocol detection, defaults, badges, and destinations work across all 8 protocols', () => {
+  assert.equal(PROTOCOLS.length, 8);
   assert.equal(protocolOf({ protocol: 'SSH' }), 'ssh');
+  assert.equal(protocolOf({ protocol: 'CHROME' }), 'chrome');
   assert.equal(protocolOf({ protocol: 'unknown' }), 'rdp');
   assert.equal(protocolOf(null), 'rdp');
 
@@ -30,18 +31,26 @@ test('protocol detection, defaults, badges, and destinations work across all 7 p
   assert.equal(isFileProtocol('ftp'), true);
   assert.equal(isFileProtocol('webdav'), true);
   assert.equal(isFileProtocol('s3'), true);
+  assert.equal(isFileProtocol('chrome'), false);
   assert.equal(isFileProtocol('ssh'), false);
   assert.equal(isFileProtocol('rdp'), false);
 
+  assert.equal(defaultPortForProtocol('chrome'), '9222');
   assert.equal(defaultPortForProtocol('ssh'), '22');
   assert.equal(defaultPortForProtocol('sftp'), '22');
   assert.equal(defaultPortForProtocol('ftp', 'plain'), '21');
   assert.equal(defaultPortForProtocol('ftp', 'implicit'), '990');
 
   assert.equal(protocolBadge({ protocol: 'vnc', useSsh: true }), 'VNC+SSH');
+  assert.equal(protocolBadge({ protocol: 'chrome' }), 'CHROME');
   assert.equal(protocolBadge({ protocol: 'ftp', ftpSecurity: 'explicit' }), 'FTPS');
   assert.equal(protocolBadge({ protocol: 'webdav' }), 'WebDAV');
   assert.equal(protocolBadge({ protocol: 's3' }), 'S3');
+
+  assert.equal(
+    destination({ protocol: 'chrome', host: '127.0.0.1', port: '9222' }),
+    '127.0.0.1:9222'
+  );
 
   assert.equal(
     destination({ protocol: 'webdav', webdavUrl: 'https://cloud.example.com/remote.php/dav/files/alice/' }),

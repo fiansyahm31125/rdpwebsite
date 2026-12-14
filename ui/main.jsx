@@ -9,6 +9,7 @@ import { ZoomControl } from './ZoomControl';
 import { ShellCrabLogo } from './ShellCrabLogo';
 import { SshTerminalSession } from './SshTerminalSession';
 import { FileManagerSession } from './FileManagerSession';
+import { ChromeCdpSession } from './ChromeCdpSession';
 import { PROTOCOLS, defaultPortForProtocol, destination, formatBytes, isFileProtocol, protocolBadge, protocolOf } from './protocols';
 import { DEFAULT_ZOOM, RDP_RESOLUTIONS, VNC_RESOLUTIONS, ZOOM_LEVELS, computeRdpTargetResolution, computeVncTargetResolution, computeZoomedSize, normalizeZoom } from './zoom';
 import {
@@ -1907,6 +1908,8 @@ function VncSession({ session, visible, update, onZoomChange, onVncResolutionCha
 
 function ProtocolIcon({ protocol }) {
   switch (protocol) {
+    case 'chrome':
+      return <Globe size={17}/>;
     case 'ssh':
       return <Terminal size={17}/>;
     case 'sftp':
@@ -1926,6 +1929,9 @@ function RemoteSession({ session, visible, update, onZoomChange, onRdpResolution
   const proto = protocolOf(session.profile);
   if (proto === 'vnc') {
     return <VncSession session={session} visible={visible} update={update} onZoomChange={onZoomChange} onVncResolutionChange={onVncResolutionChange} focusMode={focusMode} onToggleFocus={onToggleFocus} liteMode={liteMode}/>;
+  }
+  if (proto === 'chrome') {
+    return <ChromeCdpSession session={session} visible={visible} update={update} onZoomChange={onZoomChange} focusMode={focusMode} onToggleFocus={onToggleFocus} liteMode={liteMode}/>;
   }
   if (proto === 'ssh') {
     return <SshTerminalSession session={session} visible={visible} update={update} focusMode={focusMode} onToggleFocus={onToggleFocus} liteMode={liteMode}/>;
@@ -1998,6 +2004,7 @@ function ProfileForm({ profile, save, remove, close }) {
   const proto = form.protocol;
   const isRdp = proto === 'rdp';
   const isVnc = proto === 'vnc';
+  const isChrome = proto === 'chrome';
   const isSshFamily = proto === 'ssh' || proto === 'sftp';
   const isFtp = proto === 'ftp';
   const isWebDav = proto === 'webdav';
@@ -2014,7 +2021,8 @@ function ProfileForm({ profile, save, remove, close }) {
     const prevDefault = defaultPortForProtocol(form.protocol, form.ftpSecurity);
     const nextDefault = defaultPortForProtocol(nextProtocol, form.ftpSecurity);
     const nextPort = !currentPort || currentPort === prevDefault ? nextDefault : currentPort;
-    setForm(previous => ({ ...previous, protocol: nextProtocol, port: nextPort }));
+    const nextHost = nextProtocol === 'chrome' && !String(form.host || '').trim() ? '127.0.0.1' : form.host;
+    setForm(previous => ({ ...previous, protocol: nextProtocol, port: nextPort, host: nextHost }));
   };
 
   const field = (key) => ({
@@ -2156,7 +2164,7 @@ function ProfileForm({ profile, save, remove, close }) {
 
       <label>
         Nama koneksi
-        <input required placeholder={isS3 ? 'Bucket Backup S3' : isWebDav ? 'Nextcloud WebDAV' : isSshFamily ? 'VPS Production' : isFtp ? 'FTP Server' : isVnc ? 'Server VNC' : 'PC kantor'} autoFocus {...field('name')}/>
+        <input required placeholder={isChrome ? 'Chrome Lokal' : isS3 ? 'Bucket Backup S3' : isWebDav ? 'Nextcloud WebDAV' : isSshFamily ? 'VPS Production' : isFtp ? 'FTP Server' : isVnc ? 'Server VNC' : 'PC kantor'} autoFocus {...field('name')}/>
       </label>
 
       {isWebDav && <>
@@ -2306,7 +2314,13 @@ function ProfileForm({ profile, save, remove, close }) {
         )}
       </>}
 
-      {(isRdp || isVnc) && (
+      {isChrome && (
+        <div className="ssh-box">
+          <small>Mengontrol tab Chrome di background lewat Chrome DevTools Protocol (CDP) tanpa mengganggu mouse &amp; keyboard PC. Gunakan host <code>127.0.0.1</code> dan port <code>9222</code> untuk Chrome di komputer ini.</small>
+        </div>
+      )}
+
+      {(isRdp || isVnc || isChrome) && (
         <label>Zoom tampilan awal
           <select value={normalizeZoom(form.zoom)} onChange={event => setForm(previous => ({ ...previous, zoom: normalizeZoom(event.target.value) }))}>
             {ZOOM_LEVELS.map(step => (
@@ -2316,19 +2330,21 @@ function ProfileForm({ profile, save, remove, close }) {
         </label>
       )}
 
-      <label className="checkbox-field">
-        <input type="checkbox" checked={Boolean(form.savePassword)} onChange={event => {
-          const checked = event.target.checked;
-          setForm(previous => ({
-            ...previous,
-            savePassword: checked,
-            ...(checked ? {} : { savedPassword: '', savedSshPassword: '', savedSessionToken: '' }),
-          }));
-        }}/>
-        <span>{isS3 ? 'Simpan Secret Key di perangkat ini' : 'Simpan password di perangkat ini'} <small>opsional</small></span>
-      </label>
+      {!isChrome && (
+        <label className="checkbox-field">
+          <input type="checkbox" checked={Boolean(form.savePassword)} onChange={event => {
+            const checked = event.target.checked;
+            setForm(previous => ({
+              ...previous,
+              savePassword: checked,
+              ...(checked ? {} : { savedPassword: '', savedSshPassword: '', savedSessionToken: '' }),
+            }));
+          }}/>
+          <span>{isS3 ? 'Simpan Secret Key di perangkat ini' : 'Simpan password di perangkat ini'} <small>opsional</small></span>
+        </label>
+      )}
 
-      {form.savePassword && <div className="ssh-box">
+      {!isChrome && form.savePassword && <div className="ssh-box">
         {isVnc && form.useSsh ? <>
           <label>Password SSH <small>opsional</small><input type="password" autoComplete="off" placeholder="Biarkan kosong jika diisi saat konek" {...field('savedSshPassword')}/></label>
           <label>Password VNC <small>opsional</small><input type="password" autoComplete="off" placeholder="Opsional" {...field('savedPassword')}/></label>
@@ -2893,14 +2909,14 @@ function App() {
         const proto = protocolOf(profile);
         const badge = protocolBadge(profile);
         return <div className="profile" key={profile.id}>
-          <button className="profile-open" onClick={() => setDialog({ type: 'connect', profile })} title={'Hubungkan ke ' + profile.name}>
+          <button className="profile-open" onClick={() => proto === 'chrome' ? start(profile) : setDialog({ type: 'connect', profile })} title={'Hubungkan ke ' + profile.name}>
             <ProtocolIcon protocol={proto}/><span><strong>{profile.name} <span className={'proto-badge ' + proto}>{badge}</span></strong><small>{destination(profile)}</small></span>
           </button>
           <button className="icon-btn edit" title="Edit koneksi" aria-label={'Edit ' + profile.name} onClick={() => setDialog({ type: 'profile', profile })}><Pencil size={14}/></button>
         </div>;
       })}</div>
       {filtered.length === 0 && <p className="side-empty">{profiles.length ? 'Koneksi tidak ditemukan.' : 'Belum ada koneksi tersimpan.'}</p>}
-      <div className="side-foot"><Cable size={15}/> RDP · VNC · SSH · File</div>
+      <div className="side-foot"><Cable size={15}/> RDP · VNC · Chrome · SSH · File</div>
     </aside>
     <main className="workspace">
       <nav

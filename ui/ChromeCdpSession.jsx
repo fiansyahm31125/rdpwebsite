@@ -1,0 +1,811 @@
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  ArrowLeft,
+  ArrowRight,
+  ClipboardPaste,
+  Expand,
+  Globe,
+  Maximize2,
+  Minimize2,
+  Play,
+  Plus,
+  RefreshCw,
+  RotateCw,
+  X,
+} from 'lucide-react';
+import { ZoomControl } from './ZoomControl';
+import { DEFAULT_ZOOM, normalizeZoom } from './zoom';
+
+function gatewayUrl(path) {
+  return new URL(path, window.__RDP_GATEWAY__ || location.href);
+}
+
+function isLocalHost(host) {
+  const h = String(host || '').trim().toLowerCase();
+  return !h || h === '127.0.0.1' || h === 'localhost' || h === '::1' || h === '[::1]';
+}
+
+function cdpModifiers(event) {
+  let mask = 0;
+  if (event.altKey) mask |= 1;
+  if (event.ctrlKey) mask |= 2;
+  if (event.metaKey) mask |= 4;
+  if (event.shiftKey) mask |= 8;
+  return mask;
+}
+
+function cdpMouseButton(button) {
+  if (button === 1) return 'middle';
+  if (button === 2) return 'right';
+  if (button === 3) return 'back';
+  if (button === 4) return 'forward';
+  return 'left';
+}
+
+function cdpButtonsMask(buttons) {
+  return Number(buttons) || 0;
+}
+
+const SPECIAL_KEY_CODES = {
+  Backspace: 8,
+  Tab: 9,
+  Enter: 13,
+  Shift: 16,
+  Control: 17,
+  Alt: 18,
+  Pause: 19,
+  CapsLock: 20,
+  Escape: 27,
+  ' ': 32,
+  PageUp: 33,
+  PageDown: 34,
+  End: 35,
+  Home: 36,
+  ArrowLeft: 37,
+  ArrowUp: 38,
+  ArrowRight: 39,
+  ArrowDown: 40,
+  Insert: 45,
+  Delete: 46,
+  Meta: 91,
+  ContextMenu: 93,
+  F1: 112,
+  F2: 113,
+  F3: 114,
+  F4: 115,
+  F5: 116,
+  F6: 117,
+  F7: 118,
+  F8: 119,
+  F9: 120,
+  F10: 121,
+  F11: 122,
+  F12: 123,
+};
+
+function resolveVirtualKeyCode(event) {
+  if (typeof event.keyCode === 'number' && event.keyCode > 0) return event.keyCode;
+  if (SPECIAL_KEY_CODES[event.key]) return SPECIAL_KEY_CODES[event.key];
+  if (event.key && event.key.length === 1) return event.key.toUpperCase().charCodeAt(0);
+  return 0;
+}
+
+function normalizeAddressInput(raw) {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) return '';
+  if (
+    trimmed.includes('://')
+    || trimmed.startsWith('about:')
+    || trimmed.startsWith('chrome:')
+    || trimmed.startsWith('edge:')
+    || trimmed.startsWith('brave:')
+  ) {
+    return trimmed;
+  }
+  if (!trimmed.includes('.') && !trimmed.startsWith('localhost')) {
+    return `https://www.google.com/search?q=${encodeURIComponent(trimmed)}`;
+  }
+  return `https://${trimmed}`;
+}
+
+export function ChromeCdpSession({
+  session,
+  visible,
+  update,
+  onZoomChange,
+  focusMode,
+  onToggleFocus,
+  liteMode = false,
+}) {
+  const host = String(session.profile.host || '127.0.0.1').trim() || '127.0.0.1';
+  const port = Number(session.profile.port || 9222) || 9222;
+  const localTarget = isLocalHost(host);
+
+  const surfaceWrapRef = useRef(null);
+  const canvasRef = useRef(null);
+  const wsRef = useRef(null);
+  const nextCmdIdRef = useRef(1);
+  const pendingCmdsRef = useRef(new Map());
+  const frameMetaRef = useRef({ deviceWidth: 1280, deviceHeight: 720, pageScaleFactor: 1, offsetTop: 0 });
+  const moveRafRef = useRef(0);
+  const pendingMoveRef = useRef(null);
+  const bannerTimerRef = useRef(null);
+  const decodingFrameRef = useRef(false);
+  const latestFrameDataRef = useRef(null);
+
+  const [status, setStatus] = useState('Menghubungkan');
+  const [detail, setDetail] = useState('');
+  const [browserName, setBrowserName] = useState('');
+  const [targets, setTargets] = useState([]);
+  const [activeTargetId, setActiveTargetId] = useState('');
+  const [addressInput, setAddressInput] = useState('');
+  const [addressFocused, setAddressFocused] = useState(false);
+  const addressFocusedRef = useRef(false);
+  addressFocusedRef.current = addressFocused;
+  const [scaleMode, setScaleMode] = useState('fit');
+  const [zoom, setZoom] = useState(() => normalizeZoom(session.profile.zoom));
+  const [frameSize, setFrameSize] = useState(null);
+  const [launching, setLaunching] = useState(false);
+  const [refreshingTabs, setRefreshingTabs] = useState(false);
+  const [banner, setBanner] = useState(null);
+
+  const live = status === 'Terhubung';
+  const activeTarget = targets.find(item => item.id === activeTargetId) || null;
+
+  const showBanner = useCallback((next, autoHideMs = 0) => {
+    clearTimeout(bannerTimerRef.current);
+    setBanner(next);
+    if (autoHideMs > 0) {
+      bannerTimerRef.current = setTimeout(() => setBanner(null), autoHideMs);
+    }
+  }, []);
+
+  const handleZoomChange = useCallback((nextZoom) => {
+    const normalized = normalizeZoom(nextZoom);
+    setZoom(normalized);
+    onZoomChange?.(session.profile.id, normalized);
+  }, [onZoomChange, session.profile.id]);
+
+  const sendCdp = useCallback((method, params = {}) => {
+    const ws = wsRef.current;
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
+      return Promise.reject(new Error('Koneksi Chrome CDP belum aktif.'));
+    }
+    const id = nextCmdIdRef.current++;
+    return new Promise((resolve, reject) => {
+      pendingCmdsRef.current.set(id, { resolve, reject });
+      try {
+        ws.send(JSON.stringify({ id, method, params }));
+      } catch (err) {
+        pendingCmdsRef.current.delete(id);
+        reject(err);
+      }
+    });
+  }, []);
+
+  const sendCdpFireAndForget = useCallback((method, params = {}) => {
+    const ws = wsRef.current;
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    const id = nextCmdIdRef.current++;
+    try {
+      ws.send(JSON.stringify({ id, method, params }));
+    } catch {}
+  }, []);
+
+  const loadTargets = useCallback(async ({ silent = false, preferredTargetId = '' } = {}) => {
+    if (!silent) setRefreshingTabs(true);
+    try {
+      const resp = await fetch(gatewayUrl('/api/chrome/targets'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ host, port }),
+      });
+      if (!resp.ok) {
+        const msg = (await resp.text()).trim() || `Chrome CDP tidak terjangkau di ${host}:${port}.`;
+        if (!silent) {
+          setTargets([]);
+          setActiveTargetId('');
+          setStatus('Belum terhubung');
+          setDetail(msg);
+          update(session.id, 'Gagal terhubung');
+        }
+        return null;
+      }
+      const data = await resp.json();
+      const list = Array.isArray(data.targets) ? data.targets : [];
+      setBrowserName(data.browser || 'Chrome');
+      setTargets(list);
+      setActiveTargetId((current) => {
+        if (preferredTargetId && list.some(item => item.id === preferredTargetId)) {
+          return preferredTargetId;
+        }
+        if (current && list.some(item => item.id === current)) {
+          return current;
+        }
+        return list[0]?.id || '';
+      });
+      if (list.length === 0) {
+        setStatus('Tidak ada tab');
+        setDetail('Chrome terhubung tetapi belum ada tab halaman terbuka. Klik "+" untuk membuka tab baru.');
+        update(session.id, 'Terhubung');
+      }
+      return list;
+    } catch (error) {
+      if (!silent) {
+        setStatus('Belum terhubung');
+        setDetail(error?.message || `Gagal menghubungi Chrome CDP di ${host}:${port}.`);
+        update(session.id, 'Gagal terhubung');
+      }
+      return null;
+    } finally {
+      if (!silent) setRefreshingTabs(false);
+    }
+  }, [host, port, session.id, update]);
+
+  useEffect(() => {
+    loadTargets();
+  }, [loadTargets]);
+
+  useEffect(() => {
+    if (!visible || !activeTargetId) return undefined;
+    const timer = setInterval(() => {
+      loadTargets({ silent: true });
+    }, 5000);
+    return () => clearInterval(timer);
+  }, [visible, activeTargetId, loadTargets]);
+
+  useEffect(() => {
+    if (!addressFocused && activeTarget?.url) {
+      setAddressInput(activeTarget.url);
+    }
+  }, [activeTarget?.url, addressFocused]);
+
+  const drawLatestFrame = useCallback(() => {
+    if (decodingFrameRef.current) return;
+    const base64Data = latestFrameDataRef.current;
+    if (!base64Data) return;
+    latestFrameDataRef.current = null;
+    decodingFrameRef.current = true;
+
+    const img = new Image();
+    img.onload = () => {
+      decodingFrameRef.current = false;
+      const canvas = canvasRef.current;
+      if (canvas) {
+        if (canvas.width !== img.naturalWidth || canvas.height !== img.naturalHeight) {
+          canvas.width = img.naturalWidth;
+          canvas.height = img.naturalHeight;
+          setFrameSize({ width: img.naturalWidth, height: img.naturalHeight });
+        }
+        const ctx = canvas.getContext('2d');
+        if (ctx) {
+          ctx.drawImage(img, 0, 0);
+        }
+      }
+      if (latestFrameDataRef.current) {
+        drawLatestFrame();
+      }
+    };
+    img.onerror = () => {
+      decodingFrameRef.current = false;
+      if (latestFrameDataRef.current) {
+        drawLatestFrame();
+      }
+    };
+    img.src = `data:image/jpeg;base64,${base64Data}`;
+  }, []);
+
+  useEffect(() => {
+    if (!activeTargetId) return undefined;
+
+    let cancelled = false;
+    setStatus('Menghubungkan');
+    setDetail('');
+    update(session.id, 'Menghubungkan');
+
+    const wsUrl = gatewayUrl('/api/chrome/ws');
+    wsUrl.protocol = wsUrl.protocol === 'https:' ? 'wss:' : 'ws:';
+    wsUrl.searchParams.set('host', host);
+    wsUrl.searchParams.set('port', String(port));
+    wsUrl.searchParams.set('targetId', activeTargetId);
+
+    const ws = new WebSocket(wsUrl.href);
+    wsRef.current = ws;
+
+    const startStream = () => {
+      const quality = liteMode ? 48 : 78;
+      const maxWidth = liteMode ? 1024 : 1600;
+      const maxHeight = liteMode ? 768 : 1080;
+      sendCdpFireAndForget('Page.enable');
+      sendCdpFireAndForget('Page.startScreencast', {
+        format: 'jpeg',
+        quality,
+        maxWidth,
+        maxHeight,
+        everyNthFrame: 1,
+      });
+    };
+
+    ws.onopen = () => {
+      if (cancelled) return;
+      setStatus('Terhubung');
+      setDetail('');
+      update(session.id, 'Terhubung');
+      startStream();
+    };
+
+    ws.onmessage = (event) => {
+      if (cancelled || typeof event.data !== 'string') return;
+      let msg;
+      try {
+        msg = JSON.parse(event.data);
+      } catch {
+        return;
+      }
+
+      if (msg.id && pendingCmdsRef.current.has(msg.id)) {
+        const waiter = pendingCmdsRef.current.get(msg.id);
+        pendingCmdsRef.current.delete(msg.id);
+        if (msg.error) {
+          waiter.reject(new Error(msg.error.message || 'Perintah CDP gagal.'));
+        } else {
+          waiter.resolve(msg.result);
+        }
+        return;
+      }
+
+      if (msg.method === 'Page.screencastFrame' && msg.params) {
+        const { data, metadata, sessionId } = msg.params;
+        if (typeof sessionId === 'number') {
+          sendCdpFireAndForget('Page.screencastFrameAck', { sessionId });
+        }
+        if (metadata) {
+          frameMetaRef.current = {
+            deviceWidth: Number(metadata.deviceWidth) || frameMetaRef.current.deviceWidth || 1280,
+            deviceHeight: Number(metadata.deviceHeight) || frameMetaRef.current.deviceHeight || 720,
+            pageScaleFactor: Number(metadata.pageScaleFactor) || 1,
+            offsetTop: Number(metadata.offsetTop) || 0,
+          };
+        }
+        if (data) {
+          latestFrameDataRef.current = data;
+          drawLatestFrame();
+        }
+      } else if (msg.method === 'Page.frameNavigated' && msg.params?.frame && !msg.params.frame.parentId) {
+        const nextUrl = msg.params.frame.url;
+        if (nextUrl) {
+          setTargets(prev => prev.map(item => (item.id === activeTargetId ? { ...item, url: nextUrl } : item)));
+          if (!addressFocusedRef.current) setAddressInput(nextUrl);
+        }
+      }
+    };
+
+    ws.onerror = () => {
+      if (cancelled) return;
+      setDetail('Koneksi WebSocket Chrome CDP mengalami gangguan.');
+    };
+
+    ws.onclose = (event) => {
+      if (cancelled) return;
+      for (const waiter of pendingCmdsRef.current.values()) {
+        waiter.reject(new Error('Koneksi Chrome CDP terputus.'));
+      }
+      pendingCmdsRef.current.clear();
+      wsRef.current = null;
+      setStatus('Terputus');
+      setDetail(event.reason || 'Koneksi ke tab Chrome berakhir. Pilih tab lain atau muat ulang.');
+      update(session.id, 'Terputus');
+    };
+
+    return () => {
+      cancelled = true;
+      cancelAnimationFrame(moveRafRef.current);
+      latestFrameDataRef.current = null;
+      try {
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ id: nextCmdIdRef.current++, method: 'Page.stopScreencast', params: {} }));
+        }
+        ws.close();
+      } catch {}
+      wsRef.current = null;
+      for (const waiter of pendingCmdsRef.current.values()) {
+        waiter.reject(new Error('Sesi ditutup.'));
+      }
+      pendingCmdsRef.current.clear();
+    };
+  }, [activeTargetId, host, port, liteMode, session.id, update, drawLatestFrame, sendCdpFireAndForget]);
+
+  useEffect(() => () => {
+    clearTimeout(bannerTimerRef.current);
+    cancelAnimationFrame(moveRafRef.current);
+  }, []);
+
+  const mapPointerToDevice = useCallback((event) => {
+    const canvas = canvasRef.current;
+    if (!canvas) return null;
+    const rect = canvas.getBoundingClientRect();
+    if (!rect.width || !rect.height) return null;
+    const meta = frameMetaRef.current;
+    const xRatio = Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width));
+    const yRatio = Math.max(0, Math.min(1, (event.clientY - rect.top) / rect.height));
+    return {
+      x: Math.round(xRatio * (meta.deviceWidth || canvas.width || 1280)),
+      y: Math.round(yRatio * (meta.deviceHeight || canvas.height || 720)),
+    };
+  }, []);
+
+  const handleCanvasPointerDown = (event) => {
+    if (!live) return;
+    canvasRef.current?.focus();
+    const pt = mapPointerToDevice(event);
+    if (!pt) return;
+    if (event.button === 2) event.preventDefault();
+    sendCdpFireAndForget('Input.dispatchMouseEvent', {
+      type: 'mousePressed',
+      x: pt.x,
+      y: pt.y,
+      button: cdpMouseButton(event.button),
+      buttons: cdpButtonsMask(event.buttons) || 1,
+      clickCount: Math.max(1, Number(event.detail) || 1),
+      modifiers: cdpModifiers(event),
+    });
+  };
+
+  const handleCanvasPointerUp = (event) => {
+    if (!live) return;
+    const pt = mapPointerToDevice(event);
+    if (!pt) return;
+    sendCdpFireAndForget('Input.dispatchMouseEvent', {
+      type: 'mouseReleased',
+      x: pt.x,
+      y: pt.y,
+      button: cdpMouseButton(event.button),
+      buttons: cdpButtonsMask(event.buttons),
+      clickCount: Math.max(1, Number(event.detail) || 1),
+      modifiers: cdpModifiers(event),
+    });
+  };
+
+  const handleCanvasPointerMove = (event) => {
+    if (!live) return;
+    const pt = mapPointerToDevice(event);
+    if (!pt) return;
+    pendingMoveRef.current = {
+      x: pt.x,
+      y: pt.y,
+      buttons: cdpButtonsMask(event.buttons),
+      modifiers: cdpModifiers(event),
+    };
+    if (!moveRafRef.current) {
+      moveRafRef.current = requestAnimationFrame(() => {
+        moveRafRef.current = 0;
+        const next = pendingMoveRef.current;
+        pendingMoveRef.current = null;
+        if (!next) return;
+        sendCdpFireAndForget('Input.dispatchMouseEvent', {
+          type: 'mouseMoved',
+          x: next.x,
+          y: next.y,
+          button: next.buttons & 1 ? 'left' : next.buttons & 2 ? 'right' : 'none',
+          buttons: next.buttons,
+          modifiers: next.modifiers,
+        });
+      });
+    }
+  };
+
+  const handleCanvasWheel = (event) => {
+    if (!live) return;
+    event.preventDefault();
+    const pt = mapPointerToDevice(event);
+    if (!pt) return;
+    sendCdpFireAndForget('Input.dispatchMouseEvent', {
+      type: 'mouseWheel',
+      x: pt.x,
+      y: pt.y,
+      deltaX: event.deltaX,
+      deltaY: event.deltaY,
+      modifiers: cdpModifiers(event),
+    });
+  };
+
+  const pasteClipboardText = useCallback(async () => {
+    if (!live) return;
+    try {
+      let text = '';
+      try {
+        const resp = await fetch(gatewayUrl('/api/clipboard/local'), { cache: 'no-store' });
+        if (resp.ok) {
+          const data = await resp.json();
+          if (data?.kind === 'text' && typeof data.text === 'string') {
+            text = data.text;
+          }
+        }
+      } catch {}
+      if (!text && navigator.clipboard?.readText) {
+        text = await navigator.clipboard.readText();
+      }
+      if (!text) {
+        showBanner({ kind: 'error', text: 'Clipboard lokal kosong atau tidak berisi teks.' }, 2600);
+        return;
+      }
+      await sendCdp('Input.insertText', { text });
+      showBanner({ kind: 'done', text: 'Teks clipboard ditempel ke Chrome.' }, 2000);
+    } catch (error) {
+      showBanner({ kind: 'error', text: `Gagal menempel clipboard: ${error?.message || error}` }, 4000);
+    }
+  }, [live, sendCdp, showBanner]);
+
+  const handleCanvasKeyDown = (event) => {
+    if (!live) return;
+    if ((event.ctrlKey || event.metaKey) && !event.altKey && event.key.toLowerCase() === 'v') {
+      event.preventDefault();
+      pasteClipboardText();
+      return;
+    }
+    event.preventDefault();
+    const modifiers = cdpModifiers(event);
+    const keyCode = resolveVirtualKeyCode(event);
+    const printable = event.key && event.key.length === 1 && !event.ctrlKey && !event.metaKey && !event.altKey;
+
+    sendCdpFireAndForget('Input.dispatchKeyEvent', {
+      type: printable ? 'keyDown' : 'rawKeyDown',
+      key: event.key,
+      code: event.code,
+      text: printable ? event.key : (event.key === 'Enter' ? '\r' : ''),
+      unmodifiedText: printable ? event.key : (event.key === 'Enter' ? '\r' : ''),
+      windowsVirtualKeyCode: keyCode,
+      nativeVirtualKeyCode: keyCode,
+      modifiers,
+      autoRepeat: Boolean(event.repeat),
+    });
+  };
+
+  const handleCanvasKeyUp = (event) => {
+    if (!live) return;
+    event.preventDefault();
+    const keyCode = resolveVirtualKeyCode(event);
+    sendCdpFireAndForget('Input.dispatchKeyEvent', {
+      type: 'keyUp',
+      key: event.key,
+      code: event.code,
+      windowsVirtualKeyCode: keyCode,
+      nativeVirtualKeyCode: keyCode,
+      modifiers: cdpModifiers(event),
+    });
+  };
+
+  const handleNavigate = async (event) => {
+    event.preventDefault();
+    if (!live) return;
+    const url = normalizeAddressInput(addressInput);
+    if (!url) return;
+    setAddressInput(url);
+    try {
+      await sendCdp('Page.navigate', { url });
+      canvasRef.current?.focus();
+    } catch (error) {
+      showBanner({ kind: 'error', text: `Gagal membuka URL: ${error?.message || error}` }, 4000);
+    }
+  };
+
+  const handleHistoryStep = async (delta) => {
+    if (!live) return;
+    try {
+      const history = await sendCdp('Page.getNavigationHistory');
+      const idx = Number(history?.currentIndex);
+      const entries = Array.isArray(history?.entries) ? history.entries : [];
+      const nextEntry = entries[idx + delta];
+      if (nextEntry?.id !== undefined) {
+        await sendCdp('Page.navigateToHistoryEntry', { entryId: nextEntry.id });
+      }
+    } catch {}
+  };
+
+  const handleNewTab = async () => {
+    try {
+      const resp = await fetch(gatewayUrl('/api/chrome/tab/new'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ host, port, url: 'https://www.google.com' }),
+      });
+      if (!resp.ok) throw new Error((await resp.text()).trim() || 'Gagal membuka tab baru.');
+      const created = await resp.json();
+      await loadTargets({ preferredTargetId: created?.id || '' });
+    } catch (error) {
+      showBanner({ kind: 'error', text: error?.message || 'Gagal membuka tab baru.' }, 4000);
+    }
+  };
+
+  const handleCloseTab = async (targetId, event) => {
+    event.stopPropagation();
+    try {
+      const resp = await fetch(gatewayUrl('/api/chrome/tab/close'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ host, port, targetId }),
+      });
+      if (!resp.ok) throw new Error((await resp.text()).trim() || 'Gagal menutup tab.');
+      await loadTargets();
+    } catch (error) {
+      showBanner({ kind: 'error', text: error?.message || 'Gagal menutup tab.' }, 4000);
+    }
+  };
+
+  const handleSelectTab = async (targetId) => {
+    setActiveTargetId(targetId);
+    fetch(gatewayUrl('/api/chrome/tab/activate'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ host, port, targetId }),
+    }).catch(() => {});
+  };
+
+  const handleLaunchLocalChrome = async () => {
+    setLaunching(true);
+    setDetail('');
+    try {
+      const resp = await fetch(gatewayUrl('/api/chrome/launch'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ port, url: 'https://www.google.com' }),
+      });
+      if (!resp.ok) {
+        throw new Error((await resp.text()).trim() || 'Gagal meluncurkan Chrome Mode Debug.');
+      }
+      const result = await resp.json();
+      showBanner({
+        kind: 'done',
+        text: result.alreadyRunning
+          ? `Chrome CDP sudah aktif di 127.0.0.1:${port}.`
+          : `Chrome Mode Debug dibuka di port ${port} (profil terpisah).`,
+      }, 3200);
+      await loadTargets();
+    } catch (error) {
+      setDetail(error?.message || 'Gagal meluncurkan Chrome.');
+      showBanner({ kind: 'error', text: error?.message || 'Gagal meluncurkan Chrome.' }, 5000);
+    } finally {
+      setLaunching(false);
+    }
+  };
+
+  const subtitleText = `${host}:${port}${browserName ? ` · ${browserName}` : ''}${frameSize ? ` · ${frameSize.width}×${frameSize.height}` : ''} · Background CDP${liteMode ? ' · Ringan' : ''}`;
+  const canvasStyle = scaleMode === 'real'
+    ? {
+        width: frameSize ? `${Math.round((frameSize.width * zoom) / 100)}px` : 'auto',
+        height: frameSize ? `${Math.round((frameSize.height * zoom) / 100)}px` : 'auto',
+      }
+    : zoom === DEFAULT_ZOOM
+      ? { maxWidth: '100%', maxHeight: '100%', width: 'auto', height: 'auto' }
+      : {
+          width: frameSize ? `${Math.round((frameSize.width * zoom) / 100)}px` : `${zoom}%`,
+          height: 'auto',
+        };
+
+  return <section className="session" hidden={!visible}>
+    <div className="session-bar">
+      <div className="session-meta" title={subtitleText}>
+        <strong>{session.profile.name} <span className="proto-badge chrome">CHROME</span></strong>
+        <span>{subtitleText}</span>
+      </div>
+      <div className="actions">
+        <select className="session-select" aria-label="Mode tampilan Chrome" disabled={!live} value={scaleMode} onChange={event => setScaleMode(event.target.value)}>
+          <option value="fit">Auto Fit</option>
+          <option value="real">1:1 Asli</option>
+        </select>
+        <ZoomControl zoom={zoom} onChange={handleZoomChange} disabled={!live}/>
+        <button type="button" disabled={!live} onClick={pasteClipboardText} title="Tempel teks clipboard ke Chrome (tanpa mengganggu mouse/keyboard PC)">
+          <ClipboardPaste size={15}/> <span>Paste</span>
+        </button>
+        <button type="button" onClick={() => loadTargets()} disabled={refreshingTabs} title="Muat ulang daftar tab Chrome">
+          <RefreshCw size={15} className={refreshingTabs ? 'spin' : ''}/> <span>Tab</span>
+        </button>
+        <button type="button" className={focusMode ? 'active-btn' : ''} onClick={onToggleFocus} aria-pressed={focusMode} aria-label={focusMode ? 'Keluar mode fokus' : 'Mode fokus penuh'} title={focusMode ? 'Tampilkan header dan tab' : 'Mode fokus (sembunyikan header agar layar lebih penuh)'}>
+          {focusMode ? <Minimize2 size={15}/> : <Maximize2 size={15}/>}
+        </button>
+        <button type="button" disabled={!live} onClick={() => surfaceWrapRef.current?.requestFullscreen?.().catch(error => setDetail(error.message))} aria-label="Layar penuh" title="Layar penuh">
+          <Expand size={16}/>
+        </button>
+      </div>
+    </div>
+
+    {targets.length > 0 && (
+      <div className="chrome-toolbar">
+        <div className="chrome-tabstrip" role="tablist" aria-label="Tab Chrome terbuka">
+          {targets.map(item => {
+            const isCurrent = item.id === activeTargetId;
+            return <div key={item.id} className={'chrome-tab' + (isCurrent ? ' active' : '')} role="tab" aria-selected={isCurrent}>
+              <button type="button" className="chrome-tab-btn" onClick={() => handleSelectTab(item.id)} title={`${item.title || 'Tab'}\n${item.url || ''}`}>
+                <Globe size={13} aria-hidden="true"/>
+                <span>{item.title || item.url || 'Tab baru'}</span>
+              </button>
+              <button type="button" className="chrome-tab-close" aria-label={'Tutup tab ' + (item.title || 'Chrome')} onClick={(event) => handleCloseTab(item.id, event)}>
+                <X size={13}/>
+              </button>
+            </div>;
+          })}
+          <button type="button" className="chrome-tab-add" onClick={handleNewTab} aria-label="Tab Chrome baru" title="Buka tab Chrome baru">
+            <Plus size={14}/>
+          </button>
+        </div>
+
+        <form className="chrome-nav" onSubmit={handleNavigate}>
+          <button type="button" className="icon-btn" disabled={!live} onClick={() => handleHistoryStep(-1)} aria-label="Kembali" title="Kembali">
+            <ArrowLeft size={15}/>
+          </button>
+          <button type="button" className="icon-btn" disabled={!live} onClick={() => handleHistoryStep(1)} aria-label="Maju" title="Maju">
+            <ArrowRight size={15}/>
+          </button>
+          <button type="button" className="icon-btn" disabled={!live} onClick={() => sendCdpFireAndForget('Page.reload')} aria-label="Muat ulang halaman" title="Muat ulang halaman">
+            <RotateCw size={15}/>
+          </button>
+          <input
+            type="text"
+            className="chrome-address"
+            aria-label="Alamat URL Chrome"
+            placeholder="Masukkan URL atau pencarian…"
+            value={addressInput}
+            onFocus={() => setAddressFocused(true)}
+            onBlur={() => setAddressFocused(false)}
+            onChange={(event) => setAddressInput(event.target.value)}
+            disabled={!live}
+          />
+        </form>
+      </div>
+    )}
+
+    {banner && (
+      <div className={'transfer-bar ' + banner.kind} role="status">
+        <span>{banner.text}</span>
+        <div className="transfer-bar-actions">
+          <button type="button" className="icon-btn" aria-label="Tutup notifikasi" onClick={() => setBanner(null)}>
+            <X size={14}/>
+          </button>
+        </div>
+      </div>
+    )}
+
+    <div className="surface-wrap chrome-surface-wrap" ref={surfaceWrapRef}>
+      <div className="surface-viewport chrome-viewport">
+        <canvas
+          ref={canvasRef}
+          tabIndex={0}
+          className="chrome-canvas"
+          style={canvasStyle}
+          onContextMenu={event => event.preventDefault()}
+          onPointerDown={handleCanvasPointerDown}
+          onPointerUp={handleCanvasPointerUp}
+          onPointerMove={handleCanvasPointerMove}
+          onWheel={handleCanvasWheel}
+          onKeyDown={handleCanvasKeyDown}
+          onKeyUp={handleCanvasKeyUp}
+        />
+      </div>
+
+      {!live && (
+        <div className="session-message overlay chrome-overlay">
+          <Globe size={30}/>
+          <h2>{status}</h2>
+          <p>{detail || `Menghubungkan ke Chrome CDP di ${host}:${port}…`}</p>
+          <div className="chrome-overlay-actions">
+            {localTarget && (
+              <button type="button" className="primary" onClick={handleLaunchLocalChrome} disabled={launching}>
+                <Play size={15}/> {launching ? 'Membuka Chrome…' : `Buka Chrome (Mode Debug :${port})`}
+              </button>
+            )}
+            <button type="button" onClick={() => loadTargets()} disabled={refreshingTabs}>
+              <RefreshCw size={15} className={refreshingTabs ? 'spin' : ''}/> Coba Hubungkan Ulang
+            </button>
+          </div>
+          {localTarget && (
+            <div className="chrome-help-box">
+              <strong>Cara memakai Chrome yang sudah terbuka:</strong>
+              <span>1. Klik <em>Buka Chrome (Mode Debug)</em> di atas (profil terpisah, tidak mengganggu Chrome utama), atau</span>
+              <span>2. Di Chrome versi baru, buka <code>chrome://inspect/#remote-debugging</code> lalu aktifkan debugging, atau jalankan Chrome dengan flag <code>--remote-debugging-port={port}</code>.</span>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  </section>;
+}

@@ -1,3 +1,4 @@
+mod chrome_cdp;
 mod ftp_client;
 mod remote_files;
 mod s3_client;
@@ -1138,6 +1139,27 @@ pub fn gateway_router_with_store(
             post(ssh_terminal_connect).options(api_preflight),
         )
         .route("/api/ssh/terminal", get(ssh_terminal_upgrade))
+        .route(
+            "/api/chrome/targets",
+            post(chrome_targets_handler).options(api_preflight),
+        )
+        .route(
+            "/api/chrome/tab/new",
+            post(chrome_new_tab_handler).options(api_preflight),
+        )
+        .route(
+            "/api/chrome/tab/close",
+            post(chrome_close_tab_handler).options(api_preflight),
+        )
+        .route(
+            "/api/chrome/tab/activate",
+            post(chrome_activate_tab_handler).options(api_preflight),
+        )
+        .route(
+            "/api/chrome/launch",
+            post(chrome_launch_handler).options(api_preflight),
+        )
+        .route("/api/chrome/ws", get(chrome_ws_upgrade))
         .route(
             "/api/files/connect",
             post(files_connect).options(api_preflight),
@@ -3860,6 +3882,144 @@ async fn ssh_terminal_upgrade(
         .on_upgrade(move |socket| async move {
             let _permit = pending.permit;
             ssh_terminal::relay_ssh_terminal(socket, pending.channel, pending.handle).await;
+        })
+}
+
+async fn chrome_targets_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<chrome_cdp::ChromeEndpointRequest>,
+) -> Response {
+    let Some(origin) = validated_origin(&state, &headers).map(str::to_string) else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    let Some(host) = normalize_host(&req.host).map(str::to_string) else {
+        return with_cors(
+            (StatusCode::BAD_REQUEST, "Host Chrome CDP tidak valid.").into_response(),
+            &origin,
+        );
+    };
+    match chrome_cdp::fetch_targets(&host, req.port).await {
+        Ok(data) => with_cors(Json(data).into_response(), &origin),
+        Err(error) => with_cors(
+            (StatusCode::BAD_GATEWAY, error.to_string()).into_response(),
+            &origin,
+        ),
+    }
+}
+
+async fn chrome_new_tab_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<chrome_cdp::ChromeNewTabRequest>,
+) -> Response {
+    let Some(origin) = validated_origin(&state, &headers).map(str::to_string) else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    let Some(host) = normalize_host(&req.host).map(str::to_string) else {
+        return with_cors(
+            (StatusCode::BAD_REQUEST, "Host Chrome CDP tidak valid.").into_response(),
+            &origin,
+        );
+    };
+    match chrome_cdp::open_new_tab(&host, req.port, &req.url).await {
+        Ok(target) => with_cors(Json(target).into_response(), &origin),
+        Err(error) => with_cors(
+            (StatusCode::BAD_GATEWAY, error.to_string()).into_response(),
+            &origin,
+        ),
+    }
+}
+
+async fn chrome_close_tab_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<chrome_cdp::ChromeTargetActionRequest>,
+) -> Response {
+    let Some(origin) = validated_origin(&state, &headers).map(str::to_string) else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    let Some(host) = normalize_host(&req.host).map(str::to_string) else {
+        return with_cors(
+            (StatusCode::BAD_REQUEST, "Host Chrome CDP tidak valid.").into_response(),
+            &origin,
+        );
+    };
+    match chrome_cdp::close_tab(&host, req.port, &req.target_id).await {
+        Ok(()) => with_cors(Json(serde_json::json!({ "ok": true })).into_response(), &origin),
+        Err(error) => with_cors(
+            (StatusCode::BAD_GATEWAY, error.to_string()).into_response(),
+            &origin,
+        ),
+    }
+}
+
+async fn chrome_activate_tab_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<chrome_cdp::ChromeTargetActionRequest>,
+) -> Response {
+    let Some(origin) = validated_origin(&state, &headers).map(str::to_string) else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    let Some(host) = normalize_host(&req.host).map(str::to_string) else {
+        return with_cors(
+            (StatusCode::BAD_REQUEST, "Host Chrome CDP tidak valid.").into_response(),
+            &origin,
+        );
+    };
+    match chrome_cdp::activate_tab(&host, req.port, &req.target_id).await {
+        Ok(()) => with_cors(Json(serde_json::json!({ "ok": true })).into_response(), &origin),
+        Err(error) => with_cors(
+            (StatusCode::BAD_GATEWAY, error.to_string()).into_response(),
+            &origin,
+        ),
+    }
+}
+
+async fn chrome_launch_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<chrome_cdp::ChromeLaunchRequest>,
+) -> Response {
+    let Some(origin) = validated_origin(&state, &headers).map(str::to_string) else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    match chrome_cdp::launch_local_chrome(req.port, &req.url, default_data_dir()).await {
+        Ok(result) => with_cors(Json(result).into_response(), &origin),
+        Err(error) => with_cors(
+            (StatusCode::BAD_GATEWAY, error.to_string()).into_response(),
+            &origin,
+        ),
+    }
+}
+
+async fn chrome_ws_upgrade(
+    State(state): State<AppState>,
+    Query(query): Query<chrome_cdp::ChromeWsQuery>,
+    headers: HeaderMap,
+    ws: WebSocketUpgrade,
+) -> Response {
+    if validated_origin(&state, &headers).is_none() {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let Some(host) = normalize_host(&query.host).map(str::to_string) else {
+        return (StatusCode::BAD_REQUEST, "Host Chrome CDP tidak valid.").into_response();
+    };
+    if query.port == 0 {
+        return (StatusCode::BAD_REQUEST, "Port Chrome CDP tidak valid.").into_response();
+    }
+    let target_id = match chrome_cdp::validate_target_id(&query.target_id) {
+        Ok(id) => id,
+        Err(error) => return (StatusCode::BAD_REQUEST, error.to_string()).into_response(),
+    };
+    let Ok(permit) = Arc::clone(&state.sessions).try_acquire_owned() else {
+        return (StatusCode::TOO_MANY_REQUESTS, "Terlalu banyak sesi aktif.").into_response();
+    };
+    ws.max_message_size(32 * 1024 * 1024)
+        .on_upgrade(move |socket| async move {
+            let _permit = permit;
+            chrome_cdp::relay_cdp_websocket(socket, host, query.port, target_id).await;
         })
 }
 

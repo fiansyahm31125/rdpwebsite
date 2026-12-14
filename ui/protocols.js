@@ -1,6 +1,7 @@
 export const PROTOCOLS = [
   { value: 'rdp', label: 'RDP', title: 'RDP (Windows)' },
   { value: 'vnc', label: 'VNC', title: 'VNC / VNC+SSH' },
+  { value: 'chrome', label: 'Chrome', title: 'Remote Chrome (CDP Background)' },
   { value: 'ssh', label: 'SSH', title: 'SSH Terminal' },
   { value: 'sftp', label: 'SFTP', title: 'SFTP (SSH File)' },
   { value: 'ftp', label: 'FTP', title: 'FTP / FTPS' },
@@ -24,6 +25,8 @@ export function defaultPortForProtocol(proto, ftpSecurity = 'plain') {
   switch (String(proto || '').toLowerCase()) {
     case 'vnc':
       return '5900';
+    case 'chrome':
+      return '9222';
     case 'ssh':
     case 'sftp':
       return '22';
@@ -42,6 +45,7 @@ export function protocolBadge(profile) {
     if (sec === 'explicit' || sec === 'implicit') return 'FTPS';
   }
   if (proto === 'webdav') return 'WebDAV';
+  if (proto === 'chrome') return 'CHROME';
   return proto.toUpperCase();
 }
 
