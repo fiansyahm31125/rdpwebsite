@@ -105,6 +105,20 @@ pub struct ChromeTargetInfo {
     pub favicon_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub web_socket_debugger_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_state: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ChromeWindowInfo {
+    pub window_id: i64,
+    pub tab_count: usize,
+    pub title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window_state: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -115,6 +129,7 @@ pub struct ChromeTargetsResponse {
     pub browser: String,
     pub protocol_version: String,
     pub mode: String,
+    pub windows: Vec<ChromeWindowInfo>,
     pub targets: Vec<ChromeTargetInfo>,
 }
 
@@ -510,7 +525,81 @@ fn build_cdp_http_client() -> Result<reqwest::Client> {
         .context("Gagal membuat HTTP client untuk Chrome CDP.")
 }
 
-async fn fetch_targets_via_http(host: &str, port: u16) -> Result<ChromeTargetsResponse> {
+fn summarize_windows(targets: &[ChromeTargetInfo]) -> Vec<ChromeWindowInfo> {
+    let mut order: Vec<i64> = Vec::new();
+    let mut grouped: HashMap<i64, (usize, String, Option<String>)> = HashMap::new();
+    for target in targets {
+        let Some(wid) = target.window_id else {
+            continue;
+        };
+        let entry = grouped.entry(wid).or_insert_with(|| {
+            order.push(wid);
+            (0, String::new(), target.window_state.clone())
+        });
+        entry.0 += 1;
+        if entry.1.is_empty() {
+            let candidate = target.title.trim();
+            if !candidate.is_empty() {
+                entry.1 = candidate.to_string();
+            } else if !target.url.trim().is_empty() {
+                entry.1 = target.url.trim().to_string();
+            }
+        }
+        if entry.2.is_none() && target.window_state.is_some() {
+            entry.2 = target.window_state.clone();
+        }
+    }
+    order
+        .into_iter()
+        .filter_map(|wid| {
+            let (tab_count, title, window_state) = grouped.remove(&wid)?;
+            Some(ChromeWindowInfo {
+                window_id: wid,
+                tab_count,
+                title,
+                window_state,
+            })
+        })
+        .collect()
+}
+
+async fn enrich_targets_with_windows(
+    conn: &BrowserWsConn,
+    targets: &mut [ChromeTargetInfo],
+) -> Vec<ChromeWindowInfo> {
+    if targets.is_empty() {
+        return Vec::new();
+    }
+    let lookups = targets.iter().map(|target| {
+        let id = target.id.clone();
+        async move {
+            conn.call(
+                "Browser.getWindowForTarget",
+                serde_json::json!({ "targetId": id }),
+            )
+            .await
+            .ok()
+        }
+    });
+    let results = futures_util::future::join_all(lookups).await;
+    for (target, res) in targets.iter_mut().zip(results) {
+        if let Some(val) = res {
+            target.window_id = val.get("windowId").and_then(|v| v.as_i64());
+            target.window_state = val
+                .get("bounds")
+                .and_then(|b| b.get("windowState"))
+                .and_then(|s| s.as_str())
+                .map(str::to_string);
+        }
+    }
+    summarize_windows(targets)
+}
+
+async fn fetch_targets_via_http(
+    pool: &ChromeBrowserPool,
+    host: &str,
+    port: u16,
+) -> Result<ChromeTargetsResponse> {
     let client = build_cdp_http_client()?;
     let base = build_http_base(host, port);
     let host_header = cdp_host_header(port);
@@ -572,10 +661,22 @@ async fn fetch_targets_via_http(host: &str, port: u16) -> Result<ChromeTargetsRe
     let raw_targets: Vec<ChromeTargetInfo> = serde_json::from_slice(&list_bytes)
         .context("Daftar tab Chrome CDP bukan JSON valid.")?;
 
-    let targets = raw_targets
+    let mut targets: Vec<ChromeTargetInfo> = raw_targets
         .into_iter()
         .filter(|t| t.target_type == "page")
         .collect();
+
+    let mut windows = Vec::new();
+    if is_loopback_host(host)
+        && let Some(ws_url) = version_json
+            .get("webSocketDebuggerUrl")
+            .and_then(|v| v.as_str())
+        && let Ok(parsed) = url::Url::parse(ws_url)
+        && parsed.path().starts_with("/devtools/browser/")
+        && let Ok(conn) = pool.get_or_connect(port, parsed.path()).await
+    {
+        windows = enrich_targets_with_windows(&conn, &mut targets).await;
+    }
 
     Ok(ChromeTargetsResponse {
         host: host.to_string(),
@@ -583,6 +684,7 @@ async fn fetch_targets_via_http(host: &str, port: u16) -> Result<ChromeTargetsRe
         browser,
         protocol_version,
         mode: "http".to_string(),
+        windows,
         targets,
     })
 }
@@ -652,9 +754,13 @@ async fn fetch_targets_via_browser_ws(
                 target_type: target_type.to_string(),
                 favicon_url: None,
                 web_socket_debugger_url: None,
+                window_id: None,
+                window_state: None,
             });
         }
     }
+
+    let windows = enrich_targets_with_windows(&conn, &mut targets).await;
 
     Ok(ChromeTargetsResponse {
         host: "127.0.0.1".to_string(),
@@ -662,6 +768,7 @@ async fn fetch_targets_via_browser_ws(
         browser,
         protocol_version,
         mode: "main-profile".to_string(),
+        windows,
         targets,
     })
 }
@@ -673,7 +780,7 @@ pub async fn fetch_targets(
     browser_kind: &str,
 ) -> Result<ChromeTargetsResponse> {
     ensure!(port > 0, "Port Chrome CDP tidak valid.");
-    match fetch_targets_via_http(host, port).await {
+    match fetch_targets_via_http(pool, host, port).await {
         Ok(resp) => Ok(resp),
         Err(http_err) => {
             if is_loopback_host(host) {
@@ -743,6 +850,8 @@ pub async fn open_new_tab(
                         target_type: "page".to_string(),
                         favicon_url: None,
                         web_socket_debugger_url: None,
+                        window_id: None,
+                        window_state: None,
                     });
                 }
             }
@@ -1234,8 +1343,9 @@ pub async fn relay_cdp_websocket(
 #[cfg(test)]
 mod tests {
     use super::{
-        browser_display_name, is_loopback_host, matches_browser_label, normalize_browser_kind,
-        normalize_cdp_url, parse_devtools_active_port, validate_target_id,
+        ChromeTargetInfo, browser_display_name, is_loopback_host, matches_browser_label,
+        normalize_browser_kind, normalize_cdp_url, parse_devtools_active_port, summarize_windows,
+        validate_target_id,
     };
 
     #[test]
@@ -1284,5 +1394,49 @@ mod tests {
         assert!(matches_browser_label("Brave", "brave"));
         assert!(!matches_browser_label("Chrome", "brave"));
         assert!(matches_browser_label("Brave", "auto"));
+    }
+
+    #[test]
+    fn groups_targets_into_windows_preserving_order() {
+        let targets = vec![
+            ChromeTargetInfo {
+                id: "t1".into(),
+                title: "Shopee".into(),
+                url: "https://seller.shopee.co.id/".into(),
+                target_type: "page".into(),
+                favicon_url: None,
+                web_socket_debugger_url: None,
+                window_id: Some(101),
+                window_state: Some("normal".into()),
+            },
+            ChromeTargetInfo {
+                id: "t2".into(),
+                title: "WhatsApp".into(),
+                url: "https://web.whatsapp.com/".into(),
+                target_type: "page".into(),
+                favicon_url: None,
+                web_socket_debugger_url: None,
+                window_id: Some(202),
+                window_state: Some("maximized".into()),
+            },
+            ChromeTargetInfo {
+                id: "t3".into(),
+                title: "Repliz".into(),
+                url: "https://repliz.com/".into(),
+                target_type: "page".into(),
+                favicon_url: None,
+                web_socket_debugger_url: None,
+                window_id: Some(101),
+                window_state: Some("normal".into()),
+            },
+        ];
+        let windows = summarize_windows(&targets);
+        assert_eq!(windows.len(), 2);
+        assert_eq!(windows[0].window_id, 101);
+        assert_eq!(windows[0].tab_count, 2);
+        assert_eq!(windows[0].title, "Shopee");
+        assert_eq!(windows[1].window_id, 202);
+        assert_eq!(windows[1].tab_count, 1);
+        assert_eq!(windows[1].title, "WhatsApp");
     }
 }

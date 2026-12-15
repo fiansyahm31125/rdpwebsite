@@ -143,6 +143,10 @@ export function ChromeCdpSession({
   const browserBadge = selectedBrowser === 'brave' ? 'BRAVE' : selectedBrowser === 'chrome' ? 'CHROME' : 'BROWSER';
   const inspectUrl = selectedBrowser === 'brave' ? 'brave://inspect/#remote-debugging' : 'chrome://inspect/#remote-debugging';
   const [connectionMode, setConnectionMode] = useState('');
+  const [windows, setWindows] = useState([]);
+  const [selectedWindowId, setSelectedWindowId] = useState('');
+  const selectedWindowIdRef = useRef('');
+  selectedWindowIdRef.current = selectedWindowId;
   const [targets, setTargets] = useState([]);
   const [activeTargetId, setActiveTargetId] = useState('');
   const [addressInput, setAddressInput] = useState('');
@@ -220,17 +224,38 @@ export function ChromeCdpSession({
       }
       const data = await resp.json();
       const list = Array.isArray(data.targets) ? data.targets : [];
+      const winList = Array.isArray(data.windows) ? data.windows : [];
       setBrowserName(data.browser || browserLabel);
       setConnectionMode(data.mode || '');
       setTargets(list);
+      setWindows(winList);
+
+      let nextWinId = selectedWindowIdRef.current;
+      if (winList.length === 0) {
+        nextWinId = 'all';
+      } else {
+        const preferredTarget = preferredTargetId ? list.find(item => item.id === preferredTargetId) : null;
+        if (preferredTarget?.windowId !== undefined && preferredTarget?.windowId !== null && nextWinId !== 'all') {
+          nextWinId = String(preferredTarget.windowId);
+        } else if (!nextWinId || (nextWinId !== 'all' && !winList.some(w => String(w.windowId) === nextWinId))) {
+          nextWinId = String(winList[0].windowId);
+        }
+      }
+      setSelectedWindowId(nextWinId);
+
+      const scopedList = nextWinId && nextWinId !== 'all' && winList.length > 0
+        ? list.filter(item => String(item.windowId) === nextWinId)
+        : list;
+      const effectiveList = scopedList.length > 0 ? scopedList : list;
+
       setActiveTargetId((current) => {
-        if (preferredTargetId && list.some(item => item.id === preferredTargetId)) {
+        if (preferredTargetId && effectiveList.some(item => item.id === preferredTargetId)) {
           return preferredTargetId;
         }
-        if (current && list.some(item => item.id === current)) {
+        if (current && effectiveList.some(item => item.id === current)) {
           return current;
         }
-        return list[0]?.id || '';
+        return effectiveList[0]?.id || '';
       });
       if (list.length === 0) {
         setStatus('Tidak ada tab');
@@ -650,6 +675,26 @@ export function ChromeCdpSession({
     }).catch(() => {});
   };
 
+  const handleSelectWindow = (nextWinId) => {
+    setSelectedWindowId(nextWinId);
+    const scoped = nextWinId && nextWinId !== 'all'
+      ? targets.filter(item => String(item.windowId) === nextWinId)
+      : targets;
+    if (scoped.length > 0 && !scoped.some(item => item.id === activeTargetId)) {
+      handleSelectTab(scoped[0].id);
+    }
+  };
+
+  const visibleTargets = selectedWindowId && selectedWindowId !== 'all' && windows.length > 0
+    ? targets.filter(item => String(item.windowId) === selectedWindowId)
+    : targets;
+
+  const formatWindowOption = (win, idx) => {
+    const rawTitle = String(win.title || '').trim();
+    const shortTitle = rawTitle.length > 26 ? `${rawTitle.slice(0, 26)}…` : rawTitle;
+    return `${browserLabel} #${idx + 1} (${win.tabCount} tab)${shortTitle ? ` · ${shortTitle}` : ''}`;
+  };
+
   const handleLaunchLocalChrome = async () => {
     setLaunching(true);
     setDetail('');
@@ -704,6 +749,24 @@ export function ChromeCdpSession({
         <span>{subtitleText}</span>
       </div>
       <div className="actions">
+        {windows.length > 0 && (
+          <select
+            className="session-select chrome-window-select"
+            aria-label={`Pilih jendela ${browserLabel}`}
+            title={`Pilih jendela ${browserLabel} yang ingin ditampilkan tab-nya`}
+            value={selectedWindowId || String(windows[0].windowId)}
+            onChange={event => handleSelectWindow(event.target.value)}
+          >
+            {windows.map((win, idx) => (
+              <option key={win.windowId} value={String(win.windowId)}>
+                {formatWindowOption(win, idx)}
+              </option>
+            ))}
+            {windows.length > 1 && (
+              <option value="all">Semua Jendela ({targets.length} tab)</option>
+            )}
+          </select>
+        )}
         <select className="session-select" aria-label="Mode tampilan Chrome" disabled={!live} value={scaleMode} onChange={event => setScaleMode(event.target.value)}>
           <option value="fit">Auto Fit</option>
           <option value="real">1:1 Asli</option>
@@ -727,7 +790,7 @@ export function ChromeCdpSession({
     {targets.length > 0 && (
       <div className="chrome-toolbar">
         <div className="chrome-tabstrip" role="tablist" aria-label="Tab Chrome terbuka">
-          {targets.map(item => {
+          {visibleTargets.map(item => {
             const isCurrent = item.id === activeTargetId;
             return <div key={item.id} className={'chrome-tab' + (isCurrent ? ' active' : '')} role="tab" aria-selected={isCurrent}>
               <button type="button" className="chrome-tab-btn" onClick={() => handleSelectTab(item.id)} title={`${item.title || 'Tab'}\n${item.url || ''}`}>

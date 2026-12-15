@@ -1030,6 +1030,9 @@ html[data-style="manga"] .header {
   background: var(--ui-surface);
   border-bottom: 1px solid var(--ui-border);
 }
+.chrome-window-select {
+  max-width: 260px;
+}
 .chrome-tabstrip {
   display: flex;
   align-items: center;
