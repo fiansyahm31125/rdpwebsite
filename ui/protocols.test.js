@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   PROTOCOLS,
   breadcrumbSegments,
+  browserKindOf,
   computeTransferMetrics,
   defaultPortForProtocol,
   destination,
@@ -42,7 +43,13 @@ test('protocol detection, defaults, badges, and destinations work across all 8 p
   assert.equal(defaultPortForProtocol('ftp', 'implicit'), '990');
 
   assert.equal(protocolBadge({ protocol: 'vnc', useSsh: true }), 'VNC+SSH');
-  assert.equal(protocolBadge({ protocol: 'chrome' }), 'CHROME');
+  assert.equal(protocolBadge({ protocol: 'chrome' }), 'BROWSER');
+  assert.equal(protocolBadge({ protocol: 'chrome', chromeBrowser: 'chrome' }), 'CHROME');
+  assert.equal(protocolBadge({ protocol: 'chrome', chromeBrowser: 'brave' }), 'BRAVE');
+  assert.equal(protocolBadge({ protocol: 'chrome', chromeBrowser: 'auto' }), 'BROWSER');
+  assert.equal(browserKindOf({ protocol: 'chrome' }), 'auto');
+  assert.equal(browserKindOf({ protocol: 'chrome', chromeBrowser: 'BRAVE' }), 'brave');
+  assert.equal(browserKindOf({ protocol: 'chrome', chromeBrowser: 'chrome' }), 'chrome');
   assert.equal(protocolBadge({ protocol: 'ftp', ftpSecurity: 'explicit' }), 'FTPS');
   assert.equal(protocolBadge({ protocol: 'webdav' }), 'WebDAV');
   assert.equal(protocolBadge({ protocol: 's3' }), 'S3');

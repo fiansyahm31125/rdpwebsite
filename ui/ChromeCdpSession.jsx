@@ -14,6 +14,7 @@ import {
   X,
 } from 'lucide-react';
 import { ZoomControl } from './ZoomControl';
+import { browserKindOf } from './protocols';
 import { DEFAULT_ZOOM, normalizeZoom } from './zoom';
 
 function gatewayUrl(path) {
@@ -135,7 +136,12 @@ export function ChromeCdpSession({
 
   const [status, setStatus] = useState('Menghubungkan');
   const [detail, setDetail] = useState('');
+  const [selectedBrowser, setSelectedBrowser] = useState(() => browserKindOf(session.profile));
   const [browserName, setBrowserName] = useState('');
+
+  const browserLabel = selectedBrowser === 'brave' ? 'Brave' : selectedBrowser === 'chrome' ? 'Chrome' : 'Browser';
+  const browserBadge = selectedBrowser === 'brave' ? 'BRAVE' : selectedBrowser === 'chrome' ? 'CHROME' : 'BROWSER';
+  const inspectUrl = selectedBrowser === 'brave' ? 'brave://inspect/#remote-debugging' : 'chrome://inspect/#remote-debugging';
   const [connectionMode, setConnectionMode] = useState('');
   const [targets, setTargets] = useState([]);
   const [activeTargetId, setActiveTargetId] = useState('');
@@ -199,7 +205,7 @@ export function ChromeCdpSession({
       const resp = await fetch(gatewayUrl('/api/chrome/targets'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ host, port }),
+        body: JSON.stringify({ host, port, browser: selectedBrowser }),
       });
       if (!resp.ok) {
         const msg = (await resp.text()).trim() || `Chrome CDP tidak terjangkau di ${host}:${port}.`;
@@ -214,7 +220,7 @@ export function ChromeCdpSession({
       }
       const data = await resp.json();
       const list = Array.isArray(data.targets) ? data.targets : [];
-      setBrowserName(data.browser || 'Chrome');
+      setBrowserName(data.browser || browserLabel);
       setConnectionMode(data.mode || '');
       setTargets(list);
       setActiveTargetId((current) => {
@@ -242,7 +248,7 @@ export function ChromeCdpSession({
     } finally {
       if (!silent) setRefreshingTabs(false);
     }
-  }, [host, port, session.id, update]);
+  }, [browserLabel, host, port, selectedBrowser, session.id, update]);
 
   useEffect(() => {
     loadTargets();
@@ -310,6 +316,7 @@ export function ChromeCdpSession({
     wsUrl.searchParams.set('host', host);
     wsUrl.searchParams.set('port', String(port));
     wsUrl.searchParams.set('targetId', activeTargetId);
+    wsUrl.searchParams.set('browser', selectedBrowser);
 
     const ws = new WebSocket(wsUrl.href);
     wsRef.current = ws;
@@ -609,7 +616,7 @@ export function ChromeCdpSession({
       const resp = await fetch(gatewayUrl('/api/chrome/tab/new'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ host, port, url: 'https://www.google.com' }),
+        body: JSON.stringify({ host, port, browser: selectedBrowser, url: 'https://www.google.com' }),
       });
       if (!resp.ok) throw new Error((await resp.text()).trim() || 'Gagal membuka tab baru.');
       const created = await resp.json();
@@ -625,7 +632,7 @@ export function ChromeCdpSession({
       const resp = await fetch(gatewayUrl('/api/chrome/tab/close'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ host, port, targetId }),
+        body: JSON.stringify({ host, port, browser: selectedBrowser, targetId }),
       });
       if (!resp.ok) throw new Error((await resp.text()).trim() || 'Gagal menutup tab.');
       await loadTargets();
@@ -639,7 +646,7 @@ export function ChromeCdpSession({
     fetch(gatewayUrl('/api/chrome/tab/activate'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ host, port, targetId }),
+      body: JSON.stringify({ host, port, browser: selectedBrowser, targetId }),
     }).catch(() => {});
   };
 
@@ -650,7 +657,7 @@ export function ChromeCdpSession({
       const resp = await fetch(gatewayUrl('/api/chrome/launch'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ port, url: 'chrome://inspect/#remote-debugging' }),
+        body: JSON.stringify({ port, browser: selectedBrowser, url: inspectUrl }),
       });
       if (!resp.ok) {
         throw new Error((await resp.text()).trim() || 'Gagal membuka Chrome profil utama.');
@@ -693,7 +700,7 @@ export function ChromeCdpSession({
   return <section className="session" hidden={!visible}>
     <div className="session-bar">
       <div className="session-meta" title={subtitleText}>
-        <strong>{session.profile.name} <span className="proto-badge chrome">CHROME</span></strong>
+        <strong>{session.profile.name} <span className="proto-badge chrome">{browserBadge}</span></strong>
         <span>{subtitleText}</span>
       </div>
       <div className="actions">
@@ -794,11 +801,20 @@ export function ChromeCdpSession({
         <div className="session-message overlay chrome-overlay">
           <Globe size={30}/>
           <h2>{status}</h2>
-          <p>{detail || `Menghubungkan ke Chrome CDP di ${host}:${port}…`}</p>
+          <p>{detail || `Menghubungkan ke ${browserLabel} CDP di ${host}:${port}…`}</p>
           <div className="chrome-overlay-actions">
+            <select
+              aria-label="Pilih browser"
+              value={selectedBrowser}
+              onChange={(e) => setSelectedBrowser(e.target.value)}
+            >
+              <option value="chrome">Google Chrome</option>
+              <option value="brave">Brave Browser</option>
+              <option value="auto">Otomatis (Chrome / Brave)</option>
+            </select>
             {localTarget && (
               <button type="button" className="primary" onClick={handleLaunchLocalChrome} disabled={launching}>
-                <Play size={15}/> {launching ? 'Membuka Chrome…' : 'Buka Chrome Profil Utama'}
+                <Play size={15}/> {launching ? `Membuka ${browserLabel}…` : `Buka ${browserLabel} Profil Utama`}
               </button>
             )}
             <button type="button" onClick={() => loadTargets()} disabled={refreshingTabs}>
@@ -807,9 +823,9 @@ export function ChromeCdpSession({
           </div>
           {localTarget && (
             <div className="chrome-help-box">
-              <strong>Cara menghubungkan ke Chrome profil utama Anda:</strong>
-              <span>1. Di Chrome utama yang sedang terbuka, buka <code>chrome://inspect/#remote-debugging</code> lalu centang <em>Allow remote debugging for this browser</em>.</span>
-              <span>2. Klik <em>Coba Hubungkan Ulang</em> (jika muncul popup izin di Chrome, klik <em>Allow</em> sekali saja — ShellCrab otomatis membaca <code>DevToolsActivePort</code> profil utama).</span>
+              <strong>Cara menghubungkan ke {browserLabel} profil utama Anda:</strong>
+              <span>1. Di {browserLabel} utama yang sedang terbuka, buka <code>{inspectUrl}</code> lalu centang <em>Allow remote debugging for this browser</em>.</span>
+              <span>2. Klik <em>Coba Hubungkan Ulang</em> (jika muncul popup izin di {browserLabel}, klik <em>Allow</em> sekali saja — ShellCrab otomatis membaca <code>DevToolsActivePort</code> profil utama).</span>
             </div>
           )}
         </div>

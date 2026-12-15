@@ -39,6 +39,8 @@ pub struct ChromeEndpointRequest {
     pub host: String,
     #[serde(default = "default_cdp_port")]
     pub port: u16,
+    #[serde(default)]
+    pub browser: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -50,6 +52,8 @@ pub struct ChromeNewTabRequest {
     pub port: u16,
     #[serde(default)]
     pub url: String,
+    #[serde(default)]
+    pub browser: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -60,6 +64,8 @@ pub struct ChromeTargetActionRequest {
     #[serde(default = "default_cdp_port")]
     pub port: u16,
     pub target_id: String,
+    #[serde(default)]
+    pub browser: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -69,6 +75,8 @@ pub struct ChromeLaunchRequest {
     pub port: u16,
     #[serde(default)]
     pub url: String,
+    #[serde(default)]
+    pub browser: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -79,6 +87,8 @@ pub struct ChromeWsQuery {
     #[serde(default = "default_cdp_port")]
     pub port: u16,
     pub target_id: String,
+    #[serde(default)]
+    pub browser: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -422,9 +432,39 @@ fn default_browser_user_data_dirs() -> Vec<(&'static str, PathBuf)> {
     out
 }
 
-pub fn discover_devtools_active_port(requested_port: u16) -> Option<DevToolsActivePortInfo> {
+pub fn normalize_browser_kind(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "chrome" | "google-chrome" => "chrome",
+        "brave" | "brave-browser" => "brave",
+        _ => "auto",
+    }
+}
+
+pub fn browser_display_name(kind: &str) -> &'static str {
+    match normalize_browser_kind(kind) {
+        "chrome" => "Chrome",
+        "brave" => "Brave",
+        _ => "Browser",
+    }
+}
+
+fn matches_browser_label(label: &str, browser_kind: &str) -> bool {
+    match normalize_browser_kind(browser_kind) {
+        "chrome" => label.eq_ignore_ascii_case("Chrome"),
+        "brave" => label.eq_ignore_ascii_case("Brave"),
+        _ => true,
+    }
+}
+
+pub fn discover_devtools_active_port(
+    requested_port: u16,
+    browser_kind: &str,
+) -> Option<DevToolsActivePortInfo> {
     let mut fallback = None;
     for (label, dir) in default_browser_user_data_dirs() {
+        if !matches_browser_label(label, browser_kind) {
+            continue;
+        }
         let file = dir.join("DevToolsActivePort");
         let Ok(raw) = std::fs::read_to_string(&file) else {
             continue;
@@ -630,13 +670,14 @@ pub async fn fetch_targets(
     pool: &ChromeBrowserPool,
     host: &str,
     port: u16,
+    browser_kind: &str,
 ) -> Result<ChromeTargetsResponse> {
     ensure!(port > 0, "Port Chrome CDP tidak valid.");
     match fetch_targets_via_http(host, port).await {
         Ok(resp) => Ok(resp),
         Err(http_err) => {
             if is_loopback_host(host) {
-                if let Some(active) = discover_devtools_active_port(port) {
+                if let Some(active) = discover_devtools_active_port(port, browser_kind) {
                     return fetch_targets_via_browser_ws(pool, &active).await;
                 }
             }
@@ -650,6 +691,7 @@ pub async fn open_new_tab(
     host: &str,
     port: u16,
     raw_url: &str,
+    browser_kind: &str,
 ) -> Result<ChromeTargetInfo> {
     ensure!(port > 0, "Port Chrome CDP tidak valid.");
     let target_url = normalize_cdp_url(raw_url);
@@ -685,7 +727,7 @@ pub async fn open_new_tab(
         Ok(tab) => Ok(tab),
         Err(http_err) => {
             if is_loopback_host(host) {
-                if let Some(active) = discover_devtools_active_port(port) {
+                if let Some(active) = discover_devtools_active_port(port, browser_kind) {
                     let conn = pool.get_or_connect(active.port, &active.ws_path).await?;
                     let res = conn
                         .call("Target.createTarget", serde_json::json!({ "url": target_url }))
@@ -714,6 +756,7 @@ pub async fn close_tab(
     host: &str,
     port: u16,
     target_id: &str,
+    browser_kind: &str,
 ) -> Result<()> {
     ensure!(port > 0, "Port Chrome CDP tidak valid.");
     let id = validate_target_id(target_id)?;
@@ -734,7 +777,7 @@ pub async fn close_tab(
     }
 
     if is_loopback_host(host) {
-        if let Some(active) = discover_devtools_active_port(port) {
+        if let Some(active) = discover_devtools_active_port(port, browser_kind) {
             let conn = pool.get_or_connect(active.port, &active.ws_path).await?;
             conn.call("Target.closeTarget", serde_json::json!({ "targetId": id }))
                 .await?;
@@ -749,6 +792,7 @@ pub async fn activate_tab(
     host: &str,
     port: u16,
     target_id: &str,
+    browser_kind: &str,
 ) -> Result<()> {
     ensure!(port > 0, "Port Chrome CDP tidak valid.");
     let id = validate_target_id(target_id)?;
@@ -769,7 +813,7 @@ pub async fn activate_tab(
     }
 
     if is_loopback_host(host) {
-        if let Some(active) = discover_devtools_active_port(port) {
+        if let Some(active) = discover_devtools_active_port(port, browser_kind) {
             let conn = pool.get_or_connect(active.port, &active.ws_path).await?;
             conn.call(
                 "Target.activateTarget",
@@ -783,17 +827,24 @@ pub async fn activate_tab(
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-fn find_chrome_executable() -> Option<PathBuf> {
+fn find_browser_executable(browser_kind: &str) -> Option<PathBuf> {
+    let kind = normalize_browser_kind(browser_kind);
     #[cfg(target_os = "windows")]
     {
         let mut candidates: Vec<PathBuf> = Vec::new();
         for env_key in ["PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"] {
             if let Some(root) = std::env::var_os(env_key) {
                 let base = PathBuf::from(root);
-                candidates.push(base.join(r"Google\Chrome\Application\chrome.exe"));
-                candidates.push(base.join(r"BraveSoftware\Brave-Browser\Application\brave.exe"));
-                candidates.push(base.join(r"Microsoft\Edge\Application\msedge.exe"));
-                candidates.push(base.join(r"Chromium\Application\chrome.exe"));
+                if kind == "chrome" {
+                    candidates.push(base.join(r"Google\Chrome\Application\chrome.exe"));
+                } else if kind == "brave" {
+                    candidates.push(base.join(r"BraveSoftware\Brave-Browser\Application\brave.exe"));
+                } else {
+                    candidates.push(base.join(r"Google\Chrome\Application\chrome.exe"));
+                    candidates.push(base.join(r"BraveSoftware\Brave-Browser\Application\brave.exe"));
+                    candidates.push(base.join(r"Microsoft\Edge\Application\msedge.exe"));
+                    candidates.push(base.join(r"Chromium\Application\chrome.exe"));
+                }
             }
         }
         return candidates.into_iter().find(|path| path.is_file());
@@ -801,12 +852,16 @@ fn find_chrome_executable() -> Option<PathBuf> {
 
     #[cfg(target_os = "macos")]
     {
-        let candidates = [
-            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-            "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
-            "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
-            "/Applications/Chromium.app/Contents/MacOS/Chromium",
-        ];
+        let candidates: Vec<&str> = match kind {
+            "chrome" => vec!["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"],
+            "brave" => vec!["/Applications/Brave Browser.app/Contents/MacOS/Brave Browser"],
+            _ => vec![
+                "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+                "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+                "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+                "/Applications/Chromium.app/Contents/MacOS/Chromium",
+            ],
+        };
         return candidates
             .into_iter()
             .map(PathBuf::from)
@@ -815,30 +870,43 @@ fn find_chrome_executable() -> Option<PathBuf> {
 
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        let candidates = [
-            "/usr/bin/google-chrome",
-            "/usr/bin/google-chrome-stable",
-            "/usr/bin/brave-browser",
-            "/usr/bin/chromium",
-            "/usr/bin/chromium-browser",
-            "/snap/bin/chromium",
-            "/usr/bin/microsoft-edge",
-        ];
-        for path in candidates {
+        let (abs_candidates, path_names): (Vec<&str>, Vec<&str>) = match kind {
+            "chrome" => (
+                vec!["/usr/bin/google-chrome", "/usr/bin/google-chrome-stable"],
+                vec!["google-chrome", "google-chrome-stable"],
+            ),
+            "brave" => (
+                vec!["/usr/bin/brave-browser", "/usr/bin/brave"],
+                vec!["brave-browser", "brave"],
+            ),
+            _ => (
+                vec![
+                    "/usr/bin/google-chrome",
+                    "/usr/bin/google-chrome-stable",
+                    "/usr/bin/brave-browser",
+                    "/usr/bin/chromium",
+                    "/usr/bin/chromium-browser",
+                    "/snap/bin/chromium",
+                    "/usr/bin/microsoft-edge",
+                ],
+                vec![
+                    "google-chrome",
+                    "google-chrome-stable",
+                    "brave-browser",
+                    "chromium",
+                    "chromium-browser",
+                    "microsoft-edge",
+                ],
+            ),
+        };
+        for path in abs_candidates {
             let p = PathBuf::from(path);
             if p.is_file() {
                 return Some(p);
             }
         }
         if let Some(path_env) = std::env::var_os("PATH") {
-            for name in [
-                "google-chrome",
-                "google-chrome-stable",
-                "brave-browser",
-                "chromium",
-                "chromium-browser",
-                "microsoft-edge",
-            ] {
+            for name in path_names {
                 for dir in std::env::split_paths(&path_env) {
                     let candidate = dir.join(name);
                     if candidate.is_file() {
@@ -855,43 +923,54 @@ pub async fn launch_local_chrome(
     pool: &ChromeBrowserPool,
     port: u16,
     raw_url: &str,
+    browser_kind: &str,
 ) -> Result<ChromeLaunchResponse> {
-    ensure!(port > 0, "Port Chrome CDP tidak valid.");
+    let kind = normalize_browser_kind(browser_kind);
+    let label = browser_display_name(kind);
+    ensure!(port > 0, "Port Browser CDP tidak valid.");
 
     #[cfg(any(target_os = "android", target_os = "ios"))]
     {
-        let _ = (pool, raw_url);
-        bail!("Meluncurkan Chrome lokal hanya didukung di perangkat desktop (Windows, Linux, macOS).");
+        let _ = (pool, raw_url, kind, label);
+        bail!("Meluncurkan browser lokal hanya didukung di perangkat desktop (Windows, Linux, macOS).");
     }
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
-        if fetch_targets(pool, "127.0.0.1", port).await.is_ok() {
+        if fetch_targets(pool, "127.0.0.1", port, kind).await.is_ok() {
             return Ok(ChromeLaunchResponse {
                 launched: false,
                 already_running: true,
                 needs_remote_debug_toggle: false,
                 executable: String::new(),
                 port,
-                message: format!("Chrome profil utama sudah aktif di port {port}."),
+                message: format!("{label} profil utama sudah aktif di port {port}."),
             });
         }
 
-        let executable = find_chrome_executable().ok_or_else(|| {
-            anyhow::anyhow!(
-                "Browser berbasis Chromium (Google Chrome, Brave, atau Edge) tidak ditemukan di komputer ini."
-            )
+        let executable = find_browser_executable(kind).ok_or_else(|| {
+            let msg = match kind {
+                "chrome" => "Google Chrome tidak ditemukan di komputer ini.",
+                "brave" => "Brave Browser tidak ditemukan di komputer ini.",
+                _ => "Browser berbasis Chromium (Google Chrome, Brave, atau Edge) tidak ditemukan di komputer ini.",
+            };
+            anyhow::anyhow!(msg)
         })?;
 
+        let inspect_url = if kind == "brave" {
+            "brave://inspect/#remote-debugging"
+        } else {
+            "chrome://inspect/#remote-debugging"
+        };
         let start_url = if raw_url.trim().is_empty() {
-            "chrome://inspect/#remote-debugging".to_string()
+            inspect_url.to_string()
         } else {
             normalize_cdp_url(raw_url)
         };
 
-        // Launch using the user's MAIN Chrome profile (no separate --user-data-dir).
-        // On Chrome < 136 / Brave, --remote-debugging-port works directly; on Chrome 136+,
-        // opening chrome://inspect/#remote-debugging lets the user toggle remote debugging in 1 click.
+        // Launch using the user's MAIN browser profile (no separate --user-data-dir).
+        // On Chrome < 136 / Brave, --remote-debugging-port works directly; on Chromium 136+,
+        // opening inspect/#remote-debugging lets the user toggle remote debugging in 1 click.
         let mut cmd = std::process::Command::new(&executable);
         cmd.arg(format!("--remote-debugging-port={port}"))
             .arg(&start_url)
@@ -912,14 +991,14 @@ pub async fn launch_local_chrome(
 
         for _ in 0..12 {
             sleep(Duration::from_millis(250)).await;
-            if fetch_targets(pool, "127.0.0.1", port).await.is_ok() {
+            if fetch_targets(pool, "127.0.0.1", port, kind).await.is_ok() {
                 return Ok(ChromeLaunchResponse {
                     launched: true,
                     already_running: false,
                     needs_remote_debug_toggle: false,
                     executable: executable.to_string_lossy().into_owned(),
                     port,
-                    message: format!("Chrome profil utama terhubung di port {port}."),
+                    message: format!("{label} profil utama terhubung di port {port}."),
                 });
             }
         }
@@ -930,7 +1009,9 @@ pub async fn launch_local_chrome(
             needs_remote_debug_toggle: true,
             executable: executable.to_string_lossy().into_owned(),
             port,
-            message: "Tab chrome://inspect/#remote-debugging sudah dibuka di Chrome utama Anda. Centang 'Allow remote debugging for this browser', lalu klik 'Coba Hubungkan Ulang'.".to_string(),
+            message: format!(
+                "Tab {inspect_url} sudah dibuka di {label} utama Anda. Centang 'Allow remote debugging for this browser', lalu klik 'Coba Hubungkan Ulang'."
+            ),
         })
     }
 }
@@ -941,6 +1022,7 @@ pub async fn relay_cdp_websocket(
     host: String,
     port: u16,
     target_id: String,
+    browser_kind: String,
 ) {
     let target_id = match validate_target_id(&target_id) {
         Ok(id) => id,
@@ -1038,7 +1120,7 @@ pub async fn relay_cdp_websocket(
         return;
     }
 
-    let Some(active) = discover_devtools_active_port(port) else {
+    let Some(active) = discover_devtools_active_port(port, &browser_kind) else {
         let mut ws = client_socket;
         let _ = ws
             .send(AxumMessage::Close(Some(CloseFrame {
@@ -1152,7 +1234,8 @@ pub async fn relay_cdp_websocket(
 #[cfg(test)]
 mod tests {
     use super::{
-        is_loopback_host, normalize_cdp_url, parse_devtools_active_port, validate_target_id,
+        browser_display_name, is_loopback_host, matches_browser_label, normalize_browser_kind,
+        normalize_cdp_url, parse_devtools_active_port, validate_target_id,
     };
 
     #[test]
@@ -1192,5 +1275,14 @@ mod tests {
         assert!(is_loopback_host("127.0.0.1"));
         assert!(is_loopback_host("localhost"));
         assert!(!is_loopback_host("192.168.1.5"));
+
+        assert_eq!(normalize_browser_kind("Brave"), "brave");
+        assert_eq!(normalize_browser_kind("google-chrome"), "chrome");
+        assert_eq!(normalize_browser_kind(""), "auto");
+        assert_eq!(browser_display_name("brave"), "Brave");
+        assert_eq!(browser_display_name("chrome"), "Chrome");
+        assert!(matches_browser_label("Brave", "brave"));
+        assert!(!matches_browser_label("Chrome", "brave"));
+        assert!(matches_browser_label("Brave", "auto"));
     }
 }

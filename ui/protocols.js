@@ -1,7 +1,7 @@
 export const PROTOCOLS = [
   { value: 'rdp', label: 'RDP', title: 'RDP (Windows)' },
   { value: 'vnc', label: 'VNC', title: 'VNC / VNC+SSH' },
-  { value: 'chrome', label: 'Chrome', title: 'Remote Chrome (CDP Background)' },
+  { value: 'chrome', label: 'Browser', title: 'Remote Browser (Chrome / Brave CDP)' },
   { value: 'ssh', label: 'SSH', title: 'SSH Terminal' },
   { value: 'sftp', label: 'SFTP', title: 'SFTP (SSH File)' },
   { value: 'ftp', label: 'FTP', title: 'FTP / FTPS' },
@@ -37,6 +37,12 @@ export function defaultPortForProtocol(proto, ftpSecurity = 'plain') {
   }
 }
 
+export function browserKindOf(profile) {
+  const kind = String(profile?.chromeBrowser || '').trim().toLowerCase();
+  if (kind === 'chrome' || kind === 'brave' || kind === 'auto') return kind;
+  return 'auto';
+}
+
 export function protocolBadge(profile) {
   const proto = protocolOf(profile);
   if (proto === 'vnc' && profile?.useSsh) return 'VNC+SSH';
@@ -45,7 +51,12 @@ export function protocolBadge(profile) {
     if (sec === 'explicit' || sec === 'implicit') return 'FTPS';
   }
   if (proto === 'webdav') return 'WebDAV';
-  if (proto === 'chrome') return 'CHROME';
+  if (proto === 'chrome') {
+    const kind = browserKindOf(profile);
+    if (kind === 'brave') return 'BRAVE';
+    if (kind === 'chrome') return 'CHROME';
+    return 'BROWSER';
+  }
   return proto.toUpperCase();
 }
 

@@ -41,6 +41,7 @@ const defaults = {
   name: '',
   host: '',
   port: '3389',
+  chromeBrowser: 'chrome',
   username: '',
   domain: '',
   fingerprint: '',
@@ -2217,7 +2218,7 @@ function ProfileForm({ profile, save, remove, close }) {
 
       <label>
         Nama koneksi
-        <input required placeholder={isChrome ? 'Chrome Lokal' : isS3 ? 'Bucket Backup S3' : isWebDav ? 'Nextcloud WebDAV' : isSshFamily ? 'VPS Production' : isFtp ? 'FTP Server' : isVnc ? 'Server VNC' : 'PC kantor'} autoFocus {...field('name')}/>
+        <input required placeholder={isChrome ? 'Browser Lokal' : isS3 ? 'Bucket Backup S3' : isWebDav ? 'Nextcloud WebDAV' : isSshFamily ? 'VPS Production' : isFtp ? 'FTP Server' : isVnc ? 'Server VNC' : 'PC kantor'} autoFocus {...field('name')}/>
       </label>
 
       {isWebDav && <>
@@ -2369,7 +2370,15 @@ function ProfileForm({ profile, save, remove, close }) {
 
       {isChrome && (
         <div className="ssh-box">
-          <small>Mengontrol tab Chrome di background lewat Chrome DevTools Protocol (CDP) tanpa mengganggu mouse &amp; keyboard PC. Gunakan host <code>127.0.0.1</code> dan port <code>9222</code> untuk Chrome di komputer ini.</small>
+          <label>
+            Jenis Browser
+            <select value={form.chromeBrowser || 'auto'} onChange={e => setForm(f => ({ ...f, chromeBrowser: e.target.value }))}>
+              <option value="chrome">Google Chrome</option>
+              <option value="brave">Brave Browser</option>
+              <option value="auto">Otomatis (Chrome / Brave)</option>
+            </select>
+          </label>
+          <small>Mengontrol tab Chrome atau Brave di background lewat CDP tanpa mengganggu mouse &amp; keyboard PC. Gunakan host <code>127.0.0.1</code> dan port <code>9222</code> untuk browser di komputer ini.</small>
         </div>
       )}
 
@@ -2969,7 +2978,7 @@ function App() {
         </div>;
       })}</div>
       {filtered.length === 0 && <p className="side-empty">{profiles.length ? 'Koneksi tidak ditemukan.' : 'Belum ada koneksi tersimpan.'}</p>}
-      <div className="side-foot"><Cable size={15}/> RDP · VNC · Chrome · SSH · File</div>
+      <div className="side-foot"><Cable size={15}/> RDP · VNC · Browser · SSH · File</div>
     </aside>
     <main className="workspace">
       <nav

@@ -4204,7 +4204,7 @@ async fn chrome_targets_handler(
             &origin,
         );
     };
-    match chrome_cdp::fetch_targets(&state.chrome_pool, &host, req.port).await {
+    match chrome_cdp::fetch_targets(&state.chrome_pool, &host, req.port, &req.browser).await {
         Ok(data) => with_cors(Json(data).into_response(), &origin),
         Err(error) => with_cors(
             (StatusCode::BAD_GATEWAY, error.to_string()).into_response(),
@@ -4227,7 +4227,7 @@ async fn chrome_new_tab_handler(
             &origin,
         );
     };
-    match chrome_cdp::open_new_tab(&state.chrome_pool, &host, req.port, &req.url).await {
+    match chrome_cdp::open_new_tab(&state.chrome_pool, &host, req.port, &req.url, &req.browser).await {
         Ok(target) => with_cors(Json(target).into_response(), &origin),
         Err(error) => with_cors(
             (StatusCode::BAD_GATEWAY, error.to_string()).into_response(),
@@ -4250,7 +4250,14 @@ async fn chrome_close_tab_handler(
             &origin,
         );
     };
-    match chrome_cdp::close_tab(&state.chrome_pool, &host, req.port, &req.target_id).await {
+    match chrome_cdp::close_tab(
+        &state.chrome_pool,
+        &host,
+        req.port,
+        &req.target_id,
+        &req.browser,
+    )
+    .await {
         Ok(()) => with_cors(Json(serde_json::json!({ "ok": true })).into_response(), &origin),
         Err(error) => with_cors(
             (StatusCode::BAD_GATEWAY, error.to_string()).into_response(),
@@ -4273,7 +4280,14 @@ async fn chrome_activate_tab_handler(
             &origin,
         );
     };
-    match chrome_cdp::activate_tab(&state.chrome_pool, &host, req.port, &req.target_id).await {
+    match chrome_cdp::activate_tab(
+        &state.chrome_pool,
+        &host,
+        req.port,
+        &req.target_id,
+        &req.browser,
+    )
+    .await {
         Ok(()) => with_cors(Json(serde_json::json!({ "ok": true })).into_response(), &origin),
         Err(error) => with_cors(
             (StatusCode::BAD_GATEWAY, error.to_string()).into_response(),
@@ -4290,7 +4304,7 @@ async fn chrome_launch_handler(
     let Some(origin) = validated_origin(&state, &headers).map(str::to_string) else {
         return StatusCode::FORBIDDEN.into_response();
     };
-    match chrome_cdp::launch_local_chrome(&state.chrome_pool, req.port, &req.url).await {
+    match chrome_cdp::launch_local_chrome(&state.chrome_pool, req.port, &req.url, &req.browser).await {
         Ok(result) => with_cors(Json(result).into_response(), &origin),
         Err(error) => with_cors(
             (StatusCode::BAD_GATEWAY, error.to_string()).into_response(),
@@ -4322,10 +4336,12 @@ async fn chrome_ws_upgrade(
         return (StatusCode::TOO_MANY_REQUESTS, "Terlalu banyak sesi aktif.").into_response();
     };
     let pool = Arc::clone(&state.chrome_pool);
+    let browser = query.browser.clone();
     ws.max_message_size(32 * 1024 * 1024)
         .on_upgrade(move |socket| async move {
             let _permit = permit;
-            chrome_cdp::relay_cdp_websocket(pool, socket, host, query.port, target_id).await;
+            chrome_cdp::relay_cdp_websocket(pool, socket, host, query.port, target_id, browser)
+                .await;
         })
 }
 
