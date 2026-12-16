@@ -9,8 +9,14 @@ export const PROTOCOLS = [
   { value: 's3', label: 'S3', title: 'Amazon S3' },
 ];
 
-const PROTOCOL_SET = new Set(PROTOCOLS.map(p => p.value));
+export const DB_PROTOCOLS = [
+  { value: 'postgres', label: 'PostgreSQL', title: 'PostgreSQL Database' },
+  { value: 'sqlite', label: 'SQLite', title: 'SQLite File / :memory:' },
+];
+
+const PROTOCOL_SET = new Set([...PROTOCOLS.map(p => p.value), ...DB_PROTOCOLS.map(p => p.value)]);
 const FILE_PROTOCOLS = new Set(['sftp', 'ftp', 'webdav', 's3']);
+const DB_PROTOCOL_SET = new Set(['postgres', 'sqlite']);
 
 export function protocolOf(profile) {
   const raw = String(profile?.protocol || '').trim().toLowerCase();
@@ -19,6 +25,14 @@ export function protocolOf(profile) {
 
 export function isFileProtocol(proto) {
   return FILE_PROTOCOLS.has(String(proto || '').trim().toLowerCase());
+}
+
+export function isDatabaseProtocol(proto) {
+  return DB_PROTOCOL_SET.has(String(proto || '').trim().toLowerCase());
+}
+
+export function workspaceModeOf(profile) {
+  return isDatabaseProtocol(protocolOf(profile)) ? 'database' : 'computer';
 }
 
 export function defaultPortForProtocol(proto, ftpSecurity = 'plain') {
@@ -32,6 +46,10 @@ export function defaultPortForProtocol(proto, ftpSecurity = 'plain') {
       return '22';
     case 'ftp':
       return ftpSecurity === 'implicit' ? '990' : '21';
+    case 'postgres':
+      return '5432';
+    case 'sqlite':
+      return '';
     default:
       return '3389';
   }
@@ -57,6 +75,8 @@ export function protocolBadge(profile) {
     if (kind === 'chrome') return 'CHROME';
     return 'BROWSER';
   }
+  if (proto === 'postgres') return profile?.useSsh ? 'PG+SSH' : 'PG';
+  if (proto === 'sqlite') return 'SQLite';
   return proto.toUpperCase();
 }
 
@@ -84,6 +104,16 @@ export function destination(profile) {
     }
     const region = String(profile?.s3Region || 'us-east-1').trim();
     return `s3://${bucket} · ${region}`;
+  }
+  if (proto === 'sqlite') {
+    return String(profile?.database || '').trim() || ':memory:';
+  }
+  if (proto === 'postgres') {
+    const rawHost = String(profile?.host || '').trim() || 'localhost';
+    const host = rawHost.includes(':') && !rawHost.startsWith('[') ? `[${rawHost}]` : rawHost;
+    const port = profile?.port || '5432';
+    const db = String(profile?.database || '').trim();
+    return db ? `${host}:${port}/${db}` : `${host}:${port}`;
   }
   const rawHost = String(profile?.host || '').trim();
   const host = rawHost.includes(':') && !rawHost.startsWith('[') ? `[${rawHost}]` : rawHost;

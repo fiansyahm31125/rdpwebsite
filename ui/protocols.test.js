@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  DB_PROTOCOLS,
   PROTOCOLS,
   breadcrumbSegments,
   browserKindOf,
@@ -9,7 +10,9 @@ import {
   destination,
   formatBytes,
   formatDownloadLocationLabel,
+  isDatabaseProtocol,
   isFileProtocol,
+  workspaceModeOf,
   isTransientTransferError,
   joinRemotePath,
   normalizeRemotePath,
@@ -23,6 +26,20 @@ import {
 
 test('protocol detection, defaults, badges, and destinations work across all 8 protocols', () => {
   assert.equal(PROTOCOLS.length, 8);
+  assert.equal(DB_PROTOCOLS.length, 2);
+  assert.equal(isDatabaseProtocol('postgres'), true);
+  assert.equal(isDatabaseProtocol('sqlite'), true);
+  assert.equal(isDatabaseProtocol('rdp'), false);
+  assert.equal(workspaceModeOf({ protocol: 'postgres' }), 'database');
+  assert.equal(workspaceModeOf({ protocol: 'sqlite' }), 'database');
+  assert.equal(workspaceModeOf({ protocol: 'rdp' }), 'computer');
+  assert.equal(defaultPortForProtocol('postgres'), '5432');
+  assert.equal(defaultPortForProtocol('sqlite'), '');
+  assert.equal(protocolBadge({ protocol: 'postgres' }), 'PG');
+  assert.equal(protocolBadge({ protocol: 'postgres', useSsh: true }), 'PG+SSH');
+  assert.equal(protocolBadge({ protocol: 'sqlite' }), 'SQLite');
+  assert.equal(destination({ protocol: 'postgres', host: 'db.local', port: '5432', database: 'app' }), 'db.local:5432/app');
+  assert.equal(destination({ protocol: 'sqlite', database: ':memory:' }), ':memory:');
   assert.equal(protocolOf({ protocol: 'SSH' }), 'ssh');
   assert.equal(protocolOf({ protocol: 'CHROME' }), 'chrome');
   assert.equal(protocolOf({ protocol: 'unknown' }), 'rdp');

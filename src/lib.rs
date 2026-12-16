@@ -1,4 +1,5 @@
 mod chrome_cdp;
+mod db_client;
 mod ftp_client;
 mod remote_files;
 mod s3_client;
@@ -221,6 +222,7 @@ struct AppState {
     ssh_terminals: Arc<Mutex<HashMap<String, ssh_terminal::PendingSshTerminal>>>,
     file_sessions: Arc<Mutex<HashMap<String, remote_files::ActiveFileSession>>>,
     chrome_pool: Arc<chrome_cdp::ChromeBrowserPool>,
+    db_sessions: Arc<db_client::DbSessions>,
     store: Arc<WorkspaceStore>,
     clipboard_snapshot: Arc<Mutex<Option<ClipboardSnapshot>>>,
     remote_staging: Arc<Mutex<HashMap<String, StagedRemoteClipboard>>>,
@@ -1440,6 +1442,12 @@ pub fn gateway_router_with_store(
             "/api/vnc-ssh-clipboard-pull",
             post(vnc_ssh_clipboard_pull).options(api_preflight),
         )
+        .route("/api/db/connect", post(db_connect_handler).options(api_preflight))
+        .route("/api/db/disconnect", post(db_disconnect_handler).options(api_preflight))
+        .route("/api/db/tables", post(db_tables_handler).options(api_preflight))
+        .route("/api/db/page", post(db_page_handler).options(api_preflight))
+        .route("/api/db/query", post(db_query_handler).options(api_preflight))
+        .route("/api/db/apply", post(db_apply_handler).options(api_preflight))
         .layer(SetResponseHeaderLayer::overriding(
             header::X_CONTENT_TYPE_OPTIONS,
             HeaderValue::from_static("nosniff"),
@@ -1454,6 +1462,7 @@ pub fn gateway_router_with_store(
             ssh_terminals: Arc::new(Mutex::new(HashMap::new())),
             file_sessions: Arc::new(Mutex::new(HashMap::new())),
             chrome_pool: Arc::new(crate::chrome_cdp::ChromeBrowserPool::default()),
+            db_sessions: Arc::new(crate::db_client::DbSessions::default()),
             store,
             clipboard_snapshot: Arc::new(Mutex::new(None)),
             remote_staging: Arc::new(Mutex::new(HashMap::new())),
@@ -2785,7 +2794,7 @@ pub(crate) async fn open_ssh_client_with_key(
     Ok((handle, fingerprint))
 }
 
-async fn open_ssh_client(
+pub(crate) async fn open_ssh_client(
     ssh_host: &str,
     ssh_port: u16,
     ssh_username: &str,
@@ -4313,6 +4322,161 @@ async fn chrome_launch_handler(
     }
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DbSessionIdRequest {
+    session_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DbPageRequest {
+    session_id: String,
+    #[serde(default)]
+    schema: String,
+    table: String,
+    #[serde(default)]
+    offset: i64,
+    #[serde(default = "default_db_page_limit")]
+    limit: i64,
+}
+
+fn default_db_page_limit() -> i64 {
+    50
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DbQueryRequest {
+    session_id: String,
+    sql: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DbApplyRequest {
+    session_id: String,
+    #[serde(default)]
+    schema: String,
+    table: String,
+    #[serde(default)]
+    edits: Vec<db_client::StagedEdit>,
+}
+
+async fn db_connect_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<db_client::DbConnectRequest>,
+) -> Response {
+    let Some(origin) = validated_origin(&state, &headers).map(str::to_string) else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    match state.db_sessions.connect(&req).await {
+        Ok(tables) => with_cors(
+            Json(serde_json::json!({ "tables": tables })).into_response(),
+            &origin,
+        ),
+        Err(error) => with_cors(
+            (StatusCode::BAD_GATEWAY, error.to_string()).into_response(),
+            &origin,
+        ),
+    }
+}
+
+async fn db_disconnect_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<DbSessionIdRequest>,
+) -> Response {
+    let Some(origin) = validated_origin(&state, &headers).map(str::to_string) else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    state.db_sessions.disconnect(&req.session_id).await;
+    with_cors(Json(serde_json::json!({ "ok": true })).into_response(), &origin)
+}
+
+async fn db_tables_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<DbSessionIdRequest>,
+) -> Response {
+    let Some(origin) = validated_origin(&state, &headers).map(str::to_string) else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    match state.db_sessions.list_tables(&req.session_id).await {
+        Ok(tables) => with_cors(
+            Json(serde_json::json!({ "tables": tables })).into_response(),
+            &origin,
+        ),
+        Err(error) => with_cors(
+            (StatusCode::BAD_GATEWAY, error.to_string()).into_response(),
+            &origin,
+        ),
+    }
+}
+
+async fn db_page_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<DbPageRequest>,
+) -> Response {
+    let Some(origin) = validated_origin(&state, &headers).map(str::to_string) else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    match state
+        .db_sessions
+        .fetch_page(&req.session_id, &req.schema, &req.table, req.offset, req.limit)
+        .await
+    {
+        Ok(result) => with_cors(Json(result).into_response(), &origin),
+        Err(error) => with_cors(
+            (StatusCode::BAD_GATEWAY, error.to_string()).into_response(),
+            &origin,
+        ),
+    }
+}
+
+async fn db_query_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<DbQueryRequest>,
+) -> Response {
+    let Some(origin) = validated_origin(&state, &headers).map(str::to_string) else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    match state.db_sessions.run_query(&req.session_id, &req.sql).await {
+        Ok(result) => with_cors(Json(result).into_response(), &origin),
+        Err(error) => with_cors(
+            (StatusCode::BAD_REQUEST, error.to_string()).into_response(),
+            &origin,
+        ),
+    }
+}
+
+async fn db_apply_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<DbApplyRequest>,
+) -> Response {
+    let Some(origin) = validated_origin(&state, &headers).map(str::to_string) else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    match state
+        .db_sessions
+        .apply_edits(&req.session_id, &req.schema, &req.table, req.edits)
+        .await
+    {
+        Ok(affected) => with_cors(
+            Json(serde_json::json!({ "affected": affected })).into_response(),
+            &origin,
+        ),
+        Err(error) => with_cors(
+            (StatusCode::BAD_REQUEST, error.to_string()).into_response(),
+            &origin,
+        ),
+    }
+}
+
 async fn chrome_ws_upgrade(
     State(state): State<AppState>,
     Query(query): Query<chrome_cdp::ChromeWsQuery>,
@@ -5466,6 +5630,7 @@ mod tests {
             ssh_terminals: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
             file_sessions: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
             chrome_pool: Arc::new(crate::chrome_cdp::ChromeBrowserPool::default()),
+            db_sessions: Arc::new(crate::db_client::DbSessions::default()),
             store: WorkspaceStore::open(temp_store_path),
             clipboard_snapshot: Arc::new(tokio::sync::Mutex::new(None)),
             remote_staging: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
