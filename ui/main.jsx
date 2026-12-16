@@ -3106,7 +3106,7 @@ function App() {
         const badge = protocolBadge(profile);
         return <div className="profile" key={profile.id}>
           <button className="profile-open" onClick={() => (proto === 'chrome' || proto === 'sqlite') ? start(profile) : setDialog({ type: 'connect', profile })} title={'Hubungkan ke ' + profile.name}>
-            <ProtocolIcon protocol={proto}/><span><strong>{profile.name} <span className={'proto-badge ' + proto}>{badge}</span></strong><small>{destination(profile)}</small></span>
+            <ProtocolIcon protocol={proto}/><span><strong><span className="profile-name">{profile.name}</span><span className={'proto-badge ' + proto}>{badge}</span></strong><small>{destination(profile)}</small></span>
           </button>
           <button className="icon-btn edit" title="Edit koneksi" aria-label={'Edit ' + profile.name} onClick={() => setDialog({ type: 'profile', profile })}><Pencil size={14}/></button>
         </div>;
@@ -3219,7 +3219,11 @@ function App() {
         <div className="welcome-icon"><ShellCrabLogo size={54}/><span/></div>
         <h1>ShellCrab</h1>
         <p>{modeProfiles.length ? 'Pilih koneksi di sidebar untuk membuka desktop, terminal SSH, atau file manager.' : 'Tambahkan koneksi RDP, VNC, SSH Terminal, SFTP, FTP, WebDAV, atau Amazon S3.'}</p>
-        <button className="primary" onClick={() => setDialog({ type: 'profile' })}><Plus size={17}/> Koneksi baru</button>
+        <div className="welcome-actions">
+          <button className="primary" onClick={() => setDialog({ type: 'profile' })}><Plus size={16}/> Koneksi baru</button>
+          <button type="button" onClick={() => setDialog({ type: 'appearance' })}><Palette size={15}/> Tema</button>
+        </div>
+        <p className="welcome-hint">{['RDP', 'VNC', 'SSH', 'SFTP', 'FTP', 'WebDAV', 'S3', 'Browser'].map(label => <span key={label} className={'proto-badge ' + (label === 'Browser' ? 'chrome' : label.toLowerCase())}>{label}</span>)}</p>
       </div>}
       {sessions.map(session => <RemoteSession key={session.id} session={session} visible={selected === session.id} update={update} onZoomChange={saveProfileZoom} onRdpResolutionChange={saveProfileRdpResolution} onVncResolutionChange={saveProfileVncResolution} focusMode={effectiveFocus} onToggleFocus={() => setFocusMode(active => !active)} liteMode={Boolean(appearance.liteMode)}/>)}
     </main>
