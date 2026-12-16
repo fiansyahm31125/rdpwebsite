@@ -405,7 +405,11 @@ button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px s
   align-items: center;
   gap: 12px;
   padding: 0 10px 0 14px;
-  overflow: hidden;
+  /* Clip horizontally only, so popovers (update card, Web Mode error) can hang below the header. */
+  overflow-x: clip;
+  overflow-y: visible;
+  position: relative;
+  z-index: 20;
   border-bottom: 1px solid var(--ui-border);
   background: var(--ui-sidebar);
 }
