@@ -1,39 +1,41 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Check,
+  ChevronDown,
+  ChevronRight,
   Code2,
   Copy,
   Database,
   Download,
   Expand,
+  Eye,
+  Folder,
   Play,
   Plus,
   RefreshCw,
   RotateCcw,
   Table2,
   Trash2,
+  Zap,
 } from 'lucide-react';
 import { protocolBadge, protocolOf } from './protocols';
-
-const PAGE_SIZE = 50;
 
 function gatewayUrl(path) {
   return new URL(path, window.__RDP_GATEWAY__ || location.href);
 }
 
-function quoteSqlId(name) {
+function quoteIdFor(engine, name) {
+  if (engine === 'mysql') return `\`${String(name || '').replace(/`/g, '``')}\``;
   return `"${String(name || '').replace(/"/g, '""')}"`;
 }
 
-function generateTableDdl(table) {
+function generateTableDdl(table, engine) {
   if (!table) return '';
-  const full =
-    table.schema && table.schema !== 'main'
-      ? `${quoteSqlId(table.schema)}.${quoteSqlId(table.name)}`
-      : quoteSqlId(table.name);
+  const q = n => quoteIdFor(engine, n);
+  const full = table.schema && table.schema !== 'main' ? `${q(table.schema)}.${q(table.name)}` : q(table.name);
   if (table.kind === 'view') {
     const cols = (table.columns || [])
-      .map(c => `  ${quoteSqlId(c.name)} -- ${c.dataType || 'text'}`)
+      .map(c => `  ${q(c.name)} -- ${c.dataType || 'text'}`)
       .join(',\n');
     return `-- View: ${table.schema}.${table.name}\nCREATE OR REPLACE VIEW ${full} AS\nSELECT\n${cols}\nFROM ...;\n`;
   }
@@ -41,14 +43,14 @@ function generateTableDdl(table) {
   const pks = cols.filter(c => c.pk);
   const fks = cols.filter(c => Boolean(c.fk));
   const lines = cols.map(col => {
-    const parts = [`  ${quoteSqlId(col.name)} ${col.dataType || 'text'}`];
+    const parts = [`  ${q(col.name)} ${col.dataType || 'text'}`];
     if (!col.nullable || col.pk) parts.push('NOT NULL');
     if (col.defaultValue) parts.push(`DEFAULT ${col.defaultValue}`);
     if (col.pk && pks.length === 1) parts.push('PRIMARY KEY');
     return parts.join(' ');
   });
   if (pks.length > 1) {
-    lines.push(`  PRIMARY KEY (${pks.map(c => quoteSqlId(c.name)).join(', ')})`);
+    lines.push(`  PRIMARY KEY (${pks.map(c => q(c.name)).join(', ')})`);
   }
   for (const col of fks) {
     const fk = String(col.fk || '');
@@ -57,10 +59,10 @@ function generateTableDdl(table) {
     const refCol = dot > 0 ? fk.slice(dot + 1) : 'id';
     const refFull =
       table.schema && table.schema !== 'main' && !refTable.includes('.')
-        ? `${quoteSqlId(table.schema)}.${quoteSqlId(refTable)}`
-        : quoteSqlId(refTable);
+        ? `${q(table.schema)}.${q(refTable)}`
+        : q(refTable);
     lines.push(
-      `  CONSTRAINT ${quoteSqlId(`fk_${table.name}_${col.name}`)} FOREIGN KEY (${quoteSqlId(col.name)}) REFERENCES ${refFull} (${quoteSqlId(refCol)})`
+      `  CONSTRAINT ${q(`fk_${table.name}_${col.name}`)} FOREIGN KEY (${q(col.name)}) REFERENCES ${refFull} (${q(refCol)})`
     );
   }
   return `CREATE TABLE ${full} (\n${lines.join(',\n')}\n);\n`;
@@ -100,6 +102,10 @@ function parseCellInput(raw, original) {
   return raw;
 }
 
+function nowTimeStr() {
+  return new Date().toLocaleTimeString('en-GB', { hour12: false });
+}
+
 export function DbSession({ session, visible, update, focusMode, onToggleFocus }) {
   const profile = session.profile;
   const proto = protocolOf(profile);
@@ -108,43 +114,71 @@ export function DbSession({ session, visible, update, focusMode, onToggleFocus }
 
   const [status, setStatus] = useState('Menghubungkan');
   const [errorMsg, setErrorMsg] = useState('');
+  const [schemas, setSchemas] = useState([]);
+  const [activeSchema, setActiveSchema] = useState('');
   const [tables, setTables] = useState([]);
-  const [tableFilter, setTableFilter] = useState('');
+  const [objectFilter, setObjectFilter] = useState('');
+  const [expandedSchemas, setExpandedSchemas] = useState({});
+  const [expandedTables, setExpandedTables] = useState({});
   const [selectedTableKey, setSelectedTableKey] = useState('');
-  const [activeView, setActiveView] = useState('grid'); // 'grid' | 'sql' | 'ddl'
+
+  const [rowLimit, setRowLimit] = useState(1000);
   const [pageOffset, setPageOffset] = useState(0);
-  const [gridResult, setGridResult] = useState(null);
-  const [gridLoading, setGridLoading] = useState(false);
+  const [resultSource, setResultSource] = useState('table'); // 'table' | 'sql' | 'ddl'
+  const [activeResult, setActiveResult] = useState(null);
+  const [loadingData, setLoadingData] = useState(false);
 
   const [sqlText, setSqlText] = useState('');
-  const [sqlResult, setSqlResult] = useState(null);
   const [sqlRunning, setSqlRunning] = useState(false);
 
-  const [editingCell, setEditingCell] = useState(null); // { rowIndex, colName, value }
+  const [editingCell, setEditingCell] = useState(null);
   const [stagedEdits, setStagedEdits] = useState([]);
   const [applyingEdits, setApplyingEdits] = useState(false);
   const [newRowDraft, setNewRowDraft] = useState(null);
-  const [banner, setBanner] = useState('');
   const [copiedDdl, setCopiedDdl] = useState(false);
+  const [actionLog, setActionLog] = useState([]);
 
   const connectedRef = useRef(false);
+
+  const pushLog = useCallback((action, message, durationMs = null, isError = false) => {
+    setActionLog(prev => [
+      {
+        id: prev.length + 1,
+        time: nowTimeStr(),
+        action,
+        message,
+        duration: durationMs === null ? '-' : `${(durationMs / 1000).toFixed(3)} sec`,
+        isError,
+      },
+      ...prev.slice(0, 99),
+    ]);
+  }, []);
 
   const selectedTable = useMemo(
     () => tables.find(t => `${t.schema}.${t.name}` === selectedTableKey) || null,
     [tables, selectedTableKey]
   );
 
-  const filteredTables = useMemo(() => {
-    const q = tableFilter.trim().toLowerCase();
-    if (!q) return tables;
-    return tables.filter(
-      t => t.name.toLowerCase().includes(q) || t.schema.toLowerCase().includes(q)
-    );
-  }, [tables, tableFilter]);
+  const tablesBySchema = useMemo(() => {
+    const q = objectFilter.trim().toLowerCase();
+    const map = new Map();
+    for (const s of schemas) map.set(s, []);
+    for (const t of tables) {
+      if (q && !t.name.toLowerCase().includes(q) && !t.schema.toLowerCase().includes(q)) continue;
+      if (!map.has(t.schema)) map.set(t.schema, []);
+      map.get(t.schema).push(t);
+    }
+    if (q) {
+      for (const [s, list] of map.entries()) {
+        if (list.length === 0 && !s.toLowerCase().includes(q)) map.delete(s);
+      }
+    }
+    return map;
+  }, [schemas, tables, objectFilter]);
 
-  const loadPage = useCallback(async (tbl, offset) => {
+  const loadPage = useCallback(async (tbl, offset, limitVal = rowLimit) => {
     if (!tbl) return;
-    setGridLoading(true);
+    setLoadingData(true);
     setErrorMsg('');
     try {
       const resp = await fetch(gatewayUrl('/api/db/page'), {
@@ -155,21 +189,29 @@ export function DbSession({ session, visible, update, focusMode, onToggleFocus }
           schema: tbl.schema,
           table: tbl.name,
           offset,
-          limit: PAGE_SIZE,
+          limit: limitVal,
         }),
       });
       if (!resp.ok) throw new Error((await resp.text()).trim() || 'Gagal memuat tabel.');
       const data = await resp.json();
-      setGridResult(data);
+      setActiveResult(data);
+      setResultSource('table');
       setPageOffset(offset);
+      pushLog(
+        `SELECT * FROM ${tbl.schema}.${tbl.name} LIMIT ${limitVal}`,
+        `${data.rows?.length ?? 0} row(s) returned`,
+        data.durationMs
+      );
     } catch (err) {
-      setErrorMsg(err?.message || 'Gagal memuat data tabel.');
+      const msg = err?.message || 'Gagal memuat data tabel.';
+      setErrorMsg(msg);
+      pushLog(`SELECT ${tbl.schema}.${tbl.name}`, msg, null, true);
     } finally {
-      setGridLoading(false);
+      setLoadingData(false);
     }
-  }, [session.id]);
+  }, [pushLog, rowLimit, session.id]);
 
-  const refreshTables = useCallback(async () => {
+  const refreshSchema = useCallback(async () => {
     const resp = await fetch(gatewayUrl('/api/db/tables'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -177,10 +219,14 @@ export function DbSession({ session, visible, update, focusMode, onToggleFocus }
     });
     if (!resp.ok) throw new Error((await resp.text()).trim() || 'Gagal membaca skema.');
     const data = await resp.json();
-    const list = Array.isArray(data.tables) ? data.tables : [];
-    setTables(list);
-    return list;
-  }, [session.id]);
+    const nextSchemas = Array.isArray(data.schemas) ? data.schemas : [];
+    const nextTables = Array.isArray(data.tables) ? data.tables : [];
+    setSchemas(nextSchemas);
+    setTables(nextTables);
+    if (data.activeSchema) setActiveSchema(data.activeSchema);
+    pushLog('Refresh Schemas', `${nextSchemas.length} schema(s), ${nextTables.length} table(s)`);
+    return data;
+  }, [pushLog, session.id]);
 
   const connectDb = useCallback(async () => {
     setStatus('Menghubungkan');
@@ -192,9 +238,9 @@ export function DbSession({ session, visible, update, focusMode, onToggleFocus }
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           sessionId: session.id,
-          engine: proto === 'sqlite' ? 'sqlite' : 'postgres',
+          engine: proto,
           host: String(profile.host || '127.0.0.1').trim(),
-          port: Number(profile.port || 5432) || 5432,
+          port: Number(profile.port || (proto === 'mysql' ? 3306 : 5432)) || 3306,
           database: String(profile.database || (proto === 'sqlite' ? ':memory:' : '')).trim(),
           username: String(profile.username || '').trim(),
           password: String(session.password || ''),
@@ -209,30 +255,25 @@ export function DbSession({ session, visible, update, focusMode, onToggleFocus }
       });
       if (!resp.ok) throw new Error((await resp.text()).trim() || 'Koneksi database gagal.');
       const data = await resp.json();
-      const list = Array.isArray(data.tables) ? data.tables : [];
+      const nextSchemas = Array.isArray(data.schemas) ? data.schemas : [];
+      const nextTables = Array.isArray(data.tables) ? data.tables : [];
+      const active = data.activeSchema || nextSchemas[0] || '';
       connectedRef.current = true;
-      setTables(list);
+      setSchemas(nextSchemas);
+      setTables(nextTables);
+      setActiveSchema(active);
+      if (active) setExpandedSchemas({ [active]: true });
       setStatus('Terhubung');
       update(session.id, { state: 'connected' });
-      if (list.length > 0) {
-        const first = list[0];
-        const key = `${first.schema}.${first.name}`;
-        setSelectedTableKey(key);
-        setSqlText(
-          first.schema && first.schema !== 'main'
-            ? `SELECT * FROM ${quoteSqlId(first.schema)}.${quoteSqlId(first.name)} LIMIT 50;`
-            : `SELECT * FROM ${quoteSqlId(first.name)} LIMIT 50;`
-        );
-        loadPage(first, 0);
-      } else {
-        setActiveView('sql');
-      }
+      pushLog('Connect', `Connected (${nextSchemas.length} schema, ${nextTables.length} tabel)`);
     } catch (err) {
+      const msg = err?.message || 'Gagal menghubungkan ke database.';
       setStatus('Gagal terhubung');
-      setErrorMsg(err?.message || 'Gagal menghubungkan ke database.');
+      setErrorMsg(msg);
       update(session.id, { state: 'error' });
+      pushLog('Connect', msg, null, true);
     }
-  }, [loadPage, profile, proto, readOnly, session.id, session.password, session.sshPassword, update]);
+  }, [profile, proto, pushLog, readOnly, session.id, session.password, session.sshPassword, update]);
 
   useEffect(() => {
     connectDb();
@@ -247,19 +288,32 @@ export function DbSession({ session, visible, update, focusMode, onToggleFocus }
     };
   }, [connectDb, session.id]);
 
+  const handleSelectSchema = async (schemaName) => {
+    setExpandedSchemas(prev => ({ ...prev, [schemaName]: !prev[schemaName] }));
+    if (schemaName === activeSchema) return;
+    try {
+      const resp = await fetch(gatewayUrl('/api/db/use-schema'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sessionId: session.id, schema: schemaName }),
+      });
+      if (resp.ok) {
+        setActiveSchema(schemaName);
+        pushLog(`USE ${schemaName}`, `Active schema: ${schemaName}`);
+      }
+    } catch {}
+  };
+
   const handleSelectTable = (tbl) => {
     const key = `${tbl.schema}.${tbl.name}`;
     setSelectedTableKey(key);
     setStagedEdits([]);
     setEditingCell(null);
     setNewRowDraft(null);
-    setActiveView('grid');
-    setSqlText(
-      tbl.schema && tbl.schema !== 'main'
-        ? `SELECT * FROM ${quoteSqlId(tbl.schema)}.${quoteSqlId(tbl.name)} LIMIT 50;`
-        : `SELECT * FROM ${quoteSqlId(tbl.name)} LIMIT 50;`
-    );
-    loadPage(tbl, 0);
+    const q = n => quoteIdFor(proto, n);
+    const full = tbl.schema && tbl.schema !== 'main' ? `${q(tbl.schema)}.${q(tbl.name)}` : q(tbl.name);
+    setSqlText(`SELECT * FROM ${full} LIMIT ${rowLimit};`);
+    loadPage(tbl, 0, rowLimit);
   };
 
   const handleRunSql = async () => {
@@ -274,16 +328,20 @@ export function DbSession({ session, visible, update, focusMode, onToggleFocus }
       });
       if (!resp.ok) throw new Error((await resp.text()).trim() || 'Query gagal.');
       const data = await resp.json();
-      setSqlResult(data);
-      setActiveView('sql');
+      setActiveResult(data);
+      setResultSource('sql');
+      pushLog(
+        sqlText.trim().split(/\s+/).slice(0, 6).join(' '),
+        data.message || `${data.rows?.length ?? 0} row(s) returned`,
+        data.durationMs
+      );
       if (data.message && data.columns?.length === 0) {
-        const refreshed = await refreshTables().catch(() => null);
-        if (refreshed && !selectedTable && refreshed.length > 0) {
-          setSelectedTableKey(`${refreshed[0].schema}.${refreshed[0].name}`);
-        }
+        await refreshSchema().catch(() => {});
       }
     } catch (err) {
-      setErrorMsg(err?.message || 'Query gagal dijalankan.');
+      const msg = err?.message || 'Query gagal dijalankan.';
+      setErrorMsg(msg);
+      pushLog(sqlText.trim().split(/\s+/).slice(0, 5).join(' '), msg, null, true);
     } finally {
       setSqlRunning(false);
     }
@@ -295,11 +353,11 @@ export function DbSession({ session, visible, update, focusMode, onToggleFocus }
   );
 
   const stageCellUpdate = (rowIndex, colName, nextRaw) => {
-    if (!gridResult || !pkColumn || readOnly) return;
-    const pkIndex = gridResult.columns.indexOf(pkColumn);
-    const colIndex = gridResult.columns.indexOf(colName);
+    if (!activeResult || resultSource !== 'table' || !pkColumn || readOnly) return;
+    const pkIndex = activeResult.columns.indexOf(pkColumn);
+    const colIndex = activeResult.columns.indexOf(colName);
     if (pkIndex < 0 || colIndex < 0) return;
-    const row = gridResult.rows[rowIndex];
+    const row = activeResult.rows[rowIndex];
     const pkVal = row[pkIndex];
     const origVal = row[colIndex];
     const nextVal = parseCellInput(nextRaw, origVal);
@@ -311,25 +369,19 @@ export function DbSession({ session, visible, update, focusMode, onToggleFocus }
       const idx = prev.findIndex(e => e.kind === 'update' && e.pkVal === pkVal);
       if (idx >= 0) {
         const copy = [...prev];
-        copy[idx] = {
-          ...copy[idx],
-          changes: { ...copy[idx].changes, [colName]: nextVal },
-        };
+        copy[idx] = { ...copy[idx], changes: { ...copy[idx].changes, [colName]: nextVal } };
         return copy;
       }
-      return [
-        ...prev,
-        { kind: 'update', pkCol: pkColumn, pkVal, changes: { [colName]: nextVal } },
-      ];
+      return [...prev, { kind: 'update', pkCol: pkColumn, pkVal, changes: { [colName]: nextVal } }];
     });
     setEditingCell(null);
   };
 
   const stageRowDelete = (rowIndex) => {
-    if (!gridResult || !pkColumn || readOnly) return;
-    const pkIndex = gridResult.columns.indexOf(pkColumn);
+    if (!activeResult || resultSource !== 'table' || !pkColumn || readOnly) return;
+    const pkIndex = activeResult.columns.indexOf(pkColumn);
     if (pkIndex < 0) return;
-    const pkVal = gridResult.rows[rowIndex][pkIndex];
+    const pkVal = activeResult.rows[rowIndex][pkIndex];
     setStagedEdits(prev => {
       if (prev.some(e => e.kind === 'delete' && e.pkVal === pkVal)) return prev;
       return [...prev, { kind: 'delete', pkCol: pkColumn, pkVal }];
@@ -354,27 +406,27 @@ export function DbSession({ session, visible, update, focusMode, onToggleFocus }
       if (!resp.ok) throw new Error((await resp.text()).trim() || 'Gagal menyimpan perubahan.');
       const data = await resp.json();
       setStagedEdits([]);
-      setBanner(`${data.affected ?? 0} perubahan berhasil disimpan.`);
-      setTimeout(() => setBanner(''), 3000);
-      await refreshTables().catch(() => {});
-      await loadPage(selectedTable, pageOffset);
+      pushLog('Apply Edits', `${data.affected ?? 0} row(s) affected`);
+      await refreshSchema().catch(() => {});
+      await loadPage(selectedTable, pageOffset, rowLimit);
     } catch (err) {
-      setErrorMsg(err?.message || 'Gagal menerapkan perubahan.');
+      const msg = err?.message || 'Gagal menerapkan perubahan.';
+      setErrorMsg(msg);
+      pushLog('Apply Edits', msg, null, true);
     } finally {
       setApplyingEdits(false);
     }
   };
 
   const exportCsv = () => {
-    const res = activeView === 'sql' ? sqlResult : gridResult;
-    if (!res || !res.columns?.length) return;
+    if (!activeResult?.columns?.length) return;
     const escapeCsv = v => {
       const s = v === null || v === undefined ? '' : String(v);
       return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
     };
     const lines = [
-      res.columns.map(escapeCsv).join(','),
-      ...(res.rows || []).map(r => r.map(escapeCsv).join(',')),
+      activeResult.columns.map(escapeCsv).join(','),
+      ...(activeResult.rows || []).map(r => r.map(escapeCsv).join(',')),
     ];
     const blob = new Blob([lines.join('\n')], { type: 'text/csv;charset=utf-8' });
     const a = document.createElement('a');
@@ -384,45 +436,24 @@ export function DbSession({ session, visible, update, focusMode, onToggleFocus }
     setTimeout(() => URL.revokeObjectURL(a.href), 1000);
   };
 
-  const ddlText = useMemo(() => generateTableDdl(selectedTable), [selectedTable]);
+  const ddlText = useMemo(() => generateTableDdl(selectedTable, proto), [selectedTable, proto]);
+  const sqlLineCount = useMemo(() => Math.max(6, sqlText.split('\n').length), [sqlText]);
 
   return (
     <section className="session db-session" style={{ display: visible ? 'flex' : 'none' }}>
       <div className="session-bar">
         <strong>
-          {profile.name} <span className="proto-badge db">{badge}</span>
+          {profile.name} <span className={'proto-badge ' + proto}>{badge}</span>
           {readOnly && <span className="db-ro-badge">Read-Only</span>}
         </strong>
         <div className="session-controls">
-          <div className="db-view-tabs">
-            <button
-              type="button"
-              className={activeView === 'grid' ? 'active' : ''}
-              onClick={() => setActiveView('grid')}
-              disabled={!selectedTable}
-            >
-              <Table2 size={14} /> Data
-            </button>
-            <button
-              type="button"
-              className={activeView === 'sql' ? 'active' : ''}
-              onClick={() => setActiveView('sql')}
-            >
-              <Code2 size={14} /> SQL Editor
-            </button>
-            <button
-              type="button"
-              className={activeView === 'ddl' ? 'active' : ''}
-              onClick={() => setActiveView('ddl')}
-              disabled={!selectedTable}
-            >
-              DDL
-            </button>
-          </div>
-          <button type="button" onClick={exportCsv} title="Unduh hasil sebagai CSV" disabled={!(activeView === 'sql' ? sqlResult?.columns?.length : gridResult?.columns?.length)}>
+          <button type="button" onClick={exportCsv} title="Export hasil sebagai CSV" disabled={!activeResult?.columns?.length}>
             <Download size={14} /> CSV
           </button>
-          <button type="button" onClick={() => refreshTables().catch(() => {})} title="Muat ulang daftar tabel">
+          <button type="button" onClick={() => setResultSource(s => s === 'ddl' ? 'table' : 'ddl')} disabled={!selectedTable}>
+            <Code2 size={14} /> DDL
+          </button>
+          <button type="button" onClick={() => refreshSchema().catch(() => {})} title="Refresh Navigator Schemas">
             <RefreshCw size={14} />
           </button>
           <button
@@ -448,120 +479,249 @@ export function DbSession({ session, visible, update, focusMode, onToggleFocus }
           )}
         </div>
       ) : (
-        <div className="db-body">
-          <aside className="db-schema-side">
-            <div className="db-schema-head">
+        <div className="wb-body">
+          {/* Left Navigator Sidebar (SCHEMAS + Information) */}
+          <aside className="wb-navigator">
+            <div className="wb-nav-title">
+              <span>Navigator</span>
+              <button type="button" className="icon-btn" onClick={() => refreshSchema().catch(() => {})} title="Refresh schemas">
+                <RefreshCw size={13} />
+              </button>
+            </div>
+            <div className="wb-nav-subhead">SCHEMAS</div>
+            <div className="wb-nav-filter">
               <input
                 type="search"
-                placeholder="Cari tabel…"
-                value={tableFilter}
-                onChange={e => setTableFilter(e.target.value)}
+                placeholder="Filter objects"
+                value={objectFilter}
+                onChange={e => setObjectFilter(e.target.value)}
               />
             </div>
-            <div className="db-table-list">
-              {filteredTables.length === 0 && (
-                <p className="db-empty-hint">
-                  {tables.length === 0 ? 'Belum ada tabel. Buat lewat SQL Editor.' : 'Tabel tidak ditemukan.'}
-                </p>
-              )}
-              {filteredTables.map(tbl => {
-                const key = `${tbl.schema}.${tbl.name}`;
-                const active = key === selectedTableKey;
+
+            <div className="wb-tree">
+              {Array.from(tablesBySchema.entries()).map(([schemaName, schemaTables]) => {
+                const isSchemaOpen = Boolean(expandedSchemas[schemaName] || objectFilter.trim());
+                const isActiveSchema = schemaName === activeSchema;
+                const regularTables = schemaTables.filter(t => t.kind !== 'view');
+                const viewTables = schemaTables.filter(t => t.kind === 'view');
+
                 return (
-                  <button
-                    key={key}
-                    type="button"
-                    className={'db-table-item' + (active ? ' active' : '')}
-                    onClick={() => handleSelectTable(tbl)}
-                    title={`${key} (${tbl.rows} baris)`}
-                  >
-                    <Table2 size={14} />
-                    <span className="db-table-name">
-                      {tbl.schema !== 'main' && tbl.schema !== 'public' ? `${tbl.schema}.` : ''}
-                      {tbl.name}
-                    </span>
-                    <small>{tbl.rows}</small>
-                  </button>
+                  <div className="wb-schema-node" key={schemaName}>
+                    <button
+                      type="button"
+                      className={'wb-tree-row wb-schema-row' + (isActiveSchema ? ' active-schema' : '')}
+                      onClick={() => handleSelectSchema(schemaName)}
+                    >
+                      {isSchemaOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                      <Database size={13} />
+                      <span className="wb-tree-label">{schemaName}</span>
+                      <small>{schemaTables.length}</small>
+                    </button>
+
+                    {isSchemaOpen && (
+                      <div className="wb-schema-children">
+                        <div className="wb-group-label">
+                          <Folder size={12} /> <span>Tables ({regularTables.length})</span>
+                        </div>
+                        {regularTables.map(tbl => {
+                          const key = `${tbl.schema}.${tbl.name}`;
+                          const isSelected = key === selectedTableKey;
+                          const isTableOpen = Boolean(expandedTables[key]);
+                          return (
+                            <div key={key}>
+                              <div className={'wb-tree-row wb-table-row' + (isSelected ? ' selected' : '')}>
+                                <button
+                                  type="button"
+                                  className="wb-caret-btn"
+                                  onClick={() => setExpandedTables(p => ({ ...p, [key]: !p[key] }))}
+                                  aria-label="Toggle columns"
+                                >
+                                  {isTableOpen ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+                                </button>
+                                <button
+                                  type="button"
+                                  className="wb-table-select"
+                                  onClick={() => handleSelectTable(tbl)}
+                                  title={`${key} (${tbl.rows} baris)`}
+                                >
+                                  <Table2 size={12} />
+                                  <span className="wb-tree-label">{tbl.name}</span>
+                                  <small>{tbl.rows}</small>
+                                </button>
+                              </div>
+                              {isTableOpen && (
+                                <div className="wb-col-tree">
+                                  {(tbl.columns || []).map(col => (
+                                    <div className="wb-col-row" key={col.name}>
+                                      {col.pk && <em className="db-pk">PK</em>}
+                                      {col.fk && <em className="db-fk" title={`FK → ${col.fk}`}>FK</em>}
+                                      <span>{col.name}</span>
+                                      <small>{col.dataType}</small>
+                                    </div>
+                                  ))}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })}
+
+                        {viewTables.length > 0 && (
+                          <>
+                            <div className="wb-group-label">
+                              <Eye size={12} /> <span>Views ({viewTables.length})</span>
+                            </div>
+                            {viewTables.map(tbl => {
+                              const key = `${tbl.schema}.${tbl.name}`;
+                              return (
+                                <button
+                                  key={key}
+                                  type="button"
+                                  className={'wb-tree-row wb-table-select' + (key === selectedTableKey ? ' selected' : '')}
+                                  onClick={() => handleSelectTable(tbl)}
+                                >
+                                  <Eye size={12} />
+                                  <span className="wb-tree-label">{tbl.name}</span>
+                                </button>
+                              );
+                            })}
+                          </>
+                        )}
+                      </div>
+                    )}
+                  </div>
                 );
               })}
             </div>
-            {selectedTable && (
-              <div className="db-col-list">
-                <div className="db-col-title">Kolom ({selectedTable.columns.length})</div>
-                {selectedTable.columns.map(col => (
-                  <div className="db-col-item" key={col.name}>
-                    <span className="db-col-name">
-                      {col.pk && <em className="db-pk">PK</em>}
-                      {col.fk && <em className="db-fk" title={`FK → ${col.fk}`}>FK</em>}
-                      {col.name}
-                    </span>
-                    <small>{col.dataType || 'text'}</small>
-                  </div>
-                ))}
+
+            <div className="wb-info-box">
+              <div className="wb-nav-subhead">Information</div>
+              <div className="wb-info-body">
+                <div>Schema: <strong className="wb-info-schema">{activeSchema || '(none)'}</strong></div>
+                {selectedTable && (
+                  <small>{selectedTable.name} · {selectedTable.columns?.length || 0} kolom · {selectedTable.rows} baris</small>
+                )}
               </div>
-            )}
+            </div>
           </aside>
 
-          <div className="db-main">
-            {errorMsg && <div className="db-banner error">{errorMsg}</div>}
-            {banner && <div className="db-banner ok">{banner}</div>}
+          {/* Center Workbench Area: Toolbar + SQL Editor + Result Grid + Action Output */}
+          <div className="wb-center">
+            <div className="wb-sql-toolbar">
+              <button type="button" className="primary" onClick={handleRunSql} disabled={sqlRunning} title="Jalankan SQL (Ctrl+Enter)">
+                <Zap size={14} /> {sqlRunning ? 'Menjalankan…' : 'Execute'}
+              </button>
+              <button type="button" onClick={() => setSqlText(t => formatSqlQuick(t))} title="Rapikan format SQL">
+                Format SQL
+              </button>
+              <select
+                aria-label="Row limit"
+                value={rowLimit}
+                onChange={e => {
+                  const next = Number(e.target.value) || 1000;
+                  setRowLimit(next);
+                  if (selectedTable) loadPage(selectedTable, 0, next);
+                }}
+              >
+                <option value={100}>Limit to 100 rows</option>
+                <option value={500}>Limit to 500 rows</option>
+                <option value={1000}>Limit to 1000 rows</option>
+              </select>
+              {!readOnly && resultSource === 'table' && selectedTable?.kind === 'table' && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const draft = {};
+                    for (const c of selectedTable.columns) draft[c.name] = '';
+                    setNewRowDraft(draft);
+                  }}
+                >
+                  <Plus size={14} /> Baris
+                </button>
+              )}
+              {stagedEdits.length > 0 && (
+                <>
+                  <button type="button" className="primary" onClick={applyStagedEdits} disabled={applyingEdits}>
+                    <Check size={14} /> Apply ({stagedEdits.length})
+                  </button>
+                  <button type="button" onClick={() => setStagedEdits([])}>
+                    <RotateCcw size={14} /> Revert
+                  </button>
+                </>
+              )}
+            </div>
 
-            {activeView === 'grid' && selectedTable && (
-              <div className="db-grid-wrap">
-                <div className="db-grid-toolbar">
+            {errorMsg && <div className="db-banner error">{errorMsg}</div>}
+
+            {/* SQL Editor with line numbers */}
+            <div className="wb-editor-wrap">
+              <div className="wb-gutter" aria-hidden="true">
+                {Array.from({ length: sqlLineCount }, (_, i) => (
+                  <div key={i}>{i + 1}</div>
+                ))}
+              </div>
+              <textarea
+                className="wb-sql-textarea"
+                spellCheck={false}
+                placeholder="Tulis query SQL di sini (Ctrl+Enter untuk menjalankan), atau klik tabel di Navigator…"
+                value={sqlText}
+                onChange={e => setSqlText(e.target.value)}
+                onKeyDown={e => {
+                  if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+                    e.preventDefault();
+                    handleRunSql();
+                  }
+                }}
+              />
+            </div>
+
+            {/* Middle Result Grid or DDL */}
+            {resultSource === 'ddl' && selectedTable ? (
+              <div className="wb-result-pane">
+                <div className="wb-result-head">
+                  <strong>DDL: {selectedTable.schema}.{selectedTable.name}</strong>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      navigator.clipboard?.writeText(ddlText).then(() => {
+                        setCopiedDdl(true);
+                        setTimeout(() => setCopiedDdl(false), 1500);
+                      });
+                    }}
+                  >
+                    {copiedDdl ? <Check size={13} /> : <Copy size={13} />}
+                    {copiedDdl ? 'Tersalin' : 'Salin DDL'}
+                  </button>
+                </div>
+                <pre className="db-ddl-code">{ddlText}</pre>
+              </div>
+            ) : activeResult?.columns?.length > 0 ? (
+              <div className="wb-result-pane">
+                <div className="wb-result-head">
                   <span>
-                    <strong>{selectedTable.name}</strong>
-                    {gridResult && (
-                      <small>
-                        {' '}· {gridResult.totalRows ?? 0} baris ({gridResult.durationMs} ms)
-                      </small>
-                    )}
+                    <strong>Result Grid</strong>
+                    <small> · {activeResult.rows?.length ?? 0} / {activeResult.totalRows ?? 0} baris ({activeResult.durationMs} ms)</small>
                   </span>
-                  <div className="db-grid-actions">
-                    {!readOnly && selectedTable.kind === 'table' && (
+                  {resultSource === 'table' && selectedTable && (
+                    <div className="db-grid-actions">
                       <button
                         type="button"
-                        onClick={() => {
-                          const draft = {};
-                          for (const c of selectedTable.columns) draft[c.name] = '';
-                          setNewRowDraft(draft);
-                        }}
+                        disabled={pageOffset === 0 || loadingData}
+                        onClick={() => loadPage(selectedTable, Math.max(0, pageOffset - rowLimit), rowLimit)}
                       >
-                        <Plus size={14} /> Baris
+                        Prev
                       </button>
-                    )}
-                    {stagedEdits.length > 0 && (
-                      <>
-                        <button type="button" className="primary" onClick={applyStagedEdits} disabled={applyingEdits}>
-                          <Check size={14} /> Simpan ({stagedEdits.length})
-                        </button>
-                        <button type="button" onClick={() => setStagedEdits([])}>
-                          <RotateCcw size={14} /> Batal
-                        </button>
-                      </>
-                    )}
-                    <button
-                      type="button"
-                      disabled={pageOffset === 0 || gridLoading}
-                      onClick={() => loadPage(selectedTable, Math.max(0, pageOffset - PAGE_SIZE))}
-                    >
-                      Prev
-                    </button>
-                    <button
-                      type="button"
-                      disabled={
-                        gridLoading ||
-                        !gridResult ||
-                        pageOffset + (gridResult.rows?.length || 0) >= (gridResult.totalRows || 0)
-                      }
-                      onClick={() => loadPage(selectedTable, pageOffset + PAGE_SIZE)}
-                    >
-                      Next
-                    </button>
-                  </div>
+                      <button
+                        type="button"
+                        disabled={loadingData || pageOffset + (activeResult.rows?.length || 0) >= (activeResult.totalRows || 0)}
+                        onClick={() => loadPage(selectedTable, pageOffset + rowLimit, rowLimit)}
+                      >
+                        Next
+                      </button>
+                    </div>
+                  )}
                 </div>
 
-                {newRowDraft && (
+                {newRowDraft && selectedTable && (
                   <form
                     className="db-insert-bar"
                     onSubmit={e => {
@@ -591,36 +751,31 @@ export function DbSession({ session, visible, update, focusMode, onToggleFocus }
                   <table className="db-grid-table">
                     <thead>
                       <tr>
-                        {!readOnly && pkColumn && <th style={{ width: 42 }}>#</th>}
-                        {(gridResult?.columns || []).map(col => (
+                        {!readOnly && resultSource === 'table' && pkColumn && <th style={{ width: 38 }}>#</th>}
+                        {activeResult.columns.map(col => (
                           <th key={col}>{col}</th>
                         ))}
                       </tr>
                     </thead>
                     <tbody>
-                      {(gridResult?.rows || []).map((row, rIdx) => {
-                        const pkIdx = pkColumn ? gridResult.columns.indexOf(pkColumn) : -1;
+                      {activeResult.rows.map((row, rIdx) => {
+                        const pkIdx = pkColumn ? activeResult.columns.indexOf(pkColumn) : -1;
                         const pkVal = pkIdx >= 0 ? row[pkIdx] : null;
                         const isDeleted =
-                          pkIdx >= 0 && stagedEdits.some(e => e.kind === 'delete' && e.pkVal === pkVal);
+                          resultSource === 'table' && pkIdx >= 0 && stagedEdits.some(e => e.kind === 'delete' && e.pkVal === pkVal);
                         const stagedUpdate =
-                          pkIdx >= 0 ? stagedEdits.find(e => e.kind === 'update' && e.pkVal === pkVal) : null;
+                          resultSource === 'table' && pkIdx >= 0 ? stagedEdits.find(e => e.kind === 'update' && e.pkVal === pkVal) : null;
                         return (
                           <tr key={rIdx} className={isDeleted ? 'deleted-row' : ''}>
-                            {!readOnly && pkColumn && (
+                            {!readOnly && resultSource === 'table' && pkColumn && (
                               <td>
-                                <button
-                                  type="button"
-                                  className="icon-btn"
-                                  title="Tandai hapus baris"
-                                  onClick={() => stageRowDelete(rIdx)}
-                                >
+                                <button type="button" className="icon-btn" title="Hapus baris" onClick={() => stageRowDelete(rIdx)}>
                                   <Trash2 size={13} />
                                 </button>
                               </td>
                             )}
                             {row.map((cell, cIdx) => {
-                              const colName = gridResult.columns[cIdx];
+                              const colName = activeResult.columns[cIdx];
                               const hasChange = stagedUpdate && colName in stagedUpdate.changes;
                               const shown = hasChange ? stagedUpdate.changes[colName] : cell;
                               const isEditing =
@@ -630,7 +785,7 @@ export function DbSession({ session, visible, update, focusMode, onToggleFocus }
                                   key={colName}
                                   className={(shown === null ? 'is-null ' : '') + (hasChange ? 'is-dirty' : '')}
                                   onDoubleClick={() => {
-                                    if (!readOnly && pkColumn) {
+                                    if (!readOnly && resultSource === 'table' && pkColumn) {
                                       setEditingCell({
                                         rowIndex: rIdx,
                                         colName,
@@ -663,84 +818,43 @@ export function DbSession({ session, visible, update, focusMode, onToggleFocus }
                   </table>
                 </div>
               </div>
-            )}
+            ) : null}
 
-            {activeView === 'sql' && (
-              <div className="db-sql-wrap">
-                <div className="db-sql-bar">
-                  <button type="button" className="primary" onClick={handleRunSql} disabled={sqlRunning}>
-                    <Play size={14} /> {sqlRunning ? 'Menjalankan…' : 'Jalankan SQL'}
+            {/* Bottom Action Output Panel */}
+            <div className="wb-output-pane">
+              <div className="wb-output-head">
+                <span>Action Output</span>
+                {actionLog.length > 0 && (
+                  <button type="button" className="icon-btn" onClick={() => setActionLog([])} title="Clear output">
+                    <Trash2 size={12} />
                   </button>
-                  <button type="button" onClick={() => setSqlText(t => formatSqlQuick(t))}>
-                    Format SQL
-                  </button>
-                  {sqlResult && (
-                    <small>
-                      {sqlResult.durationMs} ms · {sqlResult.totalRows ?? 0} baris
-                      {sqlResult.message ? ` · ${sqlResult.message}` : ''}
-                    </small>
-                  )}
-                </div>
-                <textarea
-                  className="db-sql-editor"
-                  spellCheck={false}
-                  placeholder="Tulis query SQL di sini (Ctrl+Enter untuk menjalankan)…"
-                  value={sqlText}
-                  onChange={e => setSqlText(e.target.value)}
-                  onKeyDown={e => {
-                    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
-                      e.preventDefault();
-                      handleRunSql();
-                    }
-                  }}
-                />
-                {sqlResult && sqlResult.columns?.length > 0 && (
-                  <div className="db-table-scroll">
-                    <table className="db-grid-table">
-                      <thead>
-                        <tr>
-                          {sqlResult.columns.map(col => (
-                            <th key={col}>{col}</th>
-                          ))}
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {sqlResult.rows.map((row, idx) => (
-                          <tr key={idx}>
-                            {row.map((cell, cIdx) => (
-                              <td key={cIdx} className={cell === null ? 'is-null' : ''}>
-                                {formatCell(cell)}
-                              </td>
-                            ))}
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
                 )}
               </div>
-            )}
-
-            {activeView === 'ddl' && selectedTable && (
-              <div className="db-ddl-wrap">
-                <div className="db-sql-bar">
-                  <strong>DDL: {selectedTable.schema}.{selectedTable.name}</strong>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      navigator.clipboard?.writeText(ddlText).then(() => {
-                        setCopiedDdl(true);
-                        setTimeout(() => setCopiedDdl(false), 1500);
-                      });
-                    }}
-                  >
-                    {copiedDdl ? <Check size={14} /> : <Copy size={14} />}
-                    {copiedDdl ? 'Tersalin' : 'Salin DDL'}
-                  </button>
-                </div>
-                <pre className="db-ddl-code">{ddlText}</pre>
+              <div className="wb-output-scroll">
+                <table className="wb-output-table">
+                  <thead>
+                    <tr>
+                      <th style={{ width: 38 }}>#</th>
+                      <th style={{ width: 82 }}>Time</th>
+                      <th>Action</th>
+                      <th>Message</th>
+                      <th style={{ width: 96 }}>Duration</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {actionLog.map(item => (
+                      <tr key={item.id} className={item.isError ? 'err' : ''}>
+                        <td>{item.id}</td>
+                        <td>{item.time}</td>
+                        <td>{item.action}</td>
+                        <td>{item.message}</td>
+                        <td>{item.duration}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
               </div>
-            )}
+            </div>
           </div>
         </div>
       )}

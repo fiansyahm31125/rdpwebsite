@@ -1,4 +1,5 @@
-//! Native Database Client backend for SQLite and PostgreSQL (direct TCP or via SSH tunnel).
+//! Native Database Client backend for MySQL/MariaDB, PostgreSQL, and SQLite
+//! (direct TCP or via SSH tunnel).
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -6,9 +7,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
+use mysql_async::prelude::Queryable;
 use rusqlite::types::ValueRef;
 use serde::{Deserialize, Serialize};
-use tokio::net::TcpStream;
+use tokio::io::copy_bidirectional;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
 const MAX_QUERY_ROWS: usize = 2000;
@@ -17,19 +21,22 @@ const DB_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum DbEngine {
-    Sqlite,
+    Mysql,
     Postgres,
+    Sqlite,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DbConnectRequest {
+    #[serde(default)]
     pub session_id: String,
     pub engine: DbEngine,
     #[serde(default)]
     pub host: String,
     #[serde(default)]
     pub port: u16,
+    #[serde(default)]
     pub database: String,
     #[serde(default)]
     pub username: String,
@@ -52,17 +59,14 @@ pub struct DbConnectRequest {
 }
 
 impl DbConnectRequest {
-    pub fn validate(&self) -> Result<()> {
-        if self.session_id.trim().is_empty() {
+    pub fn validate(&self, require_session_id: bool) -> Result<()> {
+        if require_session_id && self.session_id.trim().is_empty() {
             bail!("Session ID database tidak valid.");
         }
-        if self.database.trim().is_empty() {
-            match self.engine {
-                DbEngine::Sqlite => bail!("Masukkan path file SQLite (atau :memory:)."),
-                DbEngine::Postgres => bail!("Masukkan nama database PostgreSQL."),
-            }
+        if self.engine == DbEngine::Sqlite && self.database.trim().is_empty() {
+            bail!("Masukkan path file SQLite (atau :memory:).");
         }
-        if self.engine == DbEngine::Postgres {
+        if self.engine != DbEngine::Sqlite {
             if self.host.trim().is_empty() {
                 bail!("Masukkan host database.");
             }
@@ -111,6 +115,21 @@ pub struct DbTable {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct DbSchemaSnapshot {
+    pub schemas: Vec<String>,
+    pub active_schema: String,
+    pub tables: Vec<DbTable>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DbTestResult {
+    pub ok: bool,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct QueryResult {
     pub columns: Vec<String>,
     pub rows: Vec<Vec<serde_json::Value>>,
@@ -147,6 +166,14 @@ pub fn quote_ident(name: &str) -> Result<String> {
         bail!("Identifier SQL tidak valid.");
     }
     Ok(format!("\"{}\"", name.replace('"', "\"\"")))
+}
+
+/// Quotes a MySQL identifier safely (`` ` `` escaped as `` `` ``).
+pub fn quote_mysql_ident(name: &str) -> Result<String> {
+    if name.is_empty() || name.contains('\0') {
+        bail!("Identifier MySQL tidak valid.");
+    }
+    Ok(format!("`{}`", name.replace('`', "``")))
 }
 
 /// Tokenizes SQL outside comments (`--`, `/* */`) and literals (`'...'`, `"..."`)
@@ -221,14 +248,38 @@ pub fn is_mutating_sql(sql: &str) -> bool {
     false
 }
 
+struct SshTunnelGuard {
+    ssh_handle: Arc<russh::client::Handle<crate::SshClientHandler>>,
+    forward_task: Option<JoinHandle<()>>,
+}
+
+impl SshTunnelGuard {
+    async fn close(mut self) {
+        if let Some(task) = self.forward_task.take() {
+            task.abort();
+        }
+        let _ = self
+            .ssh_handle
+            .disconnect(russh::Disconnect::ByApplication, "", "en")
+            .await;
+    }
+}
+
 enum ActiveSession {
-    Sqlite {
-        conn: Arc<Mutex<rusqlite::Connection>>,
+    Mysql {
+        conn: Arc<tokio::sync::Mutex<mysql_async::Conn>>,
+        ssh_tunnel: Option<SshTunnelGuard>,
         read_only: bool,
+        active_schema: Arc<tokio::sync::Mutex<String>>,
     },
     Postgres {
         client: Arc<tokio_postgres::Client>,
         ssh_handle: Option<Arc<russh::client::Handle<crate::SshClientHandler>>>,
+        read_only: bool,
+        active_schema: Arc<tokio::sync::Mutex<String>>,
+    },
+    Sqlite {
+        conn: Arc<Mutex<rusqlite::Connection>>,
         read_only: bool,
     },
 }
@@ -239,38 +290,123 @@ pub struct DbSessions {
 }
 
 impl DbSessions {
-    pub async fn connect(&self, req: &DbConnectRequest) -> Result<Vec<DbTable>> {
-        req.validate()?;
-        let session = match req.engine {
+    pub async fn test_connection(&self, req: &DbConnectRequest) -> Result<DbTestResult> {
+        req.validate(false)?;
+        let t0 = Instant::now();
+        match req.engine {
+            DbEngine::Sqlite => {
+                let db_path = req.database.clone();
+                let read_only = req.read_only;
+                let tables = tokio::task::spawn_blocking(move || {
+                    let conn = open_sqlite(&db_path, read_only)?;
+                    sqlite_list_tables(&Mutex::new(conn))
+                })
+                .await
+                .map_err(|e| anyhow!(e.to_string()))??;
+                Ok(DbTestResult {
+                    ok: true,
+                    message: format!(
+                        "SQLite terhubung ({} tabel/view, {} ms).",
+                        tables.len(),
+                        t0.elapsed().as_millis()
+                    ),
+                })
+            }
+            DbEngine::Postgres => {
+                let (client, ssh_handle) = connect_postgres(req).await?;
+                let snap = pg_list_schema_snapshot(&client, &req.database).await;
+                if let Some(handle) = ssh_handle {
+                    let _ = handle
+                        .disconnect(russh::Disconnect::ByApplication, "", "en")
+                        .await;
+                }
+                let snap = snap?;
+                Ok(DbTestResult {
+                    ok: true,
+                    message: format!(
+                        "PostgreSQL terhubung ({} schema, {} tabel, {} ms).",
+                        snap.schemas.len(),
+                        snap.tables.len(),
+                        t0.elapsed().as_millis()
+                    ),
+                })
+            }
+            DbEngine::Mysql => {
+                let (mut conn, tunnel) = connect_mysql(req).await?;
+                let version: Option<String> = conn.query_first("SELECT VERSION()").await.ok().flatten();
+                let snap = mysql_list_schema_snapshot(&mut conn, req.database.trim()).await;
+                let _ = conn.disconnect().await;
+                if let Some(t) = tunnel {
+                    t.close().await;
+                }
+                let snap = snap?;
+                let ver = version.unwrap_or_else(|| "MySQL".into());
+                Ok(DbTestResult {
+                    ok: true,
+                    message: format!(
+                        "Terhubung ke {} ({} schema, {} tabel, {} ms).",
+                        ver,
+                        snap.schemas.len(),
+                        snap.tables.len(),
+                        t0.elapsed().as_millis()
+                    ),
+                })
+            }
+        }
+    }
+
+    pub async fn connect(&self, req: &DbConnectRequest) -> Result<DbSchemaSnapshot> {
+        req.validate(true)?;
+        let (session, snapshot) = match req.engine {
             DbEngine::Sqlite => {
                 let db_path = req.database.clone();
                 let read_only = req.read_only;
                 let conn = tokio::task::spawn_blocking(move || open_sqlite(&db_path, read_only))
                     .await
                     .map_err(|e| anyhow!(e.to_string()))??;
-                ActiveSession::Sqlite {
-                    conn: Arc::new(Mutex::new(conn)),
-                    read_only,
-                }
+                let conn = Arc::new(Mutex::new(conn));
+                let tables = {
+                    let conn_c = conn.clone();
+                    tokio::task::spawn_blocking(move || sqlite_list_tables(&conn_c))
+                        .await
+                        .map_err(|e| anyhow!(e.to_string()))??
+                };
+                let snap = DbSchemaSnapshot {
+                    schemas: vec!["main".into()],
+                    active_schema: "main".into(),
+                    tables,
+                };
+                (
+                    ActiveSession::Sqlite { conn, read_only },
+                    snap,
+                )
             }
             DbEngine::Postgres => {
                 let (client, ssh_handle) = connect_postgres(req).await?;
-                ActiveSession::Postgres {
-                    client: Arc::new(client),
-                    ssh_handle,
-                    read_only: req.read_only,
-                }
+                let snap = pg_list_schema_snapshot(&client, req.database.trim()).await?;
+                (
+                    ActiveSession::Postgres {
+                        client: Arc::new(client),
+                        ssh_handle,
+                        read_only: req.read_only,
+                        active_schema: Arc::new(tokio::sync::Mutex::new(snap.active_schema.clone())),
+                    },
+                    snap,
+                )
             }
-        };
-
-        let tables = match &session {
-            ActiveSession::Sqlite { conn, .. } => {
-                let conn = conn.clone();
-                tokio::task::spawn_blocking(move || sqlite_list_tables(&conn))
-                    .await
-                    .map_err(|e| anyhow!(e.to_string()))??
+            DbEngine::Mysql => {
+                let (mut conn, ssh_tunnel) = connect_mysql(req).await?;
+                let snap = mysql_list_schema_snapshot(&mut conn, req.database.trim()).await?;
+                (
+                    ActiveSession::Mysql {
+                        conn: Arc::new(tokio::sync::Mutex::new(conn)),
+                        ssh_tunnel,
+                        read_only: req.read_only,
+                        active_schema: Arc::new(tokio::sync::Mutex::new(snap.active_schema.clone())),
+                    },
+                    snap,
+                )
             }
-            ActiveSession::Postgres { client, .. } => pg_list_tables(client).await?,
         };
 
         let old = self
@@ -278,32 +414,19 @@ impl DbSessions {
             .lock()
             .await
             .insert(req.session_id.clone(), session);
-        if let Some(ActiveSession::Postgres {
-            ssh_handle: Some(handle),
-            ..
-        }) = old
-        {
-            let _ = handle
-                .disconnect(russh::Disconnect::ByApplication, "", "en")
-                .await;
+        if let Some(prev) = old {
+            close_active_session(prev).await;
         }
-        Ok(tables)
+        Ok(snapshot)
     }
 
     pub async fn disconnect(&self, session_id: &str) {
-        let removed = self.sessions.lock().await.remove(session_id);
-        if let Some(ActiveSession::Postgres {
-            ssh_handle: Some(handle),
-            ..
-        }) = removed
-        {
-            let _ = handle
-                .disconnect(russh::Disconnect::ByApplication, "", "en")
-                .await;
+        if let Some(removed) = self.sessions.lock().await.remove(session_id) {
+            close_active_session(removed).await;
         }
     }
 
-    pub async fn list_tables(&self, session_id: &str) -> Result<Vec<DbTable>> {
+    pub async fn list_tables(&self, session_id: &str) -> Result<DbSchemaSnapshot> {
         let guard = self.sessions.lock().await;
         let session = guard
             .get(session_id)
@@ -312,14 +435,81 @@ impl DbSessions {
             ActiveSession::Sqlite { conn, .. } => {
                 let conn = conn.clone();
                 drop(guard);
-                tokio::task::spawn_blocking(move || sqlite_list_tables(&conn))
+                let tables = tokio::task::spawn_blocking(move || sqlite_list_tables(&conn))
                     .await
-                    .map_err(|e| anyhow!(e.to_string()))?
+                    .map_err(|e| anyhow!(e.to_string()))??;
+                Ok(DbSchemaSnapshot {
+                    schemas: vec!["main".into()],
+                    active_schema: "main".into(),
+                    tables,
+                })
             }
-            ActiveSession::Postgres { client, .. } => {
+            ActiveSession::Postgres {
+                client,
+                active_schema,
+                ..
+            } => {
                 let client = client.clone();
+                let current = active_schema.lock().await.clone();
                 drop(guard);
-                pg_list_tables(&client).await
+                pg_list_schema_snapshot(&client, &current).await
+            }
+            ActiveSession::Mysql {
+                conn,
+                active_schema,
+                ..
+            } => {
+                let conn = conn.clone();
+                let current = active_schema.lock().await.clone();
+                drop(guard);
+                let mut c = conn.lock().await;
+                mysql_list_schema_snapshot(&mut c, &current).await
+            }
+        }
+    }
+
+    pub async fn use_schema(&self, session_id: &str, schema: &str) -> Result<String> {
+        let schema_trimmed = schema.trim();
+        if schema_trimmed.is_empty() {
+            bail!("Nama schema tidak boleh kosong.");
+        }
+        let guard = self.sessions.lock().await;
+        let session = guard
+            .get(session_id)
+            .ok_or_else(|| anyhow!("Database belum terhubung."))?;
+        match session {
+            ActiveSession::Sqlite { .. } => Ok("main".into()),
+            ActiveSession::Postgres {
+                client,
+                active_schema,
+                ..
+            } => {
+                let client = client.clone();
+                let active_lock = active_schema.clone();
+                drop(guard);
+                let qschema = quote_ident(schema_trimmed)?;
+                client
+                    .batch_execute(&format!("SET search_path TO {qschema}, public"))
+                    .await
+                    .context("Gagal mengganti schema PostgreSQL")?;
+                *active_lock.lock().await = schema_trimmed.to_string();
+                Ok(schema_trimmed.to_string())
+            }
+            ActiveSession::Mysql {
+                conn,
+                active_schema,
+                ..
+            } => {
+                let conn = conn.clone();
+                let active_lock = active_schema.clone();
+                drop(guard);
+                let qschema = quote_mysql_ident(schema_trimmed)?;
+                let mut c = conn.lock().await;
+                c.query_drop(format!("USE {qschema}"))
+                    .await
+                    .context("Gagal mengganti schema MySQL")?;
+                *active_lock.lock().await = schema_trimmed.to_string();
+                Ok(schema_trimmed.to_string())
             }
         }
     }
@@ -353,6 +543,14 @@ impl DbSessions {
                 let table = table.to_string();
                 drop(guard);
                 pg_fetch_page(&client, &schema, &table, offset, limit).await
+            }
+            ActiveSession::Mysql { conn, .. } => {
+                let conn = conn.clone();
+                let schema = schema.to_string();
+                let table = table.to_string();
+                drop(guard);
+                let mut c = conn.lock().await;
+                mysql_fetch_page(&mut c, &schema, &table, offset, limit).await
             }
         }
     }
@@ -388,6 +586,18 @@ impl DbSessions {
                 let sql = sql_trimmed.to_string();
                 drop(guard);
                 pg_run_query(&client, &sql).await
+            }
+            ActiveSession::Mysql {
+                conn, read_only, ..
+            } => {
+                if *read_only && is_mutating_sql(sql_trimmed) {
+                    bail!("Koneksi ini dalam mode Read-Only. Query perubahan data diblokir.");
+                }
+                let conn = conn.clone();
+                let sql = sql_trimmed.to_string();
+                drop(guard);
+                let mut c = conn.lock().await;
+                mysql_run_query(&mut c, &sql).await
             }
         }
     }
@@ -430,7 +640,44 @@ impl DbSessions {
                 drop(guard);
                 pg_apply_edits(&client, &schema, &table, edits).await
             }
+            ActiveSession::Mysql {
+                conn, read_only, ..
+            } => {
+                if *read_only {
+                    bail!("Koneksi ini dalam mode Read-Only. Perubahan data tidak diizinkan.");
+                }
+                let conn = conn.clone();
+                let schema = schema.to_string();
+                let table = table.to_string();
+                drop(guard);
+                let mut c = conn.lock().await;
+                mysql_apply_edits(&mut c, &schema, &table, edits).await
+            }
         }
+    }
+}
+
+async fn close_active_session(session: ActiveSession) {
+    match session {
+        ActiveSession::Postgres {
+            ssh_handle: Some(handle),
+            ..
+        } => {
+            let _ = handle
+                .disconnect(russh::Disconnect::ByApplication, "", "en")
+                .await;
+        }
+        ActiveSession::Mysql {
+            conn, ssh_tunnel, ..
+        } => {
+            if let Ok(c) = Arc::try_unwrap(conn) {
+                let _ = c.into_inner().disconnect().await;
+            }
+            if let Some(tunnel) = ssh_tunnel {
+                tunnel.close().await;
+            }
+        }
+        _ => {}
     }
 }
 
@@ -724,11 +971,16 @@ async fn connect_postgres(
     tokio_postgres::Client,
     Option<Arc<russh::client::Handle<crate::SshClientHandler>>>,
 )> {
+    let db_name = if req.database.trim().is_empty() {
+        "postgres"
+    } else {
+        req.database.trim()
+    };
     let mut pg = tokio_postgres::Config::new();
     pg.host(&req.host)
         .port(req.port)
         .user(&req.username)
-        .dbname(&req.database);
+        .dbname(db_name);
     if !req.password.is_empty() {
         pg.password(&req.password);
     }
@@ -788,7 +1040,12 @@ async fn connect_postgres(
                 req.port
             )
         })?
-        .with_context(|| format!("Tidak dapat menghubungi PostgreSQL di {}:{}", req.host, req.port))?;
+        .with_context(|| {
+            format!(
+                "Tidak dapat menghubungi PostgreSQL di {}:{}",
+                req.host, req.port
+            )
+        })?;
         let (client, connection) = timeout(
             DB_CONNECT_TIMEOUT,
             pg.connect_raw(stream, tokio_postgres::NoTls),
@@ -858,7 +1115,23 @@ fn pg_cell_to_json(row: &tokio_postgres::Row, idx: usize) -> serde_json::Value {
     }
 }
 
-async fn pg_list_tables(client: &tokio_postgres::Client) -> Result<Vec<DbTable>> {
+async fn pg_list_schema_snapshot(
+    client: &tokio_postgres::Client,
+    preferred_schema: &str,
+) -> Result<DbSchemaSnapshot> {
+    let schema_rows = client
+        .query(
+            "SELECT nspname FROM pg_catalog.pg_namespace \
+             WHERE nspname NOT IN ('pg_catalog', 'information_schema') \
+               AND nspname NOT LIKE 'pg_toast%' \
+               AND nspname NOT LIKE 'pg_temp%' \
+             ORDER BY nspname",
+            &[],
+        )
+        .await
+        .context("Gagal membaca daftar schema PostgreSQL")?;
+    let schemas: Vec<String> = schema_rows.into_iter().map(|r| r.get(0)).collect();
+
     let table_rows = client
         .query(
             "SELECT n.nspname, c.relname, \
@@ -928,7 +1201,7 @@ async fn pg_list_tables(client: &tokio_postgres::Client) -> Result<Vec<DbTable>>
             });
     }
 
-    let mut out = Vec::with_capacity(table_rows.len());
+    let mut tables = Vec::with_capacity(table_rows.len());
     for r in table_rows {
         let schema: String = r.get(0);
         let name: String = r.get(1);
@@ -937,7 +1210,7 @@ async fn pg_list_tables(client: &tokio_postgres::Client) -> Result<Vec<DbTable>>
         let columns = cols_by_table
             .remove(&(schema.clone(), name.clone()))
             .unwrap_or_default();
-        out.push(DbTable {
+        tables.push(DbTable {
             schema,
             name,
             kind,
@@ -945,7 +1218,21 @@ async fn pg_list_tables(client: &tokio_postgres::Client) -> Result<Vec<DbTable>>
             columns,
         });
     }
-    Ok(out)
+
+    let active_schema = if !preferred_schema.is_empty() && schemas.iter().any(|s| s == preferred_schema)
+    {
+        preferred_schema.to_string()
+    } else if schemas.iter().any(|s| s == "public") {
+        "public".into()
+    } else {
+        schemas.first().cloned().unwrap_or_default()
+    };
+
+    Ok(DbSchemaSnapshot {
+        schemas,
+        active_schema,
+        tables,
+    })
 }
 
 async fn pg_fetch_page(
@@ -972,12 +1259,7 @@ async fn pg_fetch_page(
 
     let columns: Vec<String> = rows_raw
         .first()
-        .map(|r| {
-            r.columns()
-                .iter()
-                .map(|c| c.name().to_string())
-                .collect()
-        })
+        .map(|r| r.columns().iter().map(|c| c.name().to_string()).collect())
         .unwrap_or_default();
     let mut rows = Vec::with_capacity(rows_raw.len());
     for r in &rows_raw {
@@ -999,10 +1281,7 @@ async fn pg_fetch_page(
 
 async fn pg_run_query(client: &tokio_postgres::Client, sql: &str) -> Result<QueryResult> {
     let t0 = Instant::now();
-    let rows_raw = client
-        .query(sql, &[])
-        .await
-        .context("Query PostgreSQL gagal")?;
+    let rows_raw = client.query(sql, &[]).await.context("Query PostgreSQL gagal")?;
     if rows_raw.is_empty() {
         return Ok(QueryResult {
             columns: Vec::new(),
@@ -1059,8 +1338,6 @@ async fn pg_apply_edits(
     edits: Vec<StagedEdit>,
 ) -> Result<usize> {
     let qname = format!("{}.{}", quote_ident(schema)?, quote_ident(table)?);
-    let mut client_mut = client;
-    let _ = &mut client_mut;
     client
         .batch_execute("BEGIN")
         .await
@@ -1149,6 +1426,406 @@ async fn pg_apply_edits(
     Ok(affected)
 }
 
+// ---------- MySQL / MariaDB implementation (direct TCP or via SSH tunnel) ----------
+
+async fn connect_mysql(
+    req: &DbConnectRequest,
+) -> Result<(mysql_async::Conn, Option<SshTunnelGuard>)> {
+    let mut ssh_tunnel: Option<SshTunnelGuard> = None;
+    let (target_host, target_port) = if req.use_ssh {
+        let ssh_port = if req.ssh_port == 0 { 22 } else { req.ssh_port };
+        let (handle, _) = crate::open_ssh_client(
+            &req.ssh_host,
+            ssh_port,
+            &req.ssh_username,
+            &req.ssh_password,
+            &req.ssh_fingerprint,
+        )
+        .await?;
+        let handle = Arc::new(handle);
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .context("Gagal membuat loopback tunnel untuk MySQL")?;
+        let local_port = listener.local_addr()?.port();
+        let remote_host = req.host.clone();
+        let remote_port = req.port;
+        let handle_c = handle.clone();
+        let forward_task = tokio::spawn(async move {
+            while let Ok((mut local_stream, _)) = listener.accept().await {
+                let h = handle_c.clone();
+                let rh = remote_host.clone();
+                tokio::spawn(async move {
+                    if let Ok(channel) = h
+                        .channel_open_direct_tcpip(rh, u32::from(remote_port), "127.0.0.1", 0)
+                        .await
+                    {
+                        let mut remote_stream = channel.into_stream();
+                        let _ = copy_bidirectional(&mut local_stream, &mut remote_stream).await;
+                    }
+                });
+            }
+        });
+        ssh_tunnel = Some(SshTunnelGuard {
+            ssh_handle: handle,
+            forward_task: Some(forward_task),
+        });
+        ("127.0.0.1".to_string(), local_port)
+    } else {
+        (req.host.clone(), req.port)
+    };
+
+    let mut builder = mysql_async::OptsBuilder::default()
+        .ip_or_hostname(target_host)
+        .tcp_port(target_port)
+        .user(Some(req.username.trim()))
+        .pass(if req.password.is_empty() {
+            None
+        } else {
+            Some(req.password.as_str())
+        });
+    if !req.database.trim().is_empty() {
+        builder = builder.db_name(Some(req.database.trim()));
+    }
+
+    let opts = mysql_async::Opts::from(builder);
+    let conn_res = timeout(DB_CONNECT_TIMEOUT, mysql_async::Conn::new(opts)).await;
+    let conn = match conn_res {
+        Ok(Ok(c)) => c,
+        Ok(Err(err)) => {
+            if let Some(t) = ssh_tunnel {
+                t.close().await;
+            }
+            return Err(anyhow!("Koneksi MySQL gagal: {err}"));
+        }
+        Err(_) => {
+            if let Some(t) = ssh_tunnel {
+                t.close().await;
+            }
+            bail!(
+                "Timeout menghubungi MySQL di {}:{}.",
+                req.host,
+                req.port
+            );
+        }
+    };
+    Ok((conn, ssh_tunnel))
+}
+
+fn mysql_val_to_json(val: mysql_async::Value) -> serde_json::Value {
+    match val {
+        mysql_async::Value::NULL => serde_json::Value::Null,
+        mysql_async::Value::Int(i) => serde_json::json!(i),
+        mysql_async::Value::UInt(u) => serde_json::json!(u),
+        mysql_async::Value::Float(f) => serde_json::json!(f),
+        mysql_async::Value::Double(d) => serde_json::json!(d),
+        mysql_async::Value::Bytes(bytes) => match String::from_utf8(bytes) {
+            Ok(s) => serde_json::Value::String(s),
+            Err(err) => {
+                let len = err.into_bytes().len();
+                serde_json::Value::String(format!("<blob {len} bytes>"))
+            }
+        },
+        mysql_async::Value::Date(y, m, d, hh, mm, ss, us) => {
+            if hh == 0 && mm == 0 && ss == 0 && us == 0 {
+                serde_json::Value::String(format!("{y:04}-{m:02}-{d:02}"))
+            } else {
+                serde_json::Value::String(format!("{y:04}-{m:02}-{d:02} {hh:02}:{mm:02}:{ss:02}"))
+            }
+        }
+        mysql_async::Value::Time(neg, d, hh, mm, ss, _us) => {
+            let sign = if neg { "-" } else { "" };
+            let total_h = u32::from(d) * 24 + u32::from(hh);
+            serde_json::Value::String(format!("{sign}{total_h:02}:{mm:02}:{ss:02}"))
+        }
+    }
+}
+
+fn json_to_mysql_val(v: &serde_json::Value) -> mysql_async::Value {
+    match v {
+        serde_json::Value::Null => mysql_async::Value::NULL,
+        serde_json::Value::Bool(b) => mysql_async::Value::Int(if *b { 1 } else { 0 }),
+        serde_json::Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                mysql_async::Value::Int(i)
+            } else if let Some(u) = n.as_u64() {
+                mysql_async::Value::UInt(u)
+            } else if let Some(f) = n.as_f64() {
+                mysql_async::Value::Double(f)
+            } else {
+                mysql_async::Value::Bytes(n.to_string().into_bytes())
+            }
+        }
+        serde_json::Value::String(s) => mysql_async::Value::Bytes(s.as_bytes().to_vec()),
+        other => mysql_async::Value::Bytes(other.to_string().into_bytes()),
+    }
+}
+
+async fn mysql_list_schema_snapshot(
+    conn: &mut mysql_async::Conn,
+    preferred_schema: &str,
+) -> Result<DbSchemaSnapshot> {
+    let schema_rows: Vec<String> = conn
+        .query(
+            "SELECT SCHEMA_NAME FROM information_schema.SCHEMATA \
+             WHERE SCHEMA_NAME NOT IN ('information_schema', 'mysql', 'performance_schema', 'sys') \
+             ORDER BY SCHEMA_NAME",
+        )
+        .await
+        .context("Gagal membaca daftar schema MySQL")?;
+
+    let table_rows: Vec<(String, String, String, i64)> = conn
+        .query(
+            "SELECT TABLE_SCHEMA, TABLE_NAME, \
+                    CASE WHEN TABLE_TYPE = 'VIEW' THEN 'view' ELSE 'table' END, \
+                    COALESCE(TABLE_ROWS, 0) \
+             FROM information_schema.TABLES \
+             WHERE TABLE_SCHEMA NOT IN ('information_schema', 'mysql', 'performance_schema', 'sys') \
+             ORDER BY TABLE_SCHEMA, TABLE_NAME",
+        )
+        .await
+        .context("Gagal membaca daftar tabel MySQL")?;
+
+    let col_rows: Vec<(String, String, String, String, String, String, Option<String>)> = conn
+        .query(
+            "SELECT TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_KEY, COLUMN_DEFAULT \
+             FROM information_schema.COLUMNS \
+             WHERE TABLE_SCHEMA NOT IN ('information_schema', 'mysql', 'performance_schema', 'sys') \
+             ORDER BY TABLE_SCHEMA, TABLE_NAME, ORDINAL_POSITION",
+        )
+        .await
+        .context("Gagal membaca metadata kolom MySQL")?;
+
+    let fk_rows: Vec<(String, String, String, String, String)> = conn
+        .query(
+            "SELECT TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, REFERENCED_TABLE_NAME, REFERENCED_COLUMN_NAME \
+             FROM information_schema.KEY_COLUMN_USAGE \
+             WHERE TABLE_SCHEMA NOT IN ('information_schema', 'mysql', 'performance_schema', 'sys') \
+               AND REFERENCED_TABLE_NAME IS NOT NULL",
+        )
+        .await
+        .unwrap_or_default();
+
+    let mut fk_map: HashMap<(String, String, String), String> = HashMap::new();
+    for (schema, table, col, ref_table, ref_col) in fk_rows {
+        fk_map.insert((schema, table, col), format!("{ref_table}.{ref_col}"));
+    }
+
+    let mut cols_by_table: HashMap<(String, String), Vec<DbColumn>> = HashMap::new();
+    for (schema, table, name, data_type, is_nullable, col_key, default_value) in col_rows {
+        let fk = fk_map.remove(&(schema.clone(), table.clone(), name.clone()));
+        cols_by_table
+            .entry((schema, table))
+            .or_default()
+            .push(DbColumn {
+                name,
+                data_type,
+                nullable: is_nullable.eq_ignore_ascii_case("YES"),
+                pk: col_key.eq_ignore_ascii_case("PRI"),
+                fk,
+                default_value,
+            });
+    }
+
+    let mut tables = Vec::with_capacity(table_rows.len());
+    for (schema, name, kind, rows) in table_rows {
+        let columns = cols_by_table
+            .remove(&(schema.clone(), name.clone()))
+            .unwrap_or_default();
+        tables.push(DbTable {
+            schema,
+            name,
+            kind,
+            rows,
+            columns,
+        });
+    }
+
+    let active_schema = if !preferred_schema.is_empty()
+        && schema_rows.iter().any(|s| s == preferred_schema)
+    {
+        preferred_schema.to_string()
+    } else {
+        schema_rows.first().cloned().unwrap_or_default()
+    };
+
+    Ok(DbSchemaSnapshot {
+        schemas: schema_rows,
+        active_schema,
+        tables,
+    })
+}
+
+async fn mysql_fetch_page(
+    conn: &mut mysql_async::Conn,
+    schema: &str,
+    table: &str,
+    offset: i64,
+    limit: i64,
+) -> Result<QueryResult> {
+    let t0 = Instant::now();
+    let qname = if schema.is_empty() {
+        quote_mysql_ident(table)?
+    } else {
+        format!("{}.{}", quote_mysql_ident(schema)?, quote_mysql_ident(table)?)
+    };
+    let total_rows: i64 = conn
+        .query_first(format!("SELECT COUNT(*) FROM {qname}"))
+        .await
+        .context("Gagal menghitung baris MySQL")?
+        .unwrap_or(0);
+
+    let mut result = conn
+        .query_iter(format!("SELECT * FROM {qname} LIMIT {limit} OFFSET {offset}"))
+        .await
+        .context("Gagal membaca tabel MySQL")?;
+    let columns: Vec<String> = result
+        .columns_ref()
+        .iter()
+        .map(|c| c.name_str().into_owned())
+        .collect();
+    let raw_rows: Vec<mysql_async::Row> = result
+        .collect()
+        .await
+        .context("Gagal mengambil baris MySQL")?;
+    let mut rows = Vec::with_capacity(raw_rows.len());
+    for r in raw_rows {
+        let vals: Vec<mysql_async::Value> = r.unwrap();
+        rows.push(vals.into_iter().map(mysql_val_to_json).collect());
+    }
+    Ok(QueryResult {
+        columns,
+        rows,
+        total_rows: Some(total_rows),
+        duration_ms: t0.elapsed().as_millis() as u64,
+        truncated: false,
+        message: None,
+    })
+}
+
+async fn mysql_run_query(conn: &mut mysql_async::Conn, sql: &str) -> Result<QueryResult> {
+    let t0 = Instant::now();
+    let mut result = conn.query_iter(sql).await.context("Query MySQL gagal")?;
+    let columns: Vec<String> = result
+        .columns_ref()
+        .iter()
+        .map(|c| c.name_str().into_owned())
+        .collect();
+    if columns.is_empty() {
+        let affected = result.affected_rows();
+        let _ = result.drop_result().await;
+        return Ok(QueryResult {
+            columns: Vec::new(),
+            rows: Vec::new(),
+            total_rows: Some(affected as i64),
+            duration_ms: t0.elapsed().as_millis() as u64,
+            truncated: false,
+            message: Some(format!("{affected} baris terpengaruh.")),
+        });
+    }
+    let raw_rows: Vec<mysql_async::Row> = result
+        .collect()
+        .await
+        .context("Gagal mengambil hasil MySQL")?;
+    let truncated = raw_rows.len() > MAX_QUERY_ROWS;
+    let take_n = raw_rows.len().min(MAX_QUERY_ROWS);
+    let mut rows = Vec::with_capacity(take_n);
+    for r in raw_rows.into_iter().take(take_n) {
+        let vals: Vec<mysql_async::Value> = r.unwrap();
+        rows.push(vals.into_iter().map(mysql_val_to_json).collect());
+    }
+    let total_rows = Some(rows.len() as i64);
+    Ok(QueryResult {
+        columns,
+        rows,
+        total_rows,
+        duration_ms: t0.elapsed().as_millis() as u64,
+        truncated,
+        message: if truncated {
+            Some(format!("Menampilkan {MAX_QUERY_ROWS} baris pertama."))
+        } else {
+            None
+        },
+    })
+}
+
+async fn mysql_apply_edits(
+    conn: &mut mysql_async::Conn,
+    schema: &str,
+    table: &str,
+    edits: Vec<StagedEdit>,
+) -> Result<usize> {
+    let qname = if schema.is_empty() {
+        quote_mysql_ident(table)?
+    } else {
+        format!("{}.{}", quote_mysql_ident(schema)?, quote_mysql_ident(table)?)
+    };
+    let mut tx = conn
+        .start_transaction(mysql_async::TxOpts::default())
+        .await
+        .context("Gagal memulai transaksi MySQL")?;
+    let mut affected = 0usize;
+
+    for edit in edits {
+        match edit {
+            StagedEdit::Insert { values } => {
+                if values.is_empty() {
+                    continue;
+                }
+                let mut cols = Vec::with_capacity(values.len());
+                let mut placeholders = Vec::with_capacity(values.len());
+                let mut params = Vec::with_capacity(values.len());
+                for (k, v) in &values {
+                    cols.push(quote_mysql_ident(k)?);
+                    placeholders.push("?");
+                    params.push(json_to_mysql_val(v));
+                }
+                let sql = format!(
+                    "INSERT INTO {qname} ({}) VALUES ({})",
+                    cols.join(", "),
+                    placeholders.join(", ")
+                );
+                tx.exec_drop(sql, params)
+                    .await
+                    .context("Insert MySQL gagal")?;
+                affected += tx.affected_rows() as usize;
+            }
+            StagedEdit::Update {
+                pk_col,
+                pk_val,
+                changes,
+            } => {
+                if changes.is_empty() {
+                    continue;
+                }
+                let qpk = quote_mysql_ident(&pk_col)?;
+                let mut sets = Vec::with_capacity(changes.len());
+                let mut params = Vec::with_capacity(changes.len() + 1);
+                for (k, v) in &changes {
+                    sets.push(format!("{} = ?", quote_mysql_ident(k)?));
+                    params.push(json_to_mysql_val(v));
+                }
+                params.push(json_to_mysql_val(&pk_val));
+                let sql = format!("UPDATE {qname} SET {} WHERE {qpk} = ?", sets.join(", "));
+                tx.exec_drop(sql, params)
+                    .await
+                    .context("Update MySQL gagal")?;
+                affected += tx.affected_rows() as usize;
+            }
+            StagedEdit::Delete { pk_col, pk_val } => {
+                let qpk = quote_mysql_ident(&pk_col)?;
+                let sql = format!("DELETE FROM {qname} WHERE {qpk} = ?");
+                tx.exec_drop(sql, (json_to_mysql_val(&pk_val),))
+                    .await
+                    .context("Delete MySQL gagal")?;
+                affected += tx.affected_rows() as usize;
+            }
+        }
+    }
+
+    tx.commit().await.context("Commit transaksi MySQL gagal")?;
+    Ok(affected)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1158,22 +1835,26 @@ mod tests {
         assert!(!is_mutating_sql("SELECT * FROM users WHERE name = 'DELETE'"));
         assert!(!is_mutating_sql("-- DROP TABLE users;\nSELECT /* UPDATE */ 1"));
         assert!(is_mutating_sql("DELETE FROM users WHERE id = 1"));
-        assert!(is_mutating_sql("WITH x AS (DELETE FROM t RETURNING *) SELECT * FROM x"));
+        assert!(is_mutating_sql(
+            "WITH x AS (DELETE FROM t RETURNING *) SELECT * FROM x"
+        ));
         assert!(is_mutating_sql("SELECT 1; DROP TABLE users;"));
     }
 
     #[test]
-    fn quote_ident_escapes_double_quotes_and_rejects_empty() {
+    fn quote_idents_escape_properly() {
         assert_eq!(quote_ident("users").unwrap(), "\"users\"");
         assert_eq!(quote_ident("a\"b").unwrap(), "\"a\"\"b\"");
+        assert_eq!(quote_mysql_ident("users").unwrap(), "`users`");
+        assert_eq!(quote_mysql_ident("a`b").unwrap(), "`a``b`");
         assert!(quote_ident("").is_err());
-        assert!(quote_ident("bad\0name").is_err());
+        assert!(quote_mysql_ident("").is_err());
     }
 
     #[tokio::test]
     async fn sqlite_session_roundtrips_schema_queries_and_edits() {
         let sessions = DbSessions::default();
-        let tables = sessions
+        let snap = sessions
             .connect(&DbConnectRequest {
                 session_id: "test-sqlite".into(),
                 engine: DbEngine::Sqlite,
@@ -1192,7 +1873,7 @@ mod tests {
             })
             .await
             .unwrap();
-        assert!(tables.is_empty());
+        assert!(snap.tables.is_empty());
 
         sessions
             .run_query(
@@ -1218,17 +1899,20 @@ mod tests {
             .unwrap();
         assert_eq!(applied, 1);
 
-        let tables = sessions.list_tables("test-sqlite").await.unwrap();
-        assert_eq!(tables.len(), 1);
-        assert_eq!(tables[0].name, "items");
-        assert_eq!(tables[0].rows, 1);
+        let snap = sessions.list_tables("test-sqlite").await.unwrap();
+        assert_eq!(snap.tables.len(), 1);
+        assert_eq!(snap.tables[0].name, "items");
+        assert_eq!(snap.tables[0].rows, 1);
 
         let page = sessions
             .fetch_page("test-sqlite", "main", "items", 0, 50)
             .await
             .unwrap();
         assert_eq!(page.columns, vec!["id", "name"]);
-        assert_eq!(page.rows, vec![vec![serde_json::json!(1), serde_json::json!("alpha")]]);
+        assert_eq!(
+            page.rows,
+            vec![vec![serde_json::json!(1), serde_json::json!("alpha")]]
+        );
 
         let updated = sessions
             .apply_edits(

@@ -1,6 +1,6 @@
 [package]
 name = "rdpwebsite"
-version = "0.1.23"
+version = "0.1.24"
 edition = "2024"
 
 [dependencies]
@@ -26,6 +26,7 @@ tower-http = { version = "0.6", features = ["fs", "set-header"] }
 url = "2.5"
 rusqlite = { version = "0.32", features = ["bundled"] }
 tokio-postgres = "0.7"
+mysql_async = { version = "0.37", default-features = false, features = ["default-rustls-ring"] }
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
 rustls-native-certs = "0.8"

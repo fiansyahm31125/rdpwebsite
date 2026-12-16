@@ -1977,6 +1977,7 @@ function ProtocolIcon({ protocol }) {
     case 'webdav':
       return <Globe size={17}/>;
     case 's3':
+    case 'mysql':
     case 'postgres':
     case 'sqlite':
       return <Database size={17}/>;
@@ -2058,7 +2059,7 @@ function AppearanceDialog({ appearance, setAppearance, close }) {
 }
 
 function ProfileForm({ profile, mode = 'computer', save, remove, close }) {
-  const initialProto = profile ? protocolOf(profile) : (mode === 'database' ? 'postgres' : 'rdp');
+  const initialProto = profile ? protocolOf(profile) : (mode === 'database' ? 'mysql' : 'rdp');
   const [form, setForm] = useState({
     ...defaults,
     ...profile,
@@ -2066,6 +2067,7 @@ function ProfileForm({ profile, mode = 'computer', save, remove, close }) {
     port: profile?.port ?? defaultPortForProtocol(initialProto, profile?.ftpSecurity),
   });
   const [error, setError] = useState('');
+  const [dbTest, setDbTest] = useState(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [probe, setProbe] = useState(null);
   const request = useRef(null);
@@ -2078,9 +2080,11 @@ function ProfileForm({ profile, mode = 'computer', save, remove, close }) {
   const isFtp = proto === 'ftp';
   const isWebDav = proto === 'webdav';
   const isS3 = proto === 's3';
+  const isMysql = proto === 'mysql';
   const isPostgres = proto === 'postgres';
+  const isDbServer = isMysql || isPostgres;
   const isSqlite = proto === 'sqlite';
-  const isDb = isPostgres || isSqlite;
+  const isDb = isDbServer || isSqlite;
   const availableProtocols = isDb || mode === 'database' ? DB_PROTOCOLS : PROTOCOLS;
 
   useEffect(() => () => request.current?.abort(), []);
@@ -2130,7 +2134,39 @@ function ProfileForm({ profile, mode = 'computer', save, remove, close }) {
     }
   }
 
-  return <Dialog title={profile?.id ? 'Edit koneksi' : (isDb ? 'Koneksi database baru' : 'Koneksi baru')} subtitle={isDb ? 'Pilih mesin database (PostgreSQL atau SQLite).' : 'Pilih protokol remote desktop, terminal, atau file manager.'} close={close}>
+  async function testDbConnection() {
+    setError('');
+    setDbTest({ pending: true });
+    try {
+      const portNum = Number(form.port || defaultPortForProtocol(proto));
+      const response = await fetch(new URL('/api/db/test', window.__RDP_GATEWAY__ || location.href), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          engine: proto,
+          host: form.host.trim(),
+          port: isSqlite ? 0 : portNum,
+          database: form.database.trim(),
+          username: form.username.trim(),
+          password: form.savedPassword || '',
+          readOnly: Boolean(form.readOnly),
+          useSsh: isDbServer && Boolean(form.useSsh),
+          sshHost: form.sshHost.trim(),
+          sshPort: Number(form.sshPort || 22) || 22,
+          sshUsername: form.sshUsername.trim(),
+          sshPassword: form.savedSshPassword || '',
+          sshFingerprint: form.sshFingerprint.trim(),
+        }),
+      });
+      if (!response.ok) throw new Error((await response.text()).trim() || 'Tes koneksi gagal.');
+      const data = await response.json();
+      setDbTest({ ok: true, message: data.message || 'Koneksi berhasil.' });
+    } catch (failure) {
+      setDbTest({ ok: false, message: failure?.message || 'Tes koneksi gagal.' });
+    }
+  }
+
+  return <Dialog title={profile?.id ? 'Edit koneksi' : (isDb ? 'Manage Database Connection' : 'Koneksi baru')} subtitle={isDb ? 'Pilih MySQL, PostgreSQL, atau SQLite (Default Schema opsional).' : 'Pilih protokol remote desktop, terminal, atau file manager.'} close={close}>
     <form onSubmit={event => {
       event.preventDefault();
       const host = form.host.trim();
@@ -2179,21 +2215,17 @@ function ProfileForm({ profile, mode = 'computer', save, remove, close }) {
           setError('Isi Host/IP dan Port (1–65535) dengan benar.');
           return;
         }
-        if ((isRdp || isSshFamily || isPostgres) && !username) {
+        if ((isRdp || isSshFamily || isDbServer) && !username) {
           setError('Username wajib diisi untuk protokol ini.');
           return;
         }
-        if (isPostgres && !form.database.trim()) {
-          setError('Nama database PostgreSQL wajib diisi.');
-          return;
-        }
       }
-      if ((isVnc || isPostgres) && form.useSsh && (!sshUsername || !Number.isInteger(sshPortNum) || sshPortNum < 1 || sshPortNum > 65535)) {
+      if ((isVnc || isDbServer) && form.useSsh && (!sshUsername || !Number.isInteger(sshPortNum) || sshPortNum < 1 || sshPortNum > 65535)) {
         setError('Isi Username SSH dan Port SSH (1–65535) dengan benar.');
         return;
       }
-      if (isPostgres && form.useSsh && !form.sshHost.trim()) {
-        setError('Isi Host SSH untuk tunnel PostgreSQL.');
+      if (isDbServer && form.useSsh && !form.sshHost.trim()) {
+        setError('Isi Host SSH untuk tunnel database.');
         return;
       }
 
@@ -2213,11 +2245,11 @@ function ProfileForm({ profile, mode = 'computer', save, remove, close }) {
         zoom: normalizeZoom(form.zoom),
         resolutionPinned: true,
         viewOnly: isVnc ? Boolean(form.viewOnly) : false,
-        useSsh: isVnc || isPostgres ? Boolean(form.useSsh) : false,
-        sshHost: isPostgres && form.useSsh ? form.sshHost.trim() : '',
-        sshPort: (isVnc || isPostgres) && form.useSsh ? String(sshPortNum) : '22',
-        sshUsername: (isVnc || isPostgres) && form.useSsh ? sshUsername : '',
-        sshFingerprint: ((isVnc || isPostgres) && form.useSsh) || isSshFamily ? form.sshFingerprint.trim() : '',
+        useSsh: isVnc || isDbServer ? Boolean(form.useSsh) : false,
+        sshHost: isDbServer && form.useSsh ? form.sshHost.trim() : '',
+        sshPort: (isVnc || isDbServer) && form.useSsh ? String(sshPortNum) : '22',
+        sshUsername: (isVnc || isDbServer) && form.useSsh ? sshUsername : '',
+        sshFingerprint: ((isVnc || isDbServer) && form.useSsh) || isSshFamily ? form.sshFingerprint.trim() : '',
         privateKey: isSshFamily ? (form.privateKey || '') : '',
         initialPath: proto === 'sftp' || isFtp ? form.initialPath.trim() : '',
         ftpSecurity: isFtp ? (form.ftpSecurity || 'plain') : 'plain',
@@ -2232,7 +2264,7 @@ function ProfileForm({ profile, mode = 'computer', save, remove, close }) {
         terminalFontSize: proto === 'ssh' ? (Number(form.terminalFontSize) || 14) : 14,
         savePassword: Boolean(form.savePassword),
         savedPassword: form.savePassword ? (form.savedPassword || '') : '',
-        savedSshPassword: form.savePassword && (isVnc || isPostgres) && form.useSsh ? (form.savedSshPassword || '') : '',
+        savedSshPassword: form.savePassword && (isVnc || isDbServer) && form.useSsh ? (form.savedSshPassword || '') : '',
         savedSessionToken: form.savePassword && isS3 ? (form.savedSessionToken || '') : '',
       });
     }}>
@@ -2253,7 +2285,7 @@ function ProfileForm({ profile, mode = 'computer', save, remove, close }) {
 
       <label>
         Nama koneksi
-        <input required placeholder={isPostgres ? 'Production DB' : isSqlite ? 'Local SQLite' : isChrome ? 'Browser Lokal' : isS3 ? 'Bucket Backup S3' : isWebDav ? 'Nextcloud WebDAV' : isSshFamily ? 'VPS Production' : isFtp ? 'FTP Server' : isVnc ? 'Server VNC' : 'PC kantor'} autoFocus {...field('name')}/>
+        <input required placeholder={isMysql ? 'laragon MySQL' : isPostgres ? 'Production DB' : isSqlite ? 'Local SQLite' : isChrome ? 'Browser Lokal' : isS3 ? 'Bucket Backup S3' : isWebDav ? 'Nextcloud WebDAV' : isSshFamily ? 'VPS Production' : isFtp ? 'FTP Server' : isVnc ? 'Server VNC' : 'PC kantor'} autoFocus {...field('name')}/>
       </label>
 
       {isSqlite && <>
@@ -2302,18 +2334,18 @@ function ProfileForm({ profile, mode = 'computer', save, remove, close }) {
 
       {!isWebDav && !isS3 && !isSqlite && (
         <div className="fields host-fields">
-          <label>Host atau IP<input required placeholder={isPostgres ? '127.0.0.1' : '192.168.1.20'} {...field('host')}/></label>
+          <label>Hostname / IP<input required placeholder={isDbServer ? '127.0.0.1' : '192.168.1.20'} {...field('host')}/></label>
           <label>{isVnc && form.useSsh ? <>Port VNC <small>server</small></> : 'Port'}<input required type="number" min="1" max="65535" {...field('port')}/></label>
         </div>
       )}
 
-      {isPostgres && <>
+      {isDbServer && <>
         <div className="fields">
-          <label>Nama Database<input required placeholder="postgres" {...field('database')}/></label>
-          <label>Username<input required placeholder="postgres" {...field('username')}/></label>
+          <label>Username<input required placeholder={isMysql ? 'root' : 'postgres'} {...field('username')}/></label>
+          <label>Default Schema <small>opsional</small><input placeholder="Kosongkan untuk semua schema" {...field('database')}/></label>
         </div>
         <label className="checkbox-field"><input type="checkbox" checked={Boolean(form.readOnly)} onChange={e => setForm({ ...form, readOnly: e.target.checked })}/><span>Mode Read-Only (blokir INSERT/UPDATE/DELETE/DDL)</span></label>
-        <label className="checkbox-field"><input type="checkbox" checked={Boolean(form.useSsh)} onChange={e => setForm({ ...form, useSsh: e.target.checked, sshPort: form.sshPort || '22' })}/><span>Lewat SSH Tunnel</span></label>
+        <label className="checkbox-field"><input type="checkbox" checked={Boolean(form.useSsh)} onChange={e => setForm({ ...form, useSsh: e.target.checked, sshPort: form.sshPort || '22' })}/><span>Standard TCP/IP over SSH</span></label>
         {form.useSsh && <div className="ssh-box">
           <label>Host SSH<input required placeholder="bastion.example.com" {...field('sshHost')}/></label>
           <div className="fields host-fields">
@@ -2455,7 +2487,7 @@ function ProfileForm({ profile, mode = 'computer', save, remove, close }) {
         </label>
       )}
 
-      {!isChrome && (
+      {!isChrome && !isSqlite && (
         <label className="checkbox-field">
           <input type="checkbox" checked={Boolean(form.savePassword)} onChange={event => {
             const checked = event.target.checked;
@@ -2469,21 +2501,24 @@ function ProfileForm({ profile, mode = 'computer', save, remove, close }) {
         </label>
       )}
 
-      {!isChrome && form.savePassword && <div className="ssh-box">
-        {isVnc && form.useSsh ? <>
+      {!isChrome && !isSqlite && form.savePassword && <div className="ssh-box">
+        {(isVnc || isDbServer) && form.useSsh ? <>
           <label>Password SSH <small>opsional</small><input type="password" autoComplete="off" placeholder="Biarkan kosong jika diisi saat konek" {...field('savedSshPassword')}/></label>
-          <label>Password VNC <small>opsional</small><input type="password" autoComplete="off" placeholder="Opsional" {...field('savedPassword')}/></label>
+          <label>{isMysql ? 'Password MySQL' : isPostgres ? 'Password PostgreSQL' : 'Password VNC'} <small>opsional</small><input type="password" autoComplete="off" placeholder="Opsional" {...field('savedPassword')}/></label>
         </> : isS3 ? <>
           <label>Secret Access Key S3<input type="password" autoComplete="off" placeholder="Secret key…" {...field('savedPassword')}/></label>
           <label>Session Token STS <small>opsional</small><input type="password" autoComplete="off" placeholder="Kosongkan jika bukan credential sementara" {...field('savedSessionToken')}/></label>
         </> : (
-          <label>{isSshFamily ? (form.privateKey?.trim() ? 'Passphrase Key SSH' : 'Password SSH') : isVnc ? 'Password VNC' : isFtp ? 'Password FTP' : isWebDav ? 'Password WebDAV' : 'Password RDP'} <small>opsional</small><input type="password" autoComplete="off" placeholder="Biarkan kosong jika diisi saat konek" {...field('savedPassword')}/></label>
+          <label>{isSshFamily ? (form.privateKey?.trim() ? 'Passphrase Key SSH' : 'Password SSH') : isVnc ? 'Password VNC' : isMysql ? 'Password MySQL' : isPostgres ? 'Password PostgreSQL' : isFtp ? 'Password FTP' : isWebDav ? 'Password WebDAV' : 'Password RDP'} <small>opsional</small><input type="password" autoComplete="off" placeholder="Biarkan kosong jika diisi saat konek" {...field('savedPassword')}/></label>
         )}
         <small>Kredensial disimpan di penyimpanan lokal perangkat ini saja.</small>
       </div>}
 
+      {dbTest && !dbTest.pending && (
+        <p role="status" className={dbTest.ok ? 'db-test-ok' : 'form-error'}>{dbTest.message}</p>
+      )}
       {error && <p role="alert" className="form-error">{error}</p>}
-      <footer>{profile?.id && <button type="button" className="danger" onClick={() => confirmDelete ? remove() : setConfirmDelete(true)}><Trash2 size={16}/> {confirmDelete ? 'Konfirmasi hapus' : 'Hapus'}</button>}<button type="button" onClick={close}>Batal</button><button type="submit" className="primary">Simpan koneksi</button></footer>
+      <footer>{profile?.id && <button type="button" className="danger" onClick={() => confirmDelete ? remove() : setConfirmDelete(true)}><Trash2 size={16}/> {confirmDelete ? 'Konfirmasi hapus' : 'Hapus'}</button>}{isDb && <button type="button" onClick={testDbConnection} disabled={Boolean(dbTest?.pending)}>{dbTest?.pending ? 'Menguji…' : 'Test Connection'}</button>}<button type="button" onClick={close}>Batal</button><button type="submit" className="primary">Simpan koneksi</button></footer>
     </form>
   </Dialog>;
 }
@@ -2491,8 +2526,10 @@ function ProfileForm({ profile, mode = 'computer', save, remove, close }) {
 function ConnectForm({ profile, start, close }) {
   const proto = protocolOf(profile);
   const isVnc = proto === 'vnc';
+  const isMysql = proto === 'mysql';
   const isPostgres = proto === 'postgres';
-  const viaSsh = (isVnc || isPostgres) && Boolean(profile.useSsh);
+  const isDbServer = isMysql || isPostgres;
+  const viaSsh = (isVnc || isDbServer) && Boolean(profile.useSsh);
   const isSshFamily = proto === 'ssh' || proto === 'sftp';
   const isFtp = proto === 'ftp';
   const isWebDav = proto === 'webdav';
@@ -2505,7 +2542,7 @@ function ConnectForm({ profile, start, close }) {
   const [remember, setRemember] = useState(() => Boolean(profile.savePassword));
 
   const subtitle = viaSsh
-    ? (isPostgres
+    ? (isDbServer
       ? `SSH ${profile.sshUsername}@${profile.sshHost}:${profile.sshPort || 22} → ${destination(profile)}`
       : `SSH ${profile.sshUsername}@${profile.host}:${profile.sshPort || 22} → VNC :${profile.port}`)
     : isS3
@@ -2518,13 +2555,15 @@ function ConnectForm({ profile, start, close }) {
       ? (hasPrivateKey ? <>Passphrase Key SSH <small>opsional jika key tanpa passphrase</small></> : 'Password SSH')
       : isVnc
         ? <>Password VNC <small>opsional jika tanpa password</small></>
-        : isPostgres
-          ? <>Password PostgreSQL <small>opsional jika trust/kosong</small></>
-          : isFtp
-            ? <>Password FTP <small>opsional untuk anonymous</small></>
-            : isWebDav
-              ? <>Password WebDAV <small>opsional</small></>
-              : 'Password RDP';
+        : isMysql
+          ? <>Password MySQL <small>opsional jika tanpa password</small></>
+          : isPostgres
+            ? <>Password PostgreSQL <small>opsional jika trust/kosong</small></>
+            : isFtp
+              ? <>Password FTP <small>opsional untuk anonymous</small></>
+              : isWebDav
+                ? <>Password WebDAV <small>opsional</small></>
+                : 'Password RDP';
 
   const requireMain = isS3 || (proto === 'rdp') || (isSshFamily && !hasPrivateKey);
 
@@ -3073,7 +3112,7 @@ function App() {
         </div>;
       })}</div>
       {filtered.length === 0 && <p className="side-empty">{modeProfiles.length ? 'Koneksi tidak ditemukan.' : (workspaceMode === 'database' ? 'Belum ada koneksi database.' : 'Belum ada koneksi tersimpan.')}</p>}
-      <div className="side-foot"><Cable size={15}/> {workspaceMode === 'database' ? 'PostgreSQL · SQLite · SSH Tunnel' : 'RDP · VNC · Browser · SSH · File'}</div>
+      <div className="side-foot"><Cable size={15}/> {workspaceMode === 'database' ? 'MySQL · PostgreSQL · SQLite' : 'RDP · VNC · Browser · SSH · File'}</div>
     </aside>
     <main className="workspace">
       <nav
@@ -3128,11 +3167,59 @@ function App() {
           </div>;
         })}
       </nav>
-      {selected === null && <div className="welcome">
+      {selected === null && workspaceMode === 'database' && (
+        <div className="wb-home">
+          <div className="wb-home-head">
+            <div>
+              <h2>Database Connections</h2>
+              <p>Pilih koneksi di bawah untuk membuka Workbench SQL &amp; Schema Navigator.</p>
+            </div>
+            <button type="button" className="primary" onClick={() => setDialog({ type: 'profile' })}><Plus size={16}/> Database baru</button>
+          </div>
+          {filtered.length === 0 ? (
+            <div className="wb-home-empty">
+              <Database size={36}/>
+              <p>{modeProfiles.length ? 'Koneksi database tidak ditemukan.' : 'Belum ada koneksi database. Tambahkan MySQL, PostgreSQL, atau SQLite.'}</p>
+            </div>
+          ) : (
+            <div className="wb-card-grid">
+              {filtered.map(profile => {
+                const proto = protocolOf(profile);
+                const badge = protocolBadge(profile);
+                return (
+                  <div className="wb-conn-card" key={profile.id}>
+                    <button
+                      type="button"
+                      className="wb-conn-main"
+                      onClick={() => proto === 'sqlite' ? start(profile) : setDialog({ type: 'connect', profile })}
+                    >
+                      <div className="wb-conn-title">
+                        <strong>{profile.name}</strong>
+                        <span className={'proto-badge ' + proto}>{badge}</span>
+                      </div>
+                      <small>{profile.username || (proto === 'sqlite' ? 'local' : 'user')}</small>
+                      <small>{destination(profile)}</small>
+                    </button>
+                    <button
+                      type="button"
+                      className="icon-btn wb-conn-edit"
+                      title="Edit koneksi"
+                      onClick={() => setDialog({ type: 'profile', profile })}
+                    >
+                      <Pencil size={14}/>
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
+      {selected === null && workspaceMode !== 'database' && <div className="welcome">
         <div className="welcome-icon"><ShellCrabLogo size={54}/><span/></div>
         <h1>ShellCrab</h1>
-        <p>{modeProfiles.length ? (workspaceMode === 'database' ? 'Pilih koneksi database di sidebar untuk membuka data grid dan SQL editor.' : 'Pilih koneksi di sidebar untuk membuka desktop, terminal SSH, atau file manager.') : (workspaceMode === 'database' ? 'Tambahkan koneksi PostgreSQL (langsung atau lewat SSH Tunnel) atau SQLite.' : 'Tambahkan koneksi RDP, VNC, SSH Terminal, SFTP, FTP, WebDAV, atau Amazon S3.')}</p>
-        <button className="primary" onClick={() => setDialog({ type: 'profile' })}><Plus size={17}/> {workspaceMode === 'database' ? 'Database baru' : 'Koneksi baru'}</button>
+        <p>{modeProfiles.length ? 'Pilih koneksi di sidebar untuk membuka desktop, terminal SSH, atau file manager.' : 'Tambahkan koneksi RDP, VNC, SSH Terminal, SFTP, FTP, WebDAV, atau Amazon S3.'}</p>
+        <button className="primary" onClick={() => setDialog({ type: 'profile' })}><Plus size={17}/> Koneksi baru</button>
       </div>}
       {sessions.map(session => <RemoteSession key={session.id} session={session} visible={selected === session.id} update={update} onZoomChange={saveProfileZoom} onRdpResolutionChange={saveProfileRdpResolution} onVncResolutionChange={saveProfileVncResolution} focusMode={effectiveFocus} onToggleFocus={() => setFocusMode(active => !active)} liteMode={Boolean(appearance.liteMode)}/>)}
     </main>

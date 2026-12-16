@@ -1442,9 +1442,11 @@ pub fn gateway_router_with_store(
             "/api/vnc-ssh-clipboard-pull",
             post(vnc_ssh_clipboard_pull).options(api_preflight),
         )
+        .route("/api/db/test", post(db_test_handler).options(api_preflight))
         .route("/api/db/connect", post(db_connect_handler).options(api_preflight))
         .route("/api/db/disconnect", post(db_disconnect_handler).options(api_preflight))
         .route("/api/db/tables", post(db_tables_handler).options(api_preflight))
+        .route("/api/db/use-schema", post(db_use_schema_handler).options(api_preflight))
         .route("/api/db/page", post(db_page_handler).options(api_preflight))
         .route("/api/db/query", post(db_query_handler).options(api_preflight))
         .route("/api/db/apply", post(db_apply_handler).options(api_preflight))
@@ -4363,6 +4365,30 @@ struct DbApplyRequest {
     edits: Vec<db_client::StagedEdit>,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DbUseSchemaRequest {
+    session_id: String,
+    schema: String,
+}
+
+async fn db_test_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<db_client::DbConnectRequest>,
+) -> Response {
+    let Some(origin) = validated_origin(&state, &headers).map(str::to_string) else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    match state.db_sessions.test_connection(&req).await {
+        Ok(res) => with_cors(Json(res).into_response(), &origin),
+        Err(error) => with_cors(
+            (StatusCode::BAD_GATEWAY, error.to_string()).into_response(),
+            &origin,
+        ),
+    }
+}
+
 async fn db_connect_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -4372,10 +4398,7 @@ async fn db_connect_handler(
         return StatusCode::FORBIDDEN.into_response();
     };
     match state.db_sessions.connect(&req).await {
-        Ok(tables) => with_cors(
-            Json(serde_json::json!({ "tables": tables })).into_response(),
-            &origin,
-        ),
+        Ok(snap) => with_cors(Json(snap).into_response(), &origin),
         Err(error) => with_cors(
             (StatusCode::BAD_GATEWAY, error.to_string()).into_response(),
             &origin,
@@ -4404,12 +4427,29 @@ async fn db_tables_handler(
         return StatusCode::FORBIDDEN.into_response();
     };
     match state.db_sessions.list_tables(&req.session_id).await {
-        Ok(tables) => with_cors(
-            Json(serde_json::json!({ "tables": tables })).into_response(),
+        Ok(snap) => with_cors(Json(snap).into_response(), &origin),
+        Err(error) => with_cors(
+            (StatusCode::BAD_GATEWAY, error.to_string()).into_response(),
+            &origin,
+        ),
+    }
+}
+
+async fn db_use_schema_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<DbUseSchemaRequest>,
+) -> Response {
+    let Some(origin) = validated_origin(&state, &headers).map(str::to_string) else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    match state.db_sessions.use_schema(&req.session_id, &req.schema).await {
+        Ok(active_schema) => with_cors(
+            Json(serde_json::json!({ "activeSchema": active_schema })).into_response(),
             &origin,
         ),
         Err(error) => with_cors(
-            (StatusCode::BAD_GATEWAY, error.to_string()).into_response(),
+            (StatusCode::BAD_REQUEST, error.to_string()).into_response(),
             &origin,
         ),
     }

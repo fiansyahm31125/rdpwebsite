@@ -26,18 +26,24 @@ import {
 
 test('protocol detection, defaults, badges, and destinations work across all 8 protocols', () => {
   assert.equal(PROTOCOLS.length, 8);
-  assert.equal(DB_PROTOCOLS.length, 2);
+  assert.equal(DB_PROTOCOLS.length, 3);
+  assert.equal(isDatabaseProtocol('mysql'), true);
   assert.equal(isDatabaseProtocol('postgres'), true);
   assert.equal(isDatabaseProtocol('sqlite'), true);
   assert.equal(isDatabaseProtocol('rdp'), false);
+  assert.equal(workspaceModeOf({ protocol: 'mysql' }), 'database');
   assert.equal(workspaceModeOf({ protocol: 'postgres' }), 'database');
   assert.equal(workspaceModeOf({ protocol: 'sqlite' }), 'database');
   assert.equal(workspaceModeOf({ protocol: 'rdp' }), 'computer');
+  assert.equal(defaultPortForProtocol('mysql'), '3306');
   assert.equal(defaultPortForProtocol('postgres'), '5432');
   assert.equal(defaultPortForProtocol('sqlite'), '');
+  assert.equal(protocolBadge({ protocol: 'mysql' }), 'MySQL');
+  assert.equal(protocolBadge({ protocol: 'mysql', useSsh: true }), 'MySQL+SSH');
   assert.equal(protocolBadge({ protocol: 'postgres' }), 'PG');
   assert.equal(protocolBadge({ protocol: 'postgres', useSsh: true }), 'PG+SSH');
   assert.equal(protocolBadge({ protocol: 'sqlite' }), 'SQLite');
+  assert.equal(destination({ protocol: 'mysql', host: '127.0.0.1', port: '3308' }), '127.0.0.1:3308');
   assert.equal(destination({ protocol: 'postgres', host: 'db.local', port: '5432', database: 'app' }), 'db.local:5432/app');
   assert.equal(destination({ protocol: 'sqlite', database: ':memory:' }), ':memory:');
   assert.equal(protocolOf({ protocol: 'SSH' }), 'ssh');
