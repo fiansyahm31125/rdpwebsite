@@ -124,6 +124,13 @@ export function ChromeCdpSession({
 
   const surfaceWrapRef = useRef(null);
   const canvasRef = useRef(null);
+  // Hidden textarea that owns keyboard focus for the remote page. Unlike the canvas it also
+  // receives text that arrives without keydown events (automation tools such as Claude Code,
+  // IME composition, context-menu paste), which we forward with Input.insertText.
+  const keyboardSinkRef = useRef(null);
+  const focusRemoteInput = useCallback(() => {
+    keyboardSinkRef.current?.focus({ preventScroll: true });
+  }, []);
   const wsRef = useRef(null);
   const nextCmdIdRef = useRef(1);
   const pendingCmdsRef = useRef(new Map());
@@ -470,7 +477,7 @@ export function ChromeCdpSession({
 
   const handleCanvasPointerDown = (event) => {
     if (!live) return;
-    canvasRef.current?.focus();
+    focusRemoteInput();
     const pt = mapPointerToDevice(event);
     if (!pt) return;
     if (event.button === 2) event.preventDefault();
@@ -567,8 +574,50 @@ export function ChromeCdpSession({
       showBanner({ kind: 'done', text: 'Teks clipboard ditempel ke Chrome.' }, 2000);
     } catch (error) {
       showBanner({ kind: 'error', text: `Gagal menempel clipboard: ${error?.message || error}` }, 4000);
+    } finally {
+      // Keep typing going to the remote page after using the toolbar button.
+      focusRemoteInput();
     }
+  }, [live, sendCdp, showBanner, focusRemoteInput]);
+
+  const insertRemoteText = useCallback((text) => {
+    if (!live || !text) return;
+    sendCdp('Input.insertText', { text }).catch((error) => {
+      showBanner({ kind: 'error', text: `Gagal mengirim teks ke Chrome: ${error?.message || error}` }, 4000);
+    });
   }, [live, sendCdp, showBanner]);
+
+  const isComposingKey = (event) => event.nativeEvent?.isComposing || event.key === 'Process' || event.keyCode === 229;
+
+  const handleSinkKeyDown = (event) => {
+    if (isComposingKey(event)) return; // let the IME build the text; it is sent on compositionend
+    handleCanvasKeyDown(event);
+  };
+
+  const handleSinkKeyUp = (event) => {
+    if (isComposingKey(event)) return;
+    handleCanvasKeyUp(event);
+  };
+
+  const handleSinkInput = (event) => {
+    if (event.nativeEvent?.isComposing) return;
+    const el = event.currentTarget;
+    const text = el.value;
+    el.value = '';
+    insertRemoteText(text);
+  };
+
+  const handleSinkCompositionEnd = (event) => {
+    const el = event.currentTarget;
+    const text = el.value || event.data || '';
+    el.value = '';
+    insertRemoteText(text);
+  };
+
+  const handleSinkPaste = (event) => {
+    event.preventDefault();
+    insertRemoteText(event.clipboardData?.getData('text/plain') || '');
+  };
 
   const handleCanvasKeyDown = (event) => {
     if (!live) return;
@@ -581,9 +630,11 @@ export function ChromeCdpSession({
     const modifiers = cdpModifiers(event);
     const keyCode = resolveVirtualKeyCode(event);
     const printable = event.key && event.key.length === 1 && !event.ctrlKey && !event.metaKey && !event.altKey;
+    // Chrome only inserts text for `keyDown`; Enter carries '\r' so it must use it too.
+    const producesText = printable || (event.key === 'Enter' && !event.ctrlKey && !event.metaKey && !event.altKey);
 
     sendCdpFireAndForget('Input.dispatchKeyEvent', {
-      type: printable ? 'keyDown' : 'rawKeyDown',
+      type: producesText ? 'keyDown' : 'rawKeyDown',
       key: event.key,
       code: event.code,
       text: printable ? event.key : (event.key === 'Enter' ? '\r' : ''),
@@ -617,7 +668,7 @@ export function ChromeCdpSession({
     setAddressInput(url);
     try {
       await sendCdp('Page.navigate', { url });
-      canvasRef.current?.focus();
+      focusRemoteInput();
     } catch (error) {
       showBanner({ kind: 'error', text: `Gagal membuka URL: ${error?.message || error}` }, 4000);
     }
@@ -851,14 +902,28 @@ export function ChromeCdpSession({
           className="chrome-canvas"
           style={canvasStyle}
           onContextMenu={event => event.preventDefault()}
+          onFocus={focusRemoteInput}
           onPointerDown={handleCanvasPointerDown}
           onPointerUp={handleCanvasPointerUp}
           onPointerMove={handleCanvasPointerMove}
           onWheel={handleCanvasWheel}
-          onKeyDown={handleCanvasKeyDown}
-          onKeyUp={handleCanvasKeyUp}
         />
       </div>
+      <textarea
+        ref={keyboardSinkRef}
+        className="chrome-keyboard-sink"
+        aria-label="Input keyboard untuk halaman Chrome remote"
+        autoComplete="off"
+        autoCorrect="off"
+        autoCapitalize="off"
+        spellCheck={false}
+        tabIndex={-1}
+        onKeyDown={handleSinkKeyDown}
+        onKeyUp={handleSinkKeyUp}
+        onInput={handleSinkInput}
+        onCompositionEnd={handleSinkCompositionEnd}
+        onPaste={handleSinkPaste}
+      />
 
       {!live && (
         <div className="session-message overlay chrome-overlay">

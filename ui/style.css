@@ -594,6 +594,20 @@ button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px s
 @keyframes fm-indeterminate { 0% { transform: translateX(-110%); } 100% { transform: translateX(300%); } }
 
 .surface-wrap { position: relative; flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; background: #0a0d12; }
+.chrome-keyboard-sink {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  border: 0;
+  opacity: 0;
+  resize: none;
+  overflow: hidden;
+  pointer-events: none;
+  caret-color: transparent;
+}
 .surface-wrap.drag-over { outline: 2px dashed var(--ui-accent); outline-offset: -4px; }
 .surface-viewport { flex: 1; min-height: 0; width: 100%; height: 100%; overflow: auto; display: flex; background: #0a0d12; }
 .surface, .vnc-surface { width: 100%; height: 100%; flex: 1; min-height: 0; overflow: hidden; background: #0a0d12; }
