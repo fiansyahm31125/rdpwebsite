@@ -160,6 +160,8 @@ export function FileManagerSession({ session, visible, update, focusMode, onTogg
   const executeDownloadRef = useRef(null);
   const executeUploadBatchRef = useRef(null);
   const mountedRef = useRef(true);
+  // Newest folder-listing request wins: a slow response for an older folder must not overwrite it.
+  const listSeqRef = useRef(0);
   const originalTitleRef = useRef('');
   const originalFaviconRef = useRef('');
   const captionId = useId();
@@ -297,6 +299,7 @@ export function FileManagerSession({ session, visible, update, focusMode, onTogg
   const loadDirectory = React.useCallback(async (targetPath, tokenOverride) => {
     const token = tokenOverride || tokenRef.current;
     if (!token) return;
+    const seq = ++listSeqRef.current;
     setLoading(true);
     try {
       const resp = await fetch(gatewayUrl('/api/files/list'), {
@@ -308,6 +311,7 @@ export function FileManagerSession({ session, visible, update, focusMode, onTogg
         throw new Error((await resp.text()).trim() || 'Gagal membuka folder.');
       }
       const data = await resp.json();
+      if (seq !== listSeqRef.current) return;
       const resolved = data.path ?? targetPath;
       setCurrentPath(resolved);
       setPathInput(proto === 's3' ? `/${resolved}` : resolved);
@@ -315,9 +319,10 @@ export function FileManagerSession({ session, visible, update, focusMode, onTogg
       setTruncated(Boolean(data.truncated));
       setLiveStatus(`Menampilkan ${Array.isArray(data.entries) ? data.entries.length : 0} item di ${resolved || '/'}`);
     } catch (error) {
+      if (seq !== listSeqRef.current) return;
       showBanner({ kind: 'error', text: String(error?.message || error) }, 6000);
     } finally {
-      setLoading(false);
+      if (seq === listSeqRef.current) setLoading(false);
     }
   }, [proto, showBanner]);
 

@@ -176,15 +176,35 @@ pub fn quote_mysql_ident(name: &str) -> Result<String> {
     Ok(format!("`{}`", name.replace('`', "``")))
 }
 
-/// Tokenizes SQL outside comments (`--`, `/* */`) and literals (`'...'`, `"..."`)
-/// and returns true if any mutating keyword appears.
+/// Returns true if the SQL could change data or server state.
+///
+/// SQL dialects disagree on where strings and comments end (MySQL treats `\` as an escape inside
+/// quotes and needs whitespace after `--`; PostgreSQL/SQLite do not), so a single tokenizer can be
+/// tricked into hiding a statement inside a "string". The text is therefore scanned under every
+/// combination of those rules and is flagged if any of them finds a mutating keyword. This only
+/// errs towards blocking; MySQL/PostgreSQL sessions are additionally opened read-only server-side.
 pub fn is_mutating_sql(sql: &str) -> bool {
+    [(false, false), (false, true), (true, false), (true, true)]
+        .into_iter()
+        .any(|(backslash_escapes, strict_dash_comment)| {
+            scan_mutating_sql(sql, backslash_escapes, strict_dash_comment)
+        })
+}
+
+fn scan_mutating_sql(sql: &str, backslash_escapes: bool, strict_dash_comment: bool) -> bool {
     let bytes = sql.as_bytes();
     let len = bytes.len();
     let mut i = 0;
     while i < len {
         let b = bytes[i];
-        if b == b'-' && i + 1 < len && bytes[i + 1] == b'-' {
+        let dash_comment = b == b'-'
+            && i + 1 < len
+            && bytes[i + 1] == b'-'
+            && (!strict_dash_comment
+                || i + 2 >= len
+                || bytes[i + 2].is_ascii_whitespace()
+                || bytes[i + 2].is_ascii_control());
+        if dash_comment {
             i += 2;
             while i < len && bytes[i] != b'\n' {
                 i += 1;
@@ -199,11 +219,13 @@ pub fn is_mutating_sql(sql: &str) -> bool {
             i = (i + 2).min(len);
             continue;
         }
-        if b == b'\'' || b == b'"' {
+        if b == b'\'' || b == b'"' || b == b'`' {
             let quote = b;
             i += 1;
             while i < len {
-                if bytes[i] == quote {
+                if backslash_escapes && quote != b'`' && bytes[i] == b'\\' {
+                    i = (i + 2).min(len);
+                } else if bytes[i] == quote {
                     if i + 1 < len && bytes[i + 1] == quote {
                         i += 2;
                     } else {
@@ -238,6 +260,24 @@ pub fn is_mutating_sql(sql: &str) -> bool {
                     | "ATTACH"
                     | "DETACH"
                     | "MERGE"
+                    | "COPY"
+                    | "CALL"
+                    | "DO"
+                    | "SET"
+                    | "LOAD"
+                    | "RENAME"
+                    | "COMMENT"
+                    | "LOCK"
+                    | "EXEC"
+                    | "EXECUTE"
+                    | "PREPARE"
+                    | "REINDEX"
+                    | "CLUSTER"
+                    | "REFRESH"
+                    | "START"
+                    | "BEGIN"
+                    | "OUTFILE"
+                    | "DUMPFILE"
             ) {
                 return true;
             }
@@ -383,6 +423,12 @@ impl DbSessions {
             }
             DbEngine::Postgres => {
                 let (client, ssh_handle) = connect_postgres(req).await?;
+                if req.read_only {
+                    client
+                        .batch_execute("SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY")
+                        .await
+                        .context("Gagal mengaktifkan sesi read-only PostgreSQL")?;
+                }
                 let snap = pg_list_schema_snapshot(&client, req.database.trim()).await?;
                 (
                     ActiveSession::Postgres {
@@ -396,6 +442,11 @@ impl DbSessions {
             }
             DbEngine::Mysql => {
                 let (mut conn, ssh_tunnel) = connect_mysql(req).await?;
+                if req.read_only {
+                    conn.query_drop("SET SESSION TRANSACTION READ ONLY")
+                        .await
+                        .context("Gagal mengaktifkan sesi read-only MySQL")?;
+                }
                 let snap = mysql_list_schema_snapshot(&mut conn, req.database.trim()).await?;
                 (
                     ActiveSession::Mysql {
@@ -1839,6 +1890,17 @@ mod tests {
             "WITH x AS (DELETE FROM t RETURNING *) SELECT * FROM x"
         ));
         assert!(is_mutating_sql("SELECT 1; DROP TABLE users;"));
+        // MySQL: `\'` does not end a string, so this hides nothing from the server.
+        assert!(is_mutating_sql("SELECT '\\''; DELETE FROM users; SELECT ''"));
+        // MySQL: `--1` is not a comment, so the DELETE after `;` still runs.
+        assert!(is_mutating_sql("SELECT 1 --1; DELETE FROM users"));
+        // PostgreSQL `COPY ... FROM PROGRAM` and friends.
+        assert!(is_mutating_sql("COPY t FROM PROGRAM 'id'"));
+        assert!(is_mutating_sql("SET default_transaction_read_only = off"));
+        assert!(is_mutating_sql("CALL purge_old_rows()"));
+        // Plain reads, including quoted identifiers named like keywords, stay allowed.
+        assert!(!is_mutating_sql("SELECT `update`, \"delete\" FROM t WHERE a = 'x'"));
+        assert!(!is_mutating_sql("select id, name from users order by id limit 10"));
     }
 
     #[test]

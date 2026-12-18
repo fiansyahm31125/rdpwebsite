@@ -478,6 +478,9 @@ export function ChromeCdpSession({
   const handleCanvasPointerDown = (event) => {
     if (!live) return;
     focusRemoteInput();
+    // Keep receiving pointermove/up even if the cursor leaves the canvas mid-drag, otherwise the
+    // remote page never sees mouseReleased and the button stays "stuck" pressed.
+    try { event.currentTarget.setPointerCapture(event.pointerId); } catch {}
     const pt = mapPointerToDevice(event);
     if (!pt) return;
     if (event.button === 2) event.preventDefault();
@@ -618,6 +621,18 @@ export function ChromeCdpSession({
     event.preventDefault();
     insertRemoteText(event.clipboardData?.getData('text/plain') || '');
   };
+
+  // React registers `wheel` as a passive listener, so preventDefault() inside onWheel is ignored and
+  // the surrounding viewport scrolls together with the remote page. Attach a non-passive native one.
+  const wheelHandlerRef = useRef(handleCanvasWheel);
+  wheelHandlerRef.current = handleCanvasWheel;
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return undefined;
+    const onWheel = (event) => wheelHandlerRef.current(event);
+    canvas.addEventListener('wheel', onWheel, { passive: false });
+    return () => canvas.removeEventListener('wheel', onWheel);
+  }, []);
 
   const handleCanvasKeyDown = (event) => {
     if (!live) return;
@@ -905,8 +920,8 @@ export function ChromeCdpSession({
           onFocus={focusRemoteInput}
           onPointerDown={handleCanvasPointerDown}
           onPointerUp={handleCanvasPointerUp}
+          onPointerCancel={handleCanvasPointerUp}
           onPointerMove={handleCanvasPointerMove}
-          onWheel={handleCanvasWheel}
         />
       </div>
       <textarea

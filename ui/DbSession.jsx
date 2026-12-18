@@ -362,6 +362,12 @@ export function DbSession({ session, visible, update, focusMode, onToggleFocus }
     const origVal = row[colIndex];
     const nextVal = parseCellInput(nextRaw, origVal);
     if (nextVal === origVal) {
+      // Typing the original value back undoes a previously staged change for this cell.
+      setStagedEdits(prev => prev.flatMap(e => {
+        if (e.kind !== 'update' || e.pkVal !== pkVal || !(colName in e.changes)) return [e];
+        const { [colName]: _removed, ...rest } = e.changes;
+        return Object.keys(rest).length > 0 ? [{ ...e, changes: rest }] : [];
+      }));
       setEditingCell(null);
       return;
     }
@@ -752,8 +758,8 @@ export function DbSession({ session, visible, update, focusMode, onToggleFocus }
                     <thead>
                       <tr>
                         {!readOnly && resultSource === 'table' && pkColumn && <th style={{ width: 38 }}>#</th>}
-                        {activeResult.columns.map(col => (
-                          <th key={col}>{col}</th>
+                        {activeResult.columns.map((col, cIdx) => (
+                          <th key={cIdx}>{col}</th>
                         ))}
                       </tr>
                     </thead>
@@ -782,7 +788,7 @@ export function DbSession({ session, visible, update, focusMode, onToggleFocus }
                                 editingCell && editingCell.rowIndex === rIdx && editingCell.colName === colName;
                               return (
                                 <td
-                                  key={colName}
+                                  key={cIdx}
                                   className={(shown === null ? 'is-null ' : '') + (hasChange ? 'is-dirty' : '')}
                                   onDoubleClick={() => {
                                     if (!readOnly && resultSource === 'table' && pkColumn) {
