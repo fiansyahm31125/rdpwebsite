@@ -872,6 +872,17 @@ mod desktop {
             .manage(UpdaterState::default())
             .plugin(tauri_plugin_updater::Builder::new().build())
             .plugin(tauri_plugin_process::init())
+            .on_window_event(|window, event| {
+                if matches!(
+                    event,
+                    tauri::WindowEvent::Resized(_) | tauri::WindowEvent::Focused(_)
+                ) {
+                    let minimized = window.is_minimized().unwrap_or(false);
+                    if let Some(webview) = window.app_handle().get_webview_window(window.label()) {
+                        set_webview_memory_target(&webview, minimized);
+                    }
+                }
+            })
             .invoke_handler(tauri::generate_handler![
                 get_web_mode_status,
                 set_web_mode,
@@ -948,6 +959,42 @@ mod desktop {
             }
         });
     }
+
+    /// Ask WebView2 to give back memory while the window is minimized and restore normal
+    /// behaviour once it is visible again. WebView2 then trims caches and lets the browser
+    /// processes swap out, which is what makes `msedgewebview2` shrink in Task Manager.
+    #[cfg(target_os = "windows")]
+    fn set_webview_memory_target(webview: &tauri::WebviewWindow, low: bool) {
+        use std::sync::atomic::{AtomicU8, Ordering};
+        use webview2_com::Microsoft::Web::WebView2::Win32::{
+            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
+            ICoreWebView2_19,
+        };
+        use windows_core::Interface;
+
+        // 0 = unknown, 1 = normal, 2 = low. Resize events fire often; only call on change.
+        static CURRENT: AtomicU8 = AtomicU8::new(0);
+        let wanted = if low { 2 } else { 1 };
+        if CURRENT.swap(wanted, Ordering::Relaxed) == wanted {
+            return;
+        }
+        let _ = webview.with_webview(move |platform| unsafe {
+            let Ok(core) = platform.controller().CoreWebView2() else {
+                return;
+            };
+            if let Ok(core19) = core.cast::<ICoreWebView2_19>() {
+                let level = if low {
+                    COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
+                } else {
+                    COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
+                };
+                let _ = core19.SetMemoryUsageTargetLevel(level);
+            }
+        });
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    fn set_webview_memory_target(_webview: &tauri::WebviewWindow, _low: bool) {}
 
     #[cfg(test)]
     mod desktop_tests {

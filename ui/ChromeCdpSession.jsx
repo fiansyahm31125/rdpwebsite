@@ -140,6 +140,15 @@ export function ChromeCdpSession({
   const bannerTimerRef = useRef(null);
   const decodingFrameRef = useRef(false);
   const latestFrameDataRef = useRef(null);
+  // Frames are only worth decoding while someone can see them. When the session tab is not
+  // selected or the app window is hidden/minimized we stop the screencast instead of decoding
+  // every JPEG in the background, which used to cost a full CPU core and hundreds of MB.
+  const [pageVisible, setPageVisible] = useState(() => typeof document === 'undefined' || document.visibilityState !== 'hidden');
+  const streamWanted = visible && pageVisible;
+  const streamWantedRef = useRef(streamWanted);
+  streamWantedRef.current = streamWanted;
+  const streamingRef = useRef(false);
+  const startStreamRef = useRef(null);
 
   const [status, setStatus] = useState('Menghubungkan');
   const [detail, setDetail] = useState('');
@@ -307,32 +316,36 @@ export function ChromeCdpSession({
     latestFrameDataRef.current = null;
     decodingFrameRef.current = true;
 
-    const img = new Image();
-    img.onload = () => {
+    const finish = () => {
       decodingFrameRef.current = false;
+      if (latestFrameDataRef.current) drawLatestFrame();
+    };
+    // Decode through a Blob + ImageBitmap instead of a data: URL <img>. Data URLs end up in the
+    // renderer's image cache and each decoded frame lingers until GC; an ImageBitmap is released
+    // immediately with close().
+    let bytes;
+    try {
+      const binary = atob(base64Data);
+      bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+    } catch {
+      finish();
+      return;
+    }
+    createImageBitmap(new Blob([bytes], { type: 'image/jpeg' })).then((bitmap) => {
       const canvas = canvasRef.current;
       if (canvas) {
-        if (canvas.width !== img.naturalWidth || canvas.height !== img.naturalHeight) {
-          canvas.width = img.naturalWidth;
-          canvas.height = img.naturalHeight;
-          setFrameSize({ width: img.naturalWidth, height: img.naturalHeight });
+        if (canvas.width !== bitmap.width || canvas.height !== bitmap.height) {
+          canvas.width = bitmap.width;
+          canvas.height = bitmap.height;
+          setFrameSize({ width: bitmap.width, height: bitmap.height });
         }
         const ctx = canvas.getContext('2d');
-        if (ctx) {
-          ctx.drawImage(img, 0, 0);
-        }
+        if (ctx) ctx.drawImage(bitmap, 0, 0);
       }
-      if (latestFrameDataRef.current) {
-        drawLatestFrame();
-      }
-    };
-    img.onerror = () => {
-      decodingFrameRef.current = false;
-      if (latestFrameDataRef.current) {
-        drawLatestFrame();
-      }
-    };
-    img.src = `data:image/jpeg;base64,${base64Data}`;
+      bitmap.close();
+      finish();
+    }, finish);
   }, []);
 
   useEffect(() => {
@@ -354,10 +367,10 @@ export function ChromeCdpSession({
     wsRef.current = ws;
 
     const startStream = () => {
+      streamingRef.current = true;
       const quality = liteMode ? 48 : 78;
       const maxWidth = liteMode ? 1024 : 1600;
       const maxHeight = liteMode ? 768 : 1080;
-      sendCdpFireAndForget('Page.enable');
       sendCdpFireAndForget('Page.startScreencast', {
         format: 'jpeg',
         quality,
@@ -372,8 +385,10 @@ export function ChromeCdpSession({
       setStatus('Terhubung');
       setDetail('');
       update(session.id, 'Terhubung');
-      startStream();
+      sendCdpFireAndForget('Page.enable');
+      if (streamWantedRef.current) startStream();
     };
+    startStreamRef.current = startStream;
 
     ws.onmessage = (event) => {
       if (cancelled || typeof event.data !== 'string') return;
@@ -408,7 +423,7 @@ export function ChromeCdpSession({
             offsetTop: Number(metadata.offsetTop) || 0,
           };
         }
-        if (data) {
+        if (data && streamWantedRef.current) {
           latestFrameDataRef.current = data;
           drawLatestFrame();
         }
@@ -440,6 +455,8 @@ export function ChromeCdpSession({
 
     return () => {
       cancelled = true;
+      streamingRef.current = false;
+      startStreamRef.current = null;
       cancelAnimationFrame(moveRafRef.current);
       latestFrameDataRef.current = null;
       try {
@@ -455,6 +472,25 @@ export function ChromeCdpSession({
       pendingCmdsRef.current.clear();
     };
   }, [activeTargetId, host, port, liteMode, session.id, update, drawLatestFrame, sendCdpFireAndForget]);
+
+  useEffect(() => {
+    const onVisibility = () => setPageVisible(document.visibilityState !== 'hidden');
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => document.removeEventListener('visibilitychange', onVisibility);
+  }, []);
+
+  // Pause/resume the screencast without dropping the CDP connection.
+  useEffect(() => {
+    const ws = wsRef.current;
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    if (streamWanted && !streamingRef.current) {
+      startStreamRef.current?.();
+    } else if (!streamWanted && streamingRef.current) {
+      streamingRef.current = false;
+      latestFrameDataRef.current = null;
+      sendCdpFireAndForget('Page.stopScreencast');
+    }
+  }, [streamWanted, status, sendCdpFireAndForget]);
 
   useEffect(() => () => {
     clearTimeout(bannerTimerRef.current);
