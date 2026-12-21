@@ -1986,7 +1986,9 @@ function ProtocolIcon({ protocol }) {
   }
 }
 
-function RemoteSession({ session, visible, update, onZoomChange, onRdpResolutionChange, onVncResolutionChange, focusMode, onToggleFocus, liteMode = false }) {
+// Memoized: sidebar typing, tab dragging and status updates re-render App, but must not re-render
+// every open session (a DB grid or file list can hold tens of thousands of nodes).
+const RemoteSession = React.memo(function RemoteSession({ session, visible, update, onZoomChange, onRdpResolutionChange, onVncResolutionChange, focusMode, onToggleFocus, liteMode = false }) {
   const proto = protocolOf(session.profile);
   if (proto === 'vnc') {
     return <VncSession session={session} visible={visible} update={update} onZoomChange={onZoomChange} onVncResolutionChange={onVncResolutionChange} focusMode={focusMode} onToggleFocus={onToggleFocus} liteMode={liteMode}/>;
@@ -2004,7 +2006,7 @@ function RemoteSession({ session, visible, update, onZoomChange, onRdpResolution
     return <DbSession session={session} visible={visible} update={update} focusMode={focusMode} onToggleFocus={onToggleFocus}/>;
   }
   return <RdpSession session={session} visible={visible} update={update} onZoomChange={onZoomChange} onRdpResolutionChange={onRdpResolutionChange} focusMode={focusMode} onToggleFocus={onToggleFocus} liteMode={liteMode}/>;
-}
+});
 
 function Dialog({ title, subtitle, children, close }) {
   const modal = useRef(null);
@@ -2617,7 +2619,8 @@ function App() {
   const suppressClickTimerRef = useRef(null);
   const orderedIds = reconcileTabOrder(tabOrder, sessions);
   const orderedSessions = orderSessions(sessions, orderedIds);
-  const update = React.useCallback((id, status) => setStatuses(previous => ({ ...previous, [id]: status })), []);
+  const update = React.useCallback((id, status) => setStatuses(previous => (previous[id] === status ? previous : { ...previous, [id]: status })), []);
+  const toggleFocus = React.useCallback(() => setFocusMode(active => !active), []);
   const modeProfiles = profiles.filter(profile => workspaceModeOf(profile) === workspaceMode);
   const filtered = modeProfiles.filter(profile => [
     profile.name,
@@ -3070,7 +3073,7 @@ function App() {
             className={workspaceMode === 'database' ? 'active' : ''}
             aria-pressed={workspaceMode === 'database'}
             onClick={() => setWorkspaceMode('database')}
-            title="Koneksi Database (PostgreSQL & SQLite)"
+            title="Koneksi Database (MySQL, PostgreSQL & SQLite)"
           >
             <Database size={14} aria-hidden="true"/>
             <span>Connect Database</span>
@@ -3225,7 +3228,7 @@ function App() {
         </div>
         <p className="welcome-hint">{['RDP', 'VNC', 'SSH', 'SFTP', 'FTP', 'WebDAV', 'S3', 'Browser'].map(label => <span key={label} className={'proto-badge ' + (label === 'Browser' ? 'chrome' : label.toLowerCase())}>{label}</span>)}</p>
       </div>}
-      {sessions.map(session => <RemoteSession key={session.id} session={session} visible={selected === session.id} update={update} onZoomChange={saveProfileZoom} onRdpResolutionChange={saveProfileRdpResolution} onVncResolutionChange={saveProfileVncResolution} focusMode={effectiveFocus} onToggleFocus={() => setFocusMode(active => !active)} liteMode={Boolean(appearance.liteMode)}/>)}
+      {sessions.map(session => <RemoteSession key={session.id} session={session} visible={selected === session.id} update={update} onZoomChange={saveProfileZoom} onRdpResolutionChange={saveProfileRdpResolution} onVncResolutionChange={saveProfileVncResolution} focusMode={effectiveFocus} onToggleFocus={toggleFocus} liteMode={Boolean(appearance.liteMode)}/>)}
     </main>
     {dialog?.type === 'profile' && <ProfileForm profile={dialog.profile} mode={workspaceMode} close={() => setDialog(null)} remove={() => persist(profiles.filter(profile => profile.id !== dialog.profile.id))} save={profile => persist(dialog.profile ? profiles.map(previous => previous.id === profile.id ? profile : previous) : [...profiles, profile])}/>}
     {dialog?.type === 'connect' && <ConnectForm profile={dialog.profile} start={start} close={() => setDialog(null)}/>}

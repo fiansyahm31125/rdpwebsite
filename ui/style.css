@@ -1071,10 +1071,12 @@ html[data-style="manga"] .header {
   padding-left: 8px;
 }
 .fm-table .col-size {
+  width: 13%;
   font: 12px/1.3 var(--font-mono);
   color: var(--ui-secondary);
 }
 .fm-table .col-modified {
+  width: 21%;
   font-size: 12px;
   color: var(--ui-muted);
 }
@@ -1397,7 +1399,7 @@ html[data-style="manga"] .header {
 }
 .db-insert-bar input { width: 150px; font-size: 12px; padding: 5px 8px; }
 .db-table-scroll { flex: 1; overflow: auto; }
-.db-grid-table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+.db-grid-table { table-layout: fixed; border-collapse: separate; border-spacing: 0; font-size: 12.5px; }
 .db-grid-table th, .db-grid-table td {
   border-bottom: 1px solid var(--ui-border);
   border-right: 1px solid var(--ui-border);
@@ -1413,14 +1415,16 @@ html[data-style="manga"] .header {
   top: 0;
   background: var(--ui-surface);
   color: var(--ui-muted);
-  font-size: 11px;
+  font-size: 11.5px;
   font-weight: 650;
-  letter-spacing: .05em;
-  text-transform: uppercase;
   z-index: 1;
 }
-.db-grid-table td { font-family: var(--font-mono); font-size: 12px; }
-.db-grid-table tbody tr:nth-child(even) td:not(.is-dirty) { background: color-mix(in srgb, var(--ui-ink) 2.5%, transparent); }
+.db-grid-table .db-row-action { padding: 0 4px; text-align: center; }
+.db-row-action .icon-btn { padding: 4px; min-block-size: 24px; opacity: .55; }
+.db-grid-table tr:hover .db-row-action .icon-btn, .db-row-action .icon-btn:focus-visible { opacity: 1; color: var(--ui-danger); }
+/* Fixed height: must match DB_ROW_HEIGHT in rowWindow.js. */
+.db-grid-table td { height: 29px; padding-block: 0; line-height: 18px; font-family: var(--font-mono); font-size: 12px; }
+.db-grid-table tbody tr.alt td:not(.is-dirty) { background: color-mix(in srgb, var(--ui-ink) 2.5%, transparent); }
 .db-grid-table tbody tr:hover td:not(.is-dirty) { background: color-mix(in srgb, var(--ui-accent) 9%, transparent); }
 .db-grid-table td.is-null { color: var(--ui-muted); font-style: italic; }
 .db-grid-table td.is-dirty { background: color-mix(in srgb, var(--ui-warn) 18%, transparent); }
@@ -1667,7 +1671,7 @@ html[data-style="manga"] .header {
   text-align: right;
   font-family: var(--font-mono);
   font-size: 12px;
-  line-height: 1.5;
+  line-height: 20px;
   color: var(--ui-muted);
   background: var(--ui-surface);
   border-right: 1px solid var(--ui-border);
@@ -1679,10 +1683,12 @@ html[data-style="manga"] .header {
   border: none;
   border-radius: 0;
   resize: none;
+  overflow-y: hidden;
   padding: 10px 12px;
   font-family: var(--font-mono);
   font-size: 13px;
-  line-height: 1.5;
+  line-height: 20px;
+  min-width: 0;
   background: var(--ui-canvas);
   color: var(--ui-ink);
   outline: none;
@@ -1734,3 +1740,27 @@ html[data-style="manga"] .header {
 }
 .wb-output-table th { position: sticky; top: 0; background: var(--ui-surface); color: var(--ui-muted); font-weight: 600; }
 .wb-output-table tr.err td { color: var(--ui-danger); }
+
+.session-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.wb-output-pane { margin-top: auto; }
+
+@media (max-width: 650px) {
+  /* The popover hangs off a mid-header button; pin it to the viewport so it is never cut off. */
+  .update-card { position: fixed; top: 54px; left: 14px; right: 14px; width: auto; }
+
+  /* Database workbench: stack the navigator above the editor instead of squeezing it. */
+  .wb-body { flex-direction: column; overflow-y: auto; }
+  .wb-navigator { width: auto; max-width: none; max-height: 190px; flex: none; border-right: 0; border-bottom: 1px solid var(--ui-border); }
+  .wb-info-box, .wb-nav-subhead { display: none; }
+  .wb-center { flex: 1 0 auto; }
+  .wb-editor-wrap { height: 120px; }
+  .wb-result-pane { height: 320px; flex: none; }
+
+  /* The page itself scrolls while the connection panel is open, so lists need their own bound. */
+  .layout:not(.sidebar-hidden):not(.focus-mode) .fm-table-wrap { max-height: 62dvh; }
+  .fm-path-form, .fm-filter { flex: 1 1 100%; width: auto; max-width: none; margin-inline: 0; }
+  .fm-path-form input, .fm-filter input { width: 100%; max-width: none; }
+  .fm-table { min-inline-size: 0; }
+  .fm-table tbody th, .fm-table tbody td { padding-inline: 8px; }
+  .fm-table .col-size { width: 84px; }
+}

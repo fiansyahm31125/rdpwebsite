@@ -1,4 +1,5 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { DB_ROW_HEIGHT, columnWidths, visibleRowRange } from './rowWindow';
 import {
   Check,
   ChevronDown,
@@ -106,6 +107,148 @@ function nowTimeStr() {
   return new Date().toLocaleTimeString('en-GB', { hour12: false });
 }
 
+const DbGridRow = memo(function DbGridRow({ row, rowIndex, columns, changes, deleted, editable, actionsRef }) {
+  const [editing, setEditing] = useState(null);
+  const closedRef = useRef(true);
+
+  useEffect(() => {
+    closedRef.current = true;
+    setEditing(null);
+  }, [row, editable]);
+
+  const close = (commit) => {
+    if (closedRef.current) return;
+    closedRef.current = true;
+    if (commit) actionsRef.current.stageCellUpdate(rowIndex, editing.colName, editing.value);
+    setEditing(null);
+  };
+
+  return (
+    <tr data-row={rowIndex} className={(rowIndex % 2 ? 'alt' : '') + (deleted ? ' deleted-row' : '')}>
+      {editable && (
+        <td className="db-row-action">
+          <button type="button" className="icon-btn" title="Hapus baris" aria-label={`Hapus baris ${rowIndex + 1}`} onClick={() => actionsRef.current.stageRowDelete(rowIndex)}>
+            <Trash2 size={13} />
+          </button>
+        </td>
+      )}
+      {row.map((cell, cIdx) => {
+        const colName = columns[cIdx];
+        const hasChange = Boolean(changes && colName in changes);
+        const shown = hasChange ? changes[colName] : cell;
+        return (
+          <td
+            key={cIdx}
+            className={(shown === null ? 'is-null ' : '') + (hasChange ? 'is-dirty' : '')}
+            onDoubleClick={editable ? () => {
+              closedRef.current = false;
+              setEditing({ colName, value: shown === null ? '' : formatCell(shown) });
+            } : undefined}
+          >
+            {editing?.colName === colName ? (
+              <input
+                autoFocus
+                aria-label={colName}
+                value={editing.value}
+                onChange={e => setEditing({ colName, value: e.target.value })}
+                onBlur={() => close(true)}
+                onKeyDown={e => {
+                  if (e.key === 'Enter') close(true);
+                  if (e.key === 'Escape') close(false);
+                }}
+              />
+            ) : (
+              formatCell(shown)
+            )}
+          </td>
+        );
+      })}
+    </tr>
+  );
+});
+
+// Memoized and windowed: only rows near the viewport are in the DOM. With all 1000 rows mounted,
+// every keystroke anywhere in the app paid for laying out tens of thousands of nodes.
+const DbResultGrid = memo(function DbResultGrid({ result, isTable, editable, pkColumn, stagedEdits, actionsRef }) {
+  const scrollRef = useRef(null);
+  const { columns, rows } = result;
+  const pkIdx = isTable && pkColumn ? columns.indexOf(pkColumn) : -1;
+  const staged = useMemo(() => {
+    const updates = new Map();
+    const deletes = new Set();
+    for (const edit of stagedEdits) {
+      if (edit.kind === 'update') updates.set(edit.pkVal, edit.changes);
+      else if (edit.kind === 'delete') deletes.add(edit.pkVal);
+    }
+    return { updates, deletes };
+  }, [stagedEdits]);
+
+  const [range, setRange] = useState(() => visibleRowRange(0, 600, rows.length));
+  const widths = useMemo(() => columnWidths(columns, rows, formatCell), [columns, rows]);
+  const totalWidth = widths.reduce((sum, width) => sum + width, editable ? 34 : 0);
+
+  const syncRange = useCallback(() => {
+    const el = scrollRef.current;
+    if (!el || el.clientHeight === 0) return;
+    const next = visibleRowRange(el.scrollTop, el.clientHeight, rows.length);
+    // A cell being edited is about to leave the DOM: blur it first so its value is staged.
+    const active = document.activeElement;
+    if (active?.tagName === 'INPUT' && el.contains(active)) {
+      const index = Number(active.closest('tr')?.dataset.row);
+      if (index < next.start || index >= next.end) active.blur();
+    }
+    setRange(prev => (prev.start === next.start && prev.end === next.end ? prev : next));
+  }, [rows.length]);
+
+  useLayoutEffect(() => {
+    if (scrollRef.current) scrollRef.current.scrollTop = 0;
+    syncRange();
+  }, [result, syncRange]);
+
+  useEffect(() => {
+    const observer = new ResizeObserver(syncRange);
+    observer.observe(scrollRef.current);
+    return () => observer.disconnect();
+  }, [syncRange]);
+
+  const start = Math.min(range.start, rows.length);
+  const end = Math.min(range.end, rows.length);
+
+  return (
+    <div className="db-table-scroll" ref={scrollRef} onScroll={syncRange}>
+      <table className="db-grid-table" style={{ width: `max(100%, ${totalWidth}px)` }} aria-rowcount={rows.length + 1}>
+        <colgroup>
+          {editable && <col style={{ width: 34 }} />}
+          {widths.map((width, cIdx) => <col key={cIdx} style={{ width }} />)}
+        </colgroup>
+        <thead>
+          <tr>
+            {editable && <th className="db-row-action" aria-label="Aksi" />}
+            {columns.map((col, cIdx) => <th key={cIdx} title={col}>{col}</th>)}
+          </tr>
+        </thead>
+        <tbody>
+          {start > 0 && <tr aria-hidden="true" style={{ height: start * DB_ROW_HEIGHT }} />}
+          {rows.slice(start, end).map((row, offset) => {
+            const rIdx = start + offset;
+            return <DbGridRow
+              key={rIdx}
+              row={row}
+              rowIndex={rIdx}
+              columns={columns}
+              changes={pkIdx >= 0 ? staged.updates.get(row[pkIdx]) : undefined}
+              deleted={pkIdx >= 0 && staged.deletes.has(row[pkIdx])}
+              editable={editable}
+              actionsRef={actionsRef}
+            />;
+          })}
+          {end < rows.length && <tr aria-hidden="true" style={{ height: (rows.length - end) * DB_ROW_HEIGHT }} />}
+        </tbody>
+      </table>
+    </div>
+  );
+});
+
 export function DbSession({ session, visible, update, focusMode, onToggleFocus }) {
   const profile = session.profile;
   const proto = protocolOf(profile);
@@ -131,7 +274,6 @@ export function DbSession({ session, visible, update, focusMode, onToggleFocus }
   const [sqlText, setSqlText] = useState('');
   const [sqlRunning, setSqlRunning] = useState(false);
 
-  const [editingCell, setEditingCell] = useState(null);
   const [stagedEdits, setStagedEdits] = useState([]);
   const [applyingEdits, setApplyingEdits] = useState(false);
   const [newRowDraft, setNewRowDraft] = useState(null);
@@ -139,11 +281,12 @@ export function DbSession({ session, visible, update, focusMode, onToggleFocus }
   const [actionLog, setActionLog] = useState([]);
 
   const connectedRef = useRef(false);
+  const sourceBeforeDdlRef = useRef('table');
 
   const pushLog = useCallback((action, message, durationMs = null, isError = false) => {
     setActionLog(prev => [
       {
-        id: prev.length + 1,
+        id: (prev[0]?.id ?? 0) + 1,
         time: nowTimeStr(),
         action,
         message,
@@ -231,7 +374,7 @@ export function DbSession({ session, visible, update, focusMode, onToggleFocus }
   const connectDb = useCallback(async () => {
     setStatus('Menghubungkan');
     setErrorMsg('');
-    update(session.id, { state: 'connecting' });
+    update(session.id, 'Menghubungkan');
     try {
       const resp = await fetch(gatewayUrl('/api/db/connect'), {
         method: 'POST',
@@ -264,13 +407,13 @@ export function DbSession({ session, visible, update, focusMode, onToggleFocus }
       setActiveSchema(active);
       if (active) setExpandedSchemas({ [active]: true });
       setStatus('Terhubung');
-      update(session.id, { state: 'connected' });
+      update(session.id, 'Terhubung');
       pushLog('Connect', `Connected (${nextSchemas.length} schema, ${nextTables.length} tabel)`);
     } catch (err) {
       const msg = err?.message || 'Gagal menghubungkan ke database.';
       setStatus('Gagal terhubung');
       setErrorMsg(msg);
-      update(session.id, { state: 'error' });
+      update(session.id, 'Gagal terhubung');
       pushLog('Connect', msg, null, true);
     }
   }, [profile, proto, pushLog, readOnly, session.id, session.password, session.sshPassword, update]);
@@ -308,7 +451,6 @@ export function DbSession({ session, visible, update, focusMode, onToggleFocus }
     const key = `${tbl.schema}.${tbl.name}`;
     setSelectedTableKey(key);
     setStagedEdits([]);
-    setEditingCell(null);
     setNewRowDraft(null);
     const q = n => quoteIdFor(proto, n);
     const full = tbl.schema && tbl.schema !== 'main' ? `${q(tbl.schema)}.${q(tbl.name)}` : q(tbl.name);
@@ -368,8 +510,7 @@ export function DbSession({ session, visible, update, focusMode, onToggleFocus }
         const { [colName]: _removed, ...rest } = e.changes;
         return Object.keys(rest).length > 0 ? [{ ...e, changes: rest }] : [];
       }));
-      setEditingCell(null);
-      return;
+        return;
     }
     setStagedEdits(prev => {
       const idx = prev.findIndex(e => e.kind === 'update' && e.pkVal === pkVal);
@@ -380,7 +521,6 @@ export function DbSession({ session, visible, update, focusMode, onToggleFocus }
       }
       return [...prev, { kind: 'update', pkCol: pkColumn, pkVal, changes: { [colName]: nextVal } }];
     });
-    setEditingCell(null);
   };
 
   const stageRowDelete = (rowIndex) => {
@@ -427,7 +567,7 @@ export function DbSession({ session, visible, update, focusMode, onToggleFocus }
   const exportCsv = () => {
     if (!activeResult?.columns?.length) return;
     const escapeCsv = v => {
-      const s = v === null || v === undefined ? '' : String(v);
+      const s = v === null || v === undefined ? '' : formatCell(v);
       return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
     };
     const lines = [
@@ -441,6 +581,20 @@ export function DbSession({ session, visible, update, focusMode, onToggleFocus }
     a.click();
     setTimeout(() => URL.revokeObjectURL(a.href), 1000);
   };
+
+  // Return to whatever was shown before: treating a SQL result as the selected table's rows would
+  // make it editable and write the edits to the wrong table.
+  const toggleDdl = () => {
+    if (resultSource === 'ddl') {
+      setResultSource(sourceBeforeDdlRef.current);
+    } else {
+      sourceBeforeDdlRef.current = resultSource;
+      setResultSource('ddl');
+    }
+  };
+
+  const gridActionsRef = useRef(null);
+  gridActionsRef.current = { stageCellUpdate, stageRowDelete };
 
   const ddlText = useMemo(() => generateTableDdl(selectedTable, proto), [selectedTable, proto]);
   const sqlLineCount = useMemo(() => Math.max(6, sqlText.split('\n').length), [sqlText]);
@@ -456,7 +610,7 @@ export function DbSession({ session, visible, update, focusMode, onToggleFocus }
           <button type="button" onClick={exportCsv} title="Export hasil sebagai CSV" disabled={!activeResult?.columns?.length}>
             <Download size={14} /> CSV
           </button>
-          <button type="button" onClick={() => setResultSource(s => s === 'ddl' ? 'table' : 'ddl')} disabled={!selectedTable}>
+          <button type="button" onClick={toggleDdl} disabled={!selectedTable}>
             <Code2 size={14} /> DDL
           </button>
           <button type="button" onClick={() => refreshSchema().catch(() => {})} title="Refresh Navigator Schemas">
@@ -668,6 +822,7 @@ export function DbSession({ session, visible, update, focusMode, onToggleFocus }
               <textarea
                 className="wb-sql-textarea"
                 spellCheck={false}
+                wrap="off"
                 placeholder="Tulis query SQL di sini (Ctrl+Enter untuk menjalankan), atau klik tabel di Navigator…"
                 value={sqlText}
                 onChange={e => setSqlText(e.target.value)}
@@ -753,76 +908,14 @@ export function DbSession({ session, visible, update, focusMode, onToggleFocus }
                   </form>
                 )}
 
-                <div className="db-table-scroll">
-                  <table className="db-grid-table">
-                    <thead>
-                      <tr>
-                        {!readOnly && resultSource === 'table' && pkColumn && <th style={{ width: 38 }}>#</th>}
-                        {activeResult.columns.map((col, cIdx) => (
-                          <th key={cIdx}>{col}</th>
-                        ))}
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {activeResult.rows.map((row, rIdx) => {
-                        const pkIdx = pkColumn ? activeResult.columns.indexOf(pkColumn) : -1;
-                        const pkVal = pkIdx >= 0 ? row[pkIdx] : null;
-                        const isDeleted =
-                          resultSource === 'table' && pkIdx >= 0 && stagedEdits.some(e => e.kind === 'delete' && e.pkVal === pkVal);
-                        const stagedUpdate =
-                          resultSource === 'table' && pkIdx >= 0 ? stagedEdits.find(e => e.kind === 'update' && e.pkVal === pkVal) : null;
-                        return (
-                          <tr key={rIdx} className={isDeleted ? 'deleted-row' : ''}>
-                            {!readOnly && resultSource === 'table' && pkColumn && (
-                              <td>
-                                <button type="button" className="icon-btn" title="Hapus baris" onClick={() => stageRowDelete(rIdx)}>
-                                  <Trash2 size={13} />
-                                </button>
-                              </td>
-                            )}
-                            {row.map((cell, cIdx) => {
-                              const colName = activeResult.columns[cIdx];
-                              const hasChange = stagedUpdate && colName in stagedUpdate.changes;
-                              const shown = hasChange ? stagedUpdate.changes[colName] : cell;
-                              const isEditing =
-                                editingCell && editingCell.rowIndex === rIdx && editingCell.colName === colName;
-                              return (
-                                <td
-                                  key={cIdx}
-                                  className={(shown === null ? 'is-null ' : '') + (hasChange ? 'is-dirty' : '')}
-                                  onDoubleClick={() => {
-                                    if (!readOnly && resultSource === 'table' && pkColumn) {
-                                      setEditingCell({
-                                        rowIndex: rIdx,
-                                        colName,
-                                        value: shown === null ? '' : String(shown),
-                                      });
-                                    }
-                                  }}
-                                >
-                                  {isEditing ? (
-                                    <input
-                                      autoFocus
-                                      value={editingCell.value}
-                                      onChange={e => setEditingCell(c => ({ ...c, value: e.target.value }))}
-                                      onBlur={() => stageCellUpdate(rIdx, colName, editingCell.value)}
-                                      onKeyDown={e => {
-                                        if (e.key === 'Enter') stageCellUpdate(rIdx, colName, editingCell.value);
-                                        if (e.key === 'Escape') setEditingCell(null);
-                                      }}
-                                    />
-                                  ) : (
-                                    formatCell(shown)
-                                  )}
-                                </td>
-                              );
-                            })}
-                          </tr>
-                        );
-                      })}
-                    </tbody>
-                  </table>
-                </div>
+                <DbResultGrid
+                  result={activeResult}
+                  isTable={resultSource === 'table'}
+                  editable={!readOnly && resultSource === 'table' && Boolean(pkColumn)}
+                  pkColumn={pkColumn}
+                  stagedEdits={stagedEdits}
+                  actionsRef={gridActionsRef}
+                />
               </div>
             ) : null}
 

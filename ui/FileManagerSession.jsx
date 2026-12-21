@@ -1,5 +1,6 @@
-import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
+import React, { useDeferredValue, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { invoke, isTauri } from '@tauri-apps/api/core';
+import { visibleRowRange } from './rowWindow';
 import {
   ArrowUp,
   ArrowUpDown,
@@ -39,6 +40,8 @@ import {
   validateRemoteEntryName,
 } from './protocols';
 
+// Longer listings only mount the rows near the viewport.
+const WINDOW_MIN_ROWS = 150;
 const DOWNLOAD_PREF_KEY = 'rdpworkspace.downloadLocation.v1';
 
 function readDownloadPref() {
@@ -389,13 +392,14 @@ export function FileManagerSession({ session, visible, update, focusMode, onTogg
     };
   }, [session, proto, badge, reconnectTick, update, loadDirectory, buildConnectPayload]);
 
+  const deferredFilter = useDeferredValue(filterText);
   const sortedEntries = useMemo(() => {
-    const q = filterText.trim().toLowerCase();
+    const q = deferredFilter.trim().toLowerCase();
     const visibleItems = q
       ? entries.filter(item => (item.name || '').toLowerCase().includes(q))
       : entries;
     return sortFileEntries(visibleItems, sortCol, sortDir);
-  }, [entries, filterText, sortCol, sortDir]);
+  }, [entries, deferredFilter, sortCol, sortDir]);
 
   const toggleSort = (col) => {
     const nextDir = sortCol === col && sortDir === 'ascending' ? 'descending' : 'ascending';
@@ -1109,6 +1113,122 @@ export function FileManagerSession({ session, visible, update, focusMode, onTogg
     }
   };
 
+  // Built once per listing: transfer progress ticks every 250 ms and must not rebuild thousands of rows.
+  const rowActionsRef = useRef(null);
+  rowActionsRef.current = { loadDirectory, handleDownload };
+  const tableWrapRef = useRef(null);
+  const [rowWindow, setRowWindow] = useState({ start: 0, end: 60, height: 45 });
+  const windowed = sortedEntries.length > WINDOW_MIN_ROWS;
+  const syncRows = React.useCallback(() => {
+    const wrap = tableWrapRef.current;
+    if (!wrap || wrap.clientHeight === 0) return;
+    const height = wrap.querySelector('tr[data-entry]')?.getBoundingClientRect().height || 45;
+    const next = visibleRowRange(wrap.scrollTop, wrap.clientHeight, sortedEntries.length, height);
+    setRowWindow(prev => (prev.start === next.start && prev.end === next.end && prev.height === height ? prev : { ...next, height }));
+  }, [sortedEntries.length]);
+  useLayoutEffect(() => {
+    if (tableWrapRef.current) tableWrapRef.current.scrollTop = 0;
+  }, [currentPath]);
+  useLayoutEffect(() => { syncRows(); }, [syncRows, currentPath, visible]);
+  useEffect(() => {
+    if (!windowed || !tableWrapRef.current) return undefined;
+    const observer = new ResizeObserver(syncRows);
+    observer.observe(tableWrapRef.current);
+    return () => observer.disconnect();
+  }, [windowed, syncRows]);
+  const rowStart = windowed ? Math.min(rowWindow.start, sortedEntries.length) : 0;
+  const rowEnd = windowed ? Math.min(rowWindow.end, sortedEntries.length) : sortedEntries.length;
+
+  const entryRows = useMemo(() => sortedEntries.slice(rowStart, rowEnd).map(entry => {
+                const isDownloading = Boolean(downloadingPaths[entry.path]);
+                return (
+                <tr
+                  key={entry.path}
+                  data-entry=""
+                  className={(entry.isDir ? 'is-dir' : 'is-file') + (isDownloading ? ' is-downloading' : '')}
+                  onDoubleClick={() => {
+                    if (entry.isDir) {
+                      rowActionsRef.current.loadDirectory(entry.path);
+                    } else if (!isDownloading) {
+                      rowActionsRef.current.handleDownload(entry);
+                    }
+                  }}
+                >
+                  <th scope="row" className="fm-name-cell">
+                    <button
+                      type="button"
+                      className="fm-entry-link"
+                      disabled={isDownloading}
+                      onClick={() => {
+                        if (entry.isDir) {
+                          rowActionsRef.current.loadDirectory(entry.path);
+                        } else {
+                          rowActionsRef.current.handleDownload(entry);
+                        }
+                      }}
+                      title={entry.isDir ? `Buka folder ${entry.name}` : isDownloading ? `Sedang mengunduh ${entry.name}…` : `Unduh ${entry.name}`}
+                    >
+                      {entry.isDir
+                        ? <Folder size={16} className="fm-icon-dir" aria-hidden="true"/>
+                        : isDownloading
+                          ? <Loader2 size={16} className="fm-icon-downloading spin" aria-hidden="true"/>
+                          : <FileIcon size={16} className="fm-icon-file" aria-hidden="true"/>}
+                      <span>{entry.name}</span>
+                      {isDownloading && <span className="fm-downloading-pill">Mengunduh…</span>}
+                      {!isDownloading && entry.permissions && <code className="fm-perm">{entry.permissions}</code>}
+                    </button>
+                  </th>
+                  <td className="col-size" data-value={entry.size}>
+                    {entry.isDir ? 'Folder' : formatBytes(entry.size)}
+                  </td>
+                  <td className="col-modified" data-value={entry.modifiedMs || 0}>
+                    {formatModifiedDate(entry.modified, entry.modifiedMs)}
+                  </td>
+                  <td className="col-actions">
+                    <div className="fm-row-actions">
+                      {!entry.isDir && (
+                        <button
+                          type="button"
+                          className="icon-btn"
+                          disabled={isDownloading}
+                          title={isDownloading ? 'Sedang mengunduh…' : 'Unduh'}
+                          aria-label={isDownloading ? `Sedang mengunduh ${entry.name}` : `Unduh ${entry.name}`}
+                          onClick={() => rowActionsRef.current.handleDownload(entry)}
+                        >
+                          {isDownloading ? <Loader2 size={14} className="spin"/> : <Download size={14}/>}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="icon-btn"
+                        title="Ubah nama"
+                        aria-label={`Ubah nama ${entry.name}`}
+                        onClick={() => {
+                          setModalValue(entry.name);
+                          setModalError('');
+                          setActionModal({ type: 'rename', entry });
+                        }}
+                      >
+                        <Pencil size={14}/>
+                      </button>
+                      <button
+                        type="button"
+                        className="icon-btn danger-icon"
+                        title="Hapus"
+                        aria-label={`Hapus ${entry.name}`}
+                        onClick={() => {
+                          setModalError('');
+                          setActionModal({ type: 'delete', entry });
+                        }}
+                      >
+                        <Trash2 size={14}/>
+                      </button>
+                    </div>
+                  </td>
+                </tr>
+                );
+              }), [sortedEntries, downloadingPaths, rowStart, rowEnd]);
+
   const breadcrumbs = useMemo(() => breadcrumbSegments(currentPath, proto), [currentPath, proto]);
   const canGoUp = proto === 's3' ? currentPath !== '' : currentPath !== '/';
 
@@ -1304,7 +1424,7 @@ export function FileManagerSession({ session, visible, update, focusMode, onTogg
     >
       <div className="sr-only" role="status">{liveStatus}</div>
       {live && (
-        <div className="fm-table-wrap" tabIndex={0} role="region" aria-labelledby={captionId}>
+        <div className="fm-table-wrap" ref={tableWrapRef} onScroll={windowed ? syncRows : undefined} tabIndex={0} role="region" aria-labelledby={captionId}>
           <table className="fm-table">
             <caption id={captionId} className="sr-only">
               Daftar file {badge} di {currentPath || '/'}
@@ -1336,94 +1456,11 @@ export function FileManagerSession({ session, visible, update, focusMode, onTogg
                     {loading ? 'Memuat daftar file…' : filterText ? 'Tidak ada item yang cocok dengan filter.' : 'Folder ini kosong.'}
                   </td>
                 </tr>
-              ) : sortedEntries.map(entry => {
-                const isDownloading = Boolean(downloadingPaths[entry.path]);
-                return (
-                <tr
-                  key={entry.path}
-                  className={(entry.isDir ? 'is-dir' : 'is-file') + (isDownloading ? ' is-downloading' : '')}
-                  onDoubleClick={() => {
-                    if (entry.isDir) {
-                      loadDirectory(entry.path);
-                    } else if (!isDownloading) {
-                      handleDownload(entry);
-                    }
-                  }}
-                >
-                  <th scope="row" className="fm-name-cell">
-                    <button
-                      type="button"
-                      className="fm-entry-link"
-                      disabled={isDownloading}
-                      onClick={() => {
-                        if (entry.isDir) {
-                          loadDirectory(entry.path);
-                        } else {
-                          handleDownload(entry);
-                        }
-                      }}
-                      title={entry.isDir ? `Buka folder ${entry.name}` : isDownloading ? `Sedang mengunduh ${entry.name}…` : `Unduh ${entry.name}`}
-                    >
-                      {entry.isDir
-                        ? <Folder size={16} className="fm-icon-dir" aria-hidden="true"/>
-                        : isDownloading
-                          ? <Loader2 size={16} className="fm-icon-downloading spin" aria-hidden="true"/>
-                          : <FileIcon size={16} className="fm-icon-file" aria-hidden="true"/>}
-                      <span>{entry.name}</span>
-                      {isDownloading && <span className="fm-downloading-pill">Mengunduh…</span>}
-                      {!isDownloading && entry.permissions && <code className="fm-perm">{entry.permissions}</code>}
-                    </button>
-                  </th>
-                  <td className="col-size" data-value={entry.size}>
-                    {entry.isDir ? 'Folder' : formatBytes(entry.size)}
-                  </td>
-                  <td className="col-modified" data-value={entry.modifiedMs || 0}>
-                    {formatModifiedDate(entry.modified, entry.modifiedMs)}
-                  </td>
-                  <td className="col-actions">
-                    <div className="fm-row-actions">
-                      {!entry.isDir && (
-                        <button
-                          type="button"
-                          className="icon-btn"
-                          disabled={isDownloading}
-                          title={isDownloading ? 'Sedang mengunduh…' : 'Unduh'}
-                          aria-label={isDownloading ? `Sedang mengunduh ${entry.name}` : `Unduh ${entry.name}`}
-                          onClick={() => handleDownload(entry)}
-                        >
-                          {isDownloading ? <Loader2 size={14} className="spin"/> : <Download size={14}/>}
-                        </button>
-                      )}
-                      <button
-                        type="button"
-                        className="icon-btn"
-                        title="Ubah nama"
-                        aria-label={`Ubah nama ${entry.name}`}
-                        onClick={() => {
-                          setModalValue(entry.name);
-                          setModalError('');
-                          setActionModal({ type: 'rename', entry });
-                        }}
-                      >
-                        <Pencil size={14}/>
-                      </button>
-                      <button
-                        type="button"
-                        className="icon-btn danger-icon"
-                        title="Hapus"
-                        aria-label={`Hapus ${entry.name}`}
-                        onClick={() => {
-                          setModalError('');
-                          setActionModal({ type: 'delete', entry });
-                        }}
-                      >
-                        <Trash2 size={14}/>
-                      </button>
-                    </div>
-                  </td>
-                </tr>
-                );
-              })}
+              ) : <>
+                {rowStart > 0 && <tr aria-hidden="true" style={{ height: rowStart * rowWindow.height }}/>}
+                {entryRows}
+                {rowEnd < sortedEntries.length && <tr aria-hidden="true" style={{ height: (sortedEntries.length - rowEnd) * rowWindow.height }}/>}
+              </>}
             </tbody>
           </table>
         </div>
