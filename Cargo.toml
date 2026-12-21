@@ -2,6 +2,7 @@
 name = "rdpwebsite"
 version = "0.1.29"
 edition = "2024"
+license = "MIT"
 
 [dependencies]
 anyhow = "1"

@@ -1,6 +1,7 @@
 {
   "name": "rdpwebsite",
   "version": "0.1.29",
+  "license": "MIT",
   "private": true,
   "type": "module",
   "scripts": {
