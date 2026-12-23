@@ -257,6 +257,27 @@ export function ChromeCdpSession({
       const winList = Array.isArray(data.windows) ? data.windows : [];
       setBrowserName(data.browser || browserLabel);
       setConnectionMode(data.mode || '');
+      if (electronMode && electronAppName && data.userAgent) {
+        const expectedSlug = electronAppName
+          .replace(/\.exe$/i, '')
+          .toLowerCase()
+          .replace(/[^a-z0-9]/g, '');
+        const uaSlug = String(data.userAgent).toLowerCase().replace(/[^a-z0-9]/g, '');
+        const targetBlob = list.map(t => `${t.title || ''} ${t.url || ''}`).join(' ').toLowerCase().replace(/[^a-z0-9]/g, '');
+        const knownMismatchApps = ['githubdesktop', 'vscode', 'discord', 'slack', 'spotify', 'obsidian', 'bruno', 'postman', 'cursor', 'antigravity'];
+        const detectedOther = knownMismatchApps.find(
+          slug => slug !== expectedSlug && !expectedSlug.includes(slug) && uaSlug.includes(slug)
+        );
+        if (expectedSlug && detectedOther && !uaSlug.includes(expectedSlug) && !targetBlob.includes(expectedSlug)) {
+          setTargets([]);
+          setActiveTargetId('');
+          setStatus('Port CDP dipakai aplikasi lain');
+          setDetail(`Port ${host}:${port} saat ini terhubung ke aplikasi lain, bukan ${electronAppName}. Klik "Restart dengan CDP" untuk mengaktifkan CDP khusus ${electronAppName}.`);
+          update(session.id, 'Gagal terhubung');
+          return null;
+        }
+      }
+
       setTargets(list);
       setWindows(winList);
 
@@ -303,7 +324,7 @@ export function ChromeCdpSession({
     } finally {
       if (!silent) setRefreshingTabs(false);
     }
-  }, [browserLabel, host, port, selectedBrowser, session.id, update]);
+  }, [browserLabel, electronAppName, electronMode, host, port, selectedBrowser, session.id, update]);
 
   useEffect(() => {
     loadTargets();

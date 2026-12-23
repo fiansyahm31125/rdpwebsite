@@ -14,6 +14,38 @@ function mouseButtonName(button) {
   return 'left';
 }
 
+const KNOWN_ELECTRON_PORTS = {
+  'githubdesktop.exe': 9333,
+  'code.exe': 9334,
+  'code - insiders.exe': 9334,
+  'antigravity.exe': 9335,
+  'discord.exe': 9336,
+  'discordptb.exe': 9336,
+  'discordcanary.exe': 9336,
+  'slack.exe': 9337,
+  'spotify.exe': 9338,
+  'obsidian.exe': 9339,
+  'bruno.exe': 9340,
+  'ms-teams.exe': 9341,
+  'teams.exe': 9341,
+  'postman.exe': 9342,
+  'cursor.exe': 9343,
+  'insomnia.exe': 9344,
+  'notion.exe': 9345,
+  'figma.exe': 9346,
+};
+
+function defaultCdpPortForProcess(processName) {
+  const key = String(processName || '').trim().toLowerCase();
+  if (!key) return 9333;
+  if (KNOWN_ELECTRON_PORTS[key]) return KNOWN_ELECTRON_PORTS[key];
+  let hash = 0;
+  for (let i = 0; i < key.length; i += 1) {
+    hash = ((hash << 5) - hash + key.charCodeAt(i)) | 0;
+  }
+  return 9350 + (Math.abs(hash) % 40);
+}
+
 export function AppWindowSession({
   session,
   visible,
@@ -43,6 +75,7 @@ export function AppWindowSession({
     return 'compatible';
   });
   const [cdpPort, setCdpPort] = useState(() => String(profile.appCdpPort || '9333'));
+  const portsByProcessRef = useRef({});
   const [restartBusy, setRestartBusy] = useState(false);
   const [restartNote, setRestartNote] = useState('');
   const [reconnectKey, setReconnectKey] = useState(0);
@@ -65,6 +98,17 @@ export function AppWindowSession({
     () => (isCdpMode ? windows.filter(w => w.isElectron) : windows),
     [isCdpMode, windows]
   );
+
+  // Keep CDP port synchronized to the currently selected Electron app so switching apps auto-switches target.
+  useEffect(() => {
+    if (!isCdpMode || !selectedWindow?.isElectron) return;
+    const procKey = String(selectedWindow.processName || '').trim().toLowerCase();
+    if (!procKey) return;
+    const mapped = portsByProcessRef.current[procKey] || String(defaultCdpPortForProcess(procKey));
+    if (mapped !== cdpPort) {
+      setCdpPort(mapped);
+    }
+  }, [isCdpMode, selectedWindow?.hwnd, selectedWindow?.processName]);
 
   useEffect(() => {
     const el = wrapRef.current;
@@ -395,7 +439,12 @@ export function AppWindowSession({
                 aria-label="Port CDP aplikasi Electron"
                 title="Port remote debugging (--remote-debugging-port)"
                 value={cdpPort}
-                onChange={e => setCdpPort(e.target.value)}
+                onChange={e => {
+                  const nextPort = e.target.value;
+                  setCdpPort(nextPort);
+                  const procKey = String(selectedWindow?.processName || '').trim().toLowerCase();
+                  if (procKey) portsByProcessRef.current[procKey] = nextPort;
+                }}
               />
               {selectedWindow?.isElectron && (
                 <button
@@ -438,6 +487,7 @@ export function AppWindowSession({
             </div>
           )}
           <ChromeCdpSession
+            key={`${selectedHwnd}-${Number(cdpPort) || 9333}-${reconnectKey}`}
             session={cdpSessionObj}
             visible={visible}
             update={update}

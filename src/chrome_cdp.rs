@@ -127,6 +127,8 @@ pub struct ChromeTargetsResponse {
     pub host: String,
     pub port: u16,
     pub browser: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub user_agent: String,
     pub protocol_version: String,
     pub mode: String,
     pub windows: Vec<ChromeWindowInfo>,
@@ -640,6 +642,11 @@ async fn fetch_targets_via_http(
         .and_then(|v| v.as_str())
         .unwrap_or("Chrome")
         .to_string();
+    let user_agent = version_json
+        .get("User-Agent")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
     let protocol_version = version_json
         .get("Protocol-Version")
         .and_then(|v| v.as_str())
@@ -688,6 +695,7 @@ async fn fetch_targets_via_http(
         host: host.to_string(),
         port,
         browser,
+        user_agent,
         protocol_version,
         mode: "http".to_string(),
         windows,
@@ -772,6 +780,7 @@ async fn fetch_targets_via_browser_ws(
         host: "127.0.0.1".to_string(),
         port: active.port,
         browser,
+        user_agent: String::new(),
         protocol_version,
         mode: "main-profile".to_string(),
         windows,
