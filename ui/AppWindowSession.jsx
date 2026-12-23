@@ -30,7 +30,9 @@ export function AppWindowSession({
   const wsRef = useRef(null);
   const decodingRef = useRef(false);
   const latestPacketRef = useRef(null);
+  const pointerDownRef = useRef(false);
   const frameSizeRef = useRef({ width: 1024, height: 680 });
+  const noHoverCursorHijack = profile.appNoHoverCursorHijack !== false;
 
   const [windows, setWindows] = useState([]);
   const [selectedHwnd, setSelectedHwnd] = useState('');
@@ -371,18 +373,26 @@ export function AppWindowSession({
           }}
           onContextMenu={e => e.preventDefault()}
           onPointerDown={e => {
+            pointerDownRef.current = true;
             wrapRef.current?.focus();
             e.currentTarget.setPointerCapture?.(e.pointerId);
             const { x, y } = normCoords(e);
             sendInput({ type: 'mouseDown', x, y, button: mouseButtonName(e.button) });
           }}
           onPointerMove={e => {
+            if (inputMode === 'compatible' && noHoverCursorHijack && !pointerDownRef.current && e.buttons === 0) {
+              return;
+            }
             const { x, y } = normCoords(e);
             sendInput({ type: 'mouseMove', x, y });
           }}
           onPointerUp={e => {
+            pointerDownRef.current = false;
             const { x, y } = normCoords(e);
             sendInput({ type: 'mouseUp', x, y, button: mouseButtonName(e.button) });
+          }}
+          onPointerCancel={() => {
+            pointerDownRef.current = false;
           }}
           onWheel={e => {
             e.preventDefault();

@@ -58,6 +58,7 @@ const defaults = {
   readOnly: false,
   appProcess: '',
   appInputMode: 'compatible',
+  appNoHoverCursorHijack: true,
   sshUsername: '',
   sshFingerprint: '',
   privateKey: '',
@@ -2252,6 +2253,7 @@ function ProfileForm({ profile, mode = 'computer', save, remove, close }) {
         username: isS3 || isSqlite || isApp ? '' : username,
         appProcess: isApp ? form.appProcess.trim() : '',
         appInputMode: isApp ? (form.appInputMode === 'background' ? 'background' : 'compatible') : 'compatible',
+        appNoHoverCursorHijack: isApp ? (form.appNoHoverCursorHijack !== false) : true,
         database: isDb ? form.database.trim() : '',
         readOnly: isDb ? Boolean(form.readOnly) : false,
         domain: isRdp ? form.domain.trim() : '',
@@ -2505,7 +2507,15 @@ function ProfileForm({ profile, mode = 'computer', save, remove, close }) {
               <option value="background">Background (PostMessage — Win32 Klasik)</option>
             </select>
           </label>
-          <small>Mengakses jendela aplikasi yang sedang berjalan di komputer ini (PC lokal, tanpa Host/Port). Mode Compatible mendukung Paint, GitHub Desktop, VS Code, dll.</small>
+          <label className="checkbox-field">
+            <input
+              type="checkbox"
+              checked={form.appNoHoverCursorHijack !== false}
+              onChange={e => setForm(f => ({ ...f, appNoHoverCursorHijack: e.target.checked }))}
+            />
+            <span>Cegah kursor geser saat hover (no-hover-cursor-hijack)</span>
+          </label>
+          <small>Mengakses jendela aplikasi yang sedang berjalan di komputer ini (PC lokal, tanpa Host/Port). Saat opsi no-hover-cursor-hijack aktif (default), kursor hanya berpindah ketika klik, drag, atau scroll.</small>
         </div>
       )}
 
