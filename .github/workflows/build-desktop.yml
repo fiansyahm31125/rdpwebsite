@@ -71,7 +71,7 @@ jobs:
             update_target: linux-x86_64
             update_package: src-tauri/target/release/bundle/appimage/*.AppImage
             packages: src-tauri/target/release/bundle/deb/*.deb
-          - runner: macos-15
+          - runner: macos-latest
             artifact: rdp-workspace-macos-arm64
             bundles: app,dmg
             update_target: darwin-aarch64
