@@ -25,8 +25,14 @@ import {
 } from './protocols.js';
 
 test('protocol detection, defaults, badges, and destinations work across all 8 protocols', () => {
-  assert.equal(PROTOCOLS.length, 8);
+  assert.equal(PROTOCOLS.length, 9);
   assert.equal(DB_PROTOCOLS.length, 3);
+  assert.equal(protocolOf({ protocol: 'app' }), 'app');
+  assert.equal(workspaceModeOf({ protocol: 'app' }), 'computer');
+  assert.equal(defaultPortForProtocol('app'), '');
+  assert.equal(protocolBadge({ protocol: 'app' }), 'APP');
+  assert.equal(destination({ protocol: 'app' }), 'Aplikasi Lokal (PC Ini)');
+  assert.equal(destination({ protocol: 'app', appProcess: 'mspaint.exe' }), 'mspaint.exe');
   assert.equal(isDatabaseProtocol('mysql'), true);
   assert.equal(isDatabaseProtocol('postgres'), true);
   assert.equal(isDatabaseProtocol('sqlite'), true);

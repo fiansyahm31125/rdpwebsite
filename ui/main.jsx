@@ -1,7 +1,7 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { isTauri } from '@tauri-apps/api/core';
-import { ArrowUpRight, Cable, ChevronUp, ClipboardCopy, ClipboardPaste, Database, Expand, FolderLock, FolderOpen, Globe, Laptop, Maximize2, Minimize2, Monitor, Palette, PanelLeftClose, PanelLeftOpen, Paperclip, Pencil, Plus, Search, Terminal, Trash2, Upload, X } from 'lucide-react';
+import { ArrowUpRight, Cable, ChevronUp, ClipboardCopy, ClipboardPaste, Database, Expand, FolderLock, FolderOpen, Globe, Laptop, LayoutGrid, Maximize2, Minimize2, Monitor, Palette, PanelLeftClose, PanelLeftOpen, Paperclip, Pencil, Plus, Search, Terminal, Trash2, Upload, X } from 'lucide-react';
 import './style.css';
 import { UpdateNotice } from './UpdateNotice';
 import { WebModeControl } from './WebModeControl';
@@ -10,6 +10,7 @@ import { ShellCrabLogo } from './ShellCrabLogo';
 import { SshTerminalSession } from './SshTerminalSession';
 import { FileManagerSession } from './FileManagerSession';
 import { ChromeCdpSession } from './ChromeCdpSession';
+import { AppWindowSession } from './AppWindowSession';
 import { DbSession } from './DbSession';
 import { DB_PROTOCOLS, PROTOCOLS, defaultPortForProtocol, destination, formatBytes, isDatabaseProtocol, isFileProtocol, protocolBadge, protocolOf, workspaceModeOf } from './protocols';
 import { DEFAULT_ZOOM, RDP_RESOLUTIONS, VNC_RESOLUTIONS, ZOOM_LEVELS, computeRdpTargetResolution, computeVncTargetResolution, computeZoomedSize, normalizeZoom } from './zoom';
@@ -55,6 +56,8 @@ const defaults = {
   sshPort: '22',
   database: '',
   readOnly: false,
+  appProcess: '',
+  appInputMode: 'compatible',
   sshUsername: '',
   sshFingerprint: '',
   privateKey: '',
@@ -1968,6 +1971,8 @@ function ProtocolIcon({ protocol }) {
   switch (protocol) {
     case 'chrome':
       return <Globe size={17}/>;
+    case 'app':
+      return <LayoutGrid size={17}/>;
     case 'ssh':
       return <Terminal size={17}/>;
     case 'sftp':
@@ -1995,6 +2000,9 @@ const RemoteSession = React.memo(function RemoteSession({ session, visible, upda
   }
   if (proto === 'chrome') {
     return <ChromeCdpSession session={session} visible={visible} update={update} onZoomChange={onZoomChange} focusMode={focusMode} onToggleFocus={onToggleFocus} liteMode={liteMode}/>;
+  }
+  if (proto === 'app') {
+    return <AppWindowSession session={session} visible={visible} update={update} onZoomChange={onZoomChange} focusMode={focusMode} onToggleFocus={onToggleFocus} liteMode={liteMode}/>;
   }
   if (proto === 'ssh') {
     return <SshTerminalSession session={session} visible={visible} update={update} focusMode={focusMode} onToggleFocus={onToggleFocus} liteMode={liteMode}/>;
@@ -2078,6 +2086,7 @@ function ProfileForm({ profile, mode = 'computer', save, remove, close }) {
   const isRdp = proto === 'rdp';
   const isVnc = proto === 'vnc';
   const isChrome = proto === 'chrome';
+  const isApp = proto === 'app';
   const isSshFamily = proto === 'ssh' || proto === 'sftp';
   const isFtp = proto === 'ftp';
   const isWebDav = proto === 'webdav';
@@ -2212,6 +2221,8 @@ function ProfileForm({ profile, mode = 'computer', save, remove, close }) {
           setError('Path file SQLite (atau :memory:) wajib diisi.');
           return;
         }
+      } else if (isApp) {
+        // Aplikasi lokal di PC ini tidak memerlukan Host/Port
       } else {
         if (!host || /[\s/\\?#@]/.test(host) || !Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
           setError('Isi Host/IP dan Port (1–65535) dengan benar.');
@@ -2236,9 +2247,11 @@ function ProfileForm({ profile, mode = 'computer', save, remove, close }) {
         protocol: proto,
         id: profile?.id || crypto.randomUUID(),
         name,
-        host: isWebDav || isS3 || isSqlite ? '' : host,
-        port: isWebDav || isS3 || isSqlite ? '' : String(portNum),
-        username: isS3 || isSqlite ? '' : username,
+        host: isWebDav || isS3 || isSqlite || isApp ? '' : host,
+        port: isWebDav || isS3 || isSqlite || isApp ? '' : String(portNum),
+        username: isS3 || isSqlite || isApp ? '' : username,
+        appProcess: isApp ? form.appProcess.trim() : '',
+        appInputMode: isApp ? (form.appInputMode === 'background' ? 'background' : 'compatible') : 'compatible',
         database: isDb ? form.database.trim() : '',
         readOnly: isDb ? Boolean(form.readOnly) : false,
         domain: isRdp ? form.domain.trim() : '',
@@ -2287,7 +2300,7 @@ function ProfileForm({ profile, mode = 'computer', save, remove, close }) {
 
       <label>
         Nama koneksi
-        <input required placeholder={isMysql ? 'laragon MySQL' : isPostgres ? 'Production DB' : isSqlite ? 'Local SQLite' : isChrome ? 'Browser Lokal' : isS3 ? 'Bucket Backup S3' : isWebDav ? 'Nextcloud WebDAV' : isSshFamily ? 'VPS Production' : isFtp ? 'FTP Server' : isVnc ? 'Server VNC' : 'PC kantor'} autoFocus {...field('name')}/>
+        <input required placeholder={isMysql ? 'laragon MySQL' : isPostgres ? 'Production DB' : isSqlite ? 'Local SQLite' : isApp ? 'Paint / GitHub Desktop' : isChrome ? 'Browser Lokal' : isS3 ? 'Bucket Backup S3' : isWebDav ? 'Nextcloud WebDAV' : isSshFamily ? 'VPS Production' : isFtp ? 'FTP Server' : isVnc ? 'Server VNC' : 'PC kantor'} autoFocus {...field('name')}/>
       </label>
 
       {isSqlite && <>
@@ -2334,7 +2347,7 @@ function ProfileForm({ profile, mode = 'computer', save, remove, close }) {
         </label>
       </>}
 
-      {!isWebDav && !isS3 && !isSqlite && (
+      {!isWebDav && !isS3 && !isSqlite && !isApp && (
         <div className="fields host-fields">
           <label>Hostname / IP<input required placeholder={isDbServer ? '127.0.0.1' : '192.168.1.20'} {...field('host')}/></label>
           <label>{isVnc && form.useSsh ? <>Port VNC <small>server</small></> : 'Port'}<input required type="number" min="1" max="65535" {...field('port')}/></label>
@@ -2479,7 +2492,24 @@ function ProfileForm({ profile, mode = 'computer', save, remove, close }) {
         </div>
       )}
 
-      {(isRdp || isVnc || isChrome) && (
+      {isApp && (
+        <div className="ssh-box">
+          <label>
+            Target Aplikasi <small>opsional (kosongkan untuk pilih saat sesi dibuka)</small>
+            <input placeholder="mspaint.exe / GitHubDesktop.exe" {...field('appProcess')}/>
+          </label>
+          <label>
+            Mode Input
+            <select value={form.appInputMode || 'compatible'} onChange={e => setForm(f => ({ ...f, appInputMode: e.target.value }))}>
+              <option value="compatible">Compatible (SendInput — Semua Aplikasi)</option>
+              <option value="background">Background (PostMessage — Win32 Klasik)</option>
+            </select>
+          </label>
+          <small>Mengakses jendela aplikasi yang sedang berjalan di komputer ini (PC lokal, tanpa Host/Port). Mode Compatible mendukung Paint, GitHub Desktop, VS Code, dll.</small>
+        </div>
+      )}
+
+      {(isRdp || isVnc || isChrome || isApp) && (
         <label>Zoom tampilan awal
           <select value={normalizeZoom(form.zoom)} onChange={event => setForm(previous => ({ ...previous, zoom: normalizeZoom(event.target.value) }))}>
             {ZOOM_LEVELS.map(step => (
@@ -2489,7 +2519,7 @@ function ProfileForm({ profile, mode = 'computer', save, remove, close }) {
         </label>
       )}
 
-      {!isChrome && !isSqlite && (
+      {!isChrome && !isSqlite && !isApp && (
         <label className="checkbox-field">
           <input type="checkbox" checked={Boolean(form.savePassword)} onChange={event => {
             const checked = event.target.checked;
@@ -2503,7 +2533,7 @@ function ProfileForm({ profile, mode = 'computer', save, remove, close }) {
         </label>
       )}
 
-      {!isChrome && !isSqlite && form.savePassword && <div className="ssh-box">
+      {!isChrome && !isSqlite && !isApp && form.savePassword && <div className="ssh-box">
         {(isVnc || isDbServer) && form.useSsh ? <>
           <label>Password SSH <small>opsional</small><input type="password" autoComplete="off" placeholder="Biarkan kosong jika diisi saat konek" {...field('savedSshPassword')}/></label>
           <label>{isMysql ? 'Password MySQL' : isPostgres ? 'Password PostgreSQL' : 'Password VNC'} <small>opsional</small><input type="password" autoComplete="off" placeholder="Opsional" {...field('savedPassword')}/></label>
@@ -3108,14 +3138,14 @@ function App() {
         const proto = protocolOf(profile);
         const badge = protocolBadge(profile);
         return <div className="profile" key={profile.id}>
-          <button className="profile-open" onClick={() => (proto === 'chrome' || proto === 'sqlite') ? start(profile) : setDialog({ type: 'connect', profile })} title={'Hubungkan ke ' + profile.name}>
+          <button className="profile-open" onClick={() => (proto === 'chrome' || proto === 'sqlite' || proto === 'app') ? start(profile) : setDialog({ type: 'connect', profile })} title={'Hubungkan ke ' + profile.name}>
             <ProtocolIcon protocol={proto}/><span><strong><span className="profile-name">{profile.name}</span><span className={'proto-badge ' + proto}>{badge}</span></strong><small>{destination(profile)}</small></span>
           </button>
           <button className="icon-btn edit" title="Edit koneksi" aria-label={'Edit ' + profile.name} onClick={() => setDialog({ type: 'profile', profile })}><Pencil size={14}/></button>
         </div>;
       })}</div>
       {filtered.length === 0 && <p className="side-empty">{modeProfiles.length ? 'Koneksi tidak ditemukan.' : (workspaceMode === 'database' ? 'Belum ada koneksi database.' : 'Belum ada koneksi tersimpan.')}</p>}
-      <div className="side-foot"><Cable size={15}/> {workspaceMode === 'database' ? 'MySQL · PostgreSQL · SQLite' : 'RDP · VNC · Browser · SSH · File'}</div>
+      <div className="side-foot"><Cable size={15}/> {workspaceMode === 'database' ? 'MySQL · PostgreSQL · SQLite' : 'RDP · VNC · Browser · App · SSH · File'}</div>
     </aside>
     <main className="workspace">
       <nav

@@ -1,3 +1,4 @@
+mod app_window;
 mod chrome_cdp;
 mod db_client;
 mod ftp_client;
@@ -1450,6 +1451,9 @@ pub fn gateway_router_with_store(
         .route("/api/db/page", post(db_page_handler).options(api_preflight))
         .route("/api/db/query", post(db_query_handler).options(api_preflight))
         .route("/api/db/apply", post(db_apply_handler).options(api_preflight))
+        .route("/api/app/windows", get(app_windows_handler).options(api_preflight))
+        .route("/api/app/restore", post(app_restore_handler).options(api_preflight))
+        .route("/api/app/ws", get(app_ws_upgrade))
         .layer(SetResponseHeaderLayer::overriding(
             header::X_CONTENT_TYPE_OPTIONS,
             HeaderValue::from_static("nosniff"),
@@ -4546,6 +4550,65 @@ async fn chrome_ws_upgrade(
             let _permit = permit;
             chrome_cdp::relay_cdp_websocket(pool, socket, host, query.port, target_id, browser)
                 .await;
+        })
+}
+
+async fn app_windows_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(origin) = validated_origin(&state, &headers).map(str::to_string) else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    let resp = tokio::task::spawn_blocking(app_window::list_windows)
+        .await
+        .unwrap_or_else(|err| app_window::AppWindowsResponse {
+            supported: false,
+            windows: Vec::new(),
+            message: Some(err.to_string()),
+        });
+    with_cors(Json(resp).into_response(), &origin)
+}
+
+async fn app_restore_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<app_window::AppRestoreRequest>,
+) -> Response {
+    let Some(origin) = validated_origin(&state, &headers).map(str::to_string) else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    match app_window::restore_window(&req.hwnd) {
+        Ok(()) => with_cors(Json(serde_json::json!({ "ok": true })).into_response(), &origin),
+        Err(err) => with_cors(
+            (StatusCode::BAD_REQUEST, err.to_string()).into_response(),
+            &origin,
+        ),
+    }
+}
+
+async fn app_ws_upgrade(
+    State(state): State<AppState>,
+    Query(query): Query<app_window::AppWsQuery>,
+    headers: HeaderMap,
+    ws: WebSocketUpgrade,
+) -> Response {
+    if validated_origin(&state, &headers).is_none() {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    if let Err(err) = app_window::parse_hwnd(&query.hwnd) {
+        return (StatusCode::BAD_REQUEST, err.to_string()).into_response();
+    }
+    let Ok(permit) = Arc::clone(&state.sessions).try_acquire_owned() else {
+        return (StatusCode::TOO_MANY_REQUESTS, "Terlalu banyak sesi aktif.").into_response();
+    };
+    let hwnd = query.hwnd;
+    let mode = query.mode;
+    let fps = query.fps;
+    ws.max_message_size(16 * 1024 * 1024)
+        .on_upgrade(move |socket| async move {
+            let _permit = permit;
+            app_window::relay_window_session(socket, hwnd, mode, fps).await;
         })
 }
 

@@ -1,0 +1,404 @@
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { Expand, LayoutGrid, RefreshCw, RotateCcw } from 'lucide-react';
+import { ZoomControl } from './ZoomControl';
+import { DEFAULT_ZOOM, computeZoomedSize, normalizeZoom } from './zoom';
+
+function gatewayUrl(path) {
+  return new URL(path, window.__RDP_GATEWAY__ || location.href);
+}
+
+function mouseButtonName(button) {
+  if (button === 2) return 'right';
+  if (button === 1) return 'middle';
+  return 'left';
+}
+
+export function AppWindowSession({
+  session,
+  visible,
+  update,
+  onZoomChange,
+  focusMode,
+  onToggleFocus,
+  liteMode = false,
+}) {
+  const profile = session.profile;
+  const preferredProcess = String(profile.appProcess || '').trim().toLowerCase();
+
+  const wrapRef = useRef(null);
+  const canvasRef = useRef(null);
+  const wsRef = useRef(null);
+  const decodingRef = useRef(false);
+  const latestPacketRef = useRef(null);
+  const frameSizeRef = useRef({ width: 1024, height: 680 });
+
+  const [windows, setWindows] = useState([]);
+  const [selectedHwnd, setSelectedHwnd] = useState('');
+  const [inputMode, setInputMode] = useState(() =>
+    profile.appInputMode === 'background' ? 'background' : 'compatible'
+  );
+  const [status, setStatus] = useState('Memuat daftar aplikasi');
+  const [detail, setDetail] = useState('');
+  const [supported, setSupported] = useState(true);
+  const [minimizedNotice, setMinimizedNotice] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
+  const [zoom, setZoom] = useState(() => normalizeZoom(profile.zoom));
+  const [wrapSize, setWrapSize] = useState({ width: 0, height: 0 });
+  const [frameSize, setFrameSize] = useState({ width: 1024, height: 680 });
+
+  const selectedWindow = windows.find(w => w.hwnd === selectedHwnd) || null;
+
+  useEffect(() => {
+    const el = wrapRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(entries => {
+      const cr = entries[0]?.contentRect;
+      if (cr) setWrapSize({ width: Math.round(cr.width), height: Math.round(cr.height) });
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  const loadWindows = useCallback(async () => {
+    setRefreshing(true);
+    try {
+      const resp = await fetch(gatewayUrl('/api/app/windows'));
+      if (!resp.ok) throw new Error((await resp.text()).trim() || 'Gagal membaca daftar aplikasi.');
+      const data = await resp.json();
+      if (data.supported === false) {
+        setSupported(false);
+        setStatus('Tidak didukung');
+        setDetail(data.message || 'Fitur App / Window hanya mendukung host Windows.');
+        update(session.id, { state: 'error' });
+        return;
+      }
+      const list = Array.isArray(data.windows) ? data.windows : [];
+      setWindows(list);
+      if (list.length === 0) {
+        setSelectedHwnd('');
+        setStatus('Tidak ada aplikasi terbuka');
+        setDetail('Buka aplikasi (seperti Paint atau GitHub Desktop) di Windows lalu klik Muat Ulang.');
+        update(session.id, { state: 'idle' });
+        return;
+      }
+
+      setSelectedHwnd(prev => {
+        if (prev && list.some(w => w.hwnd === prev)) return prev;
+        if (preferredProcess) {
+          const matched = list.find(
+            w =>
+              w.processName.toLowerCase().includes(preferredProcess) ||
+              w.title.toLowerCase().includes(preferredProcess)
+          );
+          if (matched) return matched.hwnd;
+        }
+        return (list.find(w => !w.minimized) || list[0]).hwnd;
+      });
+    } catch (err) {
+      setStatus('Gagal memuat');
+      setDetail(err?.message || 'Gagal membaca aplikasi berjalan.');
+      update(session.id, { state: 'error' });
+    } finally {
+      setRefreshing(false);
+    }
+  }, [preferredProcess, session.id, update]);
+
+  useEffect(() => {
+    loadWindows();
+  }, [loadWindows]);
+
+  const drawPacket = useCallback(async (arrayBuffer) => {
+    if (!(arrayBuffer instanceof ArrayBuffer) || arrayBuffer.byteLength <= 8) return;
+    const view = new DataView(arrayBuffer);
+    const width = view.getUint32(0, true);
+    const height = view.getUint32(4, true);
+    const jpegBytes = new Uint8Array(arrayBuffer, 8);
+    const blob = new Blob([jpegBytes], { type: 'image/jpeg' });
+    let bmp = null;
+    try {
+      bmp = await createImageBitmap(blob);
+      const canvas = canvasRef.current;
+      if (!canvas) return;
+      if (canvas.width !== width || canvas.height !== height) {
+        canvas.width = width;
+        canvas.height = height;
+      }
+      if (frameSizeRef.current.width !== width || frameSizeRef.current.height !== height) {
+        frameSizeRef.current = { width, height };
+        setFrameSize({ width, height });
+      }
+      const ctx = canvas.getContext('2d');
+      ctx?.drawImage(bmp, 0, 0, width, height);
+    } finally {
+      bmp?.close?.();
+    }
+  }, []);
+
+  const pumpFrames = useCallback(async () => {
+    if (decodingRef.current) return;
+    decodingRef.current = true;
+    try {
+      while (latestPacketRef.current) {
+        const next = latestPacketRef.current;
+        latestPacketRef.current = null;
+        await drawPacket(next);
+      }
+    } finally {
+      decodingRef.current = false;
+    }
+  }, [drawPacket]);
+
+  useEffect(() => {
+    if (!selectedHwnd || !supported) return;
+    setMinimizedNotice(false);
+    setStatus('Menghubungkan');
+    setDetail('');
+    update(session.id, { state: 'connecting' });
+
+    const wsUrl = gatewayUrl('/api/app/ws');
+    wsUrl.protocol = wsUrl.protocol === 'https:' ? 'wss:' : 'ws:';
+    wsUrl.searchParams.set('hwnd', selectedHwnd);
+    wsUrl.searchParams.set('mode', inputMode);
+    wsUrl.searchParams.set('fps', liteMode ? '10' : '15');
+
+    const ws = new WebSocket(wsUrl.toString());
+    ws.binaryType = 'arraybuffer';
+    wsRef.current = ws;
+
+    ws.onopen = () => {
+      if (!visible || document.hidden) {
+        ws.send(JSON.stringify({ type: 'pause' }));
+      }
+    };
+
+    ws.onmessage = (event) => {
+      if (typeof event.data === 'string') {
+        try {
+          const msg = JSON.parse(event.data);
+          if (msg.type === 'status') {
+            if (msg.state === 'active') {
+              setMinimizedNotice(false);
+              setStatus('Terhubung');
+              setDetail('');
+              update(session.id, { state: 'connected' });
+            } else if (msg.state === 'minimized') {
+              setMinimizedNotice(true);
+              setStatus('Jendela di-minimize');
+              setDetail(msg.message || 'Jendela aplikasi sedang di-minimize di taskbar.');
+              update(session.id, { state: 'idle' });
+            } else if (msg.state === 'closed') {
+              setStatus('Aplikasi ditutup');
+              setDetail(msg.message || 'Jendela aplikasi telah ditutup.');
+              update(session.id, { state: 'error' });
+            }
+          } else if (msg.type === 'error') {
+            setStatus('Gagal terhubung');
+            setDetail(msg.message || 'Gagal mengakses aplikasi.');
+            update(session.id, { state: 'error' });
+          }
+        } catch {}
+        return;
+      }
+      latestPacketRef.current = event.data;
+      pumpFrames();
+    };
+
+    ws.onclose = () => {
+      if (wsRef.current === ws) wsRef.current = null;
+    };
+
+    return () => {
+      ws.close();
+      if (wsRef.current === ws) wsRef.current = null;
+    };
+  }, [inputMode, liteMode, pumpFrames, selectedHwnd, session.id, supported, update]);
+
+  useEffect(() => {
+    const syncPause = () => {
+      const ws = wsRef.current;
+      if (!ws || ws.readyState !== WebSocket.OPEN) return;
+      ws.send(JSON.stringify({ type: visible && !document.hidden ? 'resume' : 'pause' }));
+    };
+    syncPause();
+    document.addEventListener('visibilitychange', syncPause);
+    return () => document.removeEventListener('visibilitychange', syncPause);
+  }, [visible]);
+
+  const sendInput = (payload) => {
+    const ws = wsRef.current;
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    ws.send(JSON.stringify(payload));
+  };
+
+  const normCoords = (event) => {
+    const canvas = canvasRef.current;
+    if (!canvas) return { x: 0, y: 0 };
+    const rect = canvas.getBoundingClientRect();
+    const x = rect.width > 0 ? Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width)) : 0;
+    const y = rect.height > 0 ? Math.max(0, Math.min(1, (event.clientY - rect.top) / rect.height)) : 0;
+    return { x, y };
+  };
+
+  const handleRestore = async () => {
+    if (!selectedHwnd) return;
+    try {
+      const resp = await fetch(gatewayUrl('/api/app/restore'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ hwnd: selectedHwnd }),
+      });
+      if (!resp.ok) throw new Error((await resp.text()).trim() || 'Gagal memulihkan jendela.');
+      setMinimizedNotice(false);
+      await loadWindows();
+    } catch (err) {
+      setDetail(err?.message || 'Gagal memulihkan jendela.');
+    }
+  };
+
+  const zoomed = computeZoomedSize(
+    frameSize.width,
+    frameSize.height,
+    wrapSize.width,
+    wrapSize.height,
+    zoom
+  );
+
+  return (
+    <section className="session app-session" style={{ display: visible ? 'flex' : 'none' }}>
+      <div className="session-bar">
+        <strong>
+          {profile.name} <span className="proto-badge app">APP</span>
+        </strong>
+        <div className="session-controls">
+          <select
+            className="app-window-select"
+            aria-label="Pilih aplikasi berjalan"
+            value={selectedHwnd}
+            onChange={e => setSelectedHwnd(e.target.value)}
+            disabled={windows.length === 0}
+          >
+            {windows.length === 0 && <option value="">(Tidak ada aplikasi)</option>}
+            {windows.map(w => (
+              <option key={w.hwnd} value={w.hwnd}>
+                {w.processName ? `[${w.processName}] ` : ''}{w.title}{w.minimized ? ' (Minimized)' : ''}
+              </option>
+            ))}
+          </select>
+          <button type="button" onClick={loadWindows} disabled={refreshing} title="Muat ulang daftar aplikasi berjalan">
+            <RefreshCw size={14} className={refreshing ? 'spin' : ''} />
+          </button>
+          <select
+            className="app-mode-select"
+            aria-label="Mode input aplikasi"
+            value={inputMode}
+            onChange={e => {
+              const next = e.target.value;
+              setInputMode(next);
+              sendInput({ type: 'setMode', mode: next });
+            }}
+            title="Compatible: bekerja di semua aplikasi (Paint, GitHub Desktop, dll). Background: PostMessage Win32."
+          >
+            <option value="compatible">Compatible (Semua App)</option>
+            <option value="background">Background (Win32)</option>
+          </select>
+          <ZoomControl
+            zoom={zoom}
+            onChange={(next) => {
+              const normalized = normalizeZoom(next);
+              setZoom(normalized);
+              onZoomChange?.(profile.id, normalized);
+            }}
+          />
+          <button
+            type="button"
+            className={'icon-btn' + (focusMode ? ' active' : '')}
+            onClick={onToggleFocus}
+            title={focusMode ? 'Keluar layar penuh' : 'Layar penuh'}
+          >
+            <Expand size={15} />
+          </button>
+        </div>
+      </div>
+
+      <div
+        ref={wrapRef}
+        className="app-canvas-wrap"
+        tabIndex={0}
+        onKeyDown={e => {
+          if (status !== 'Terhubung') return;
+          e.preventDefault();
+          sendInput({
+            type: 'keyDown',
+            key: e.key,
+            code: e.code,
+            ctrl: e.ctrlKey,
+            alt: e.altKey,
+            shift: e.shiftKey,
+            meta: e.metaKey,
+          });
+        }}
+        onKeyUp={e => {
+          if (status !== 'Terhubung') return;
+          e.preventDefault();
+          sendInput({
+            type: 'keyUp',
+            key: e.key,
+            code: e.code,
+            ctrl: e.ctrlKey,
+            alt: e.altKey,
+            shift: e.shiftKey,
+            meta: e.metaKey,
+          });
+        }}
+      >
+        <canvas
+          ref={canvasRef}
+          className="app-canvas"
+          style={{
+            width: zoomed.width ? `${zoomed.width}px` : undefined,
+            height: zoomed.height ? `${zoomed.height}px` : undefined,
+            display: status === 'Terhubung' ? 'block' : 'none',
+          }}
+          onContextMenu={e => e.preventDefault()}
+          onPointerDown={e => {
+            wrapRef.current?.focus();
+            e.currentTarget.setPointerCapture?.(e.pointerId);
+            const { x, y } = normCoords(e);
+            sendInput({ type: 'mouseDown', x, y, button: mouseButtonName(e.button) });
+          }}
+          onPointerMove={e => {
+            const { x, y } = normCoords(e);
+            sendInput({ type: 'mouseMove', x, y });
+          }}
+          onPointerUp={e => {
+            const { x, y } = normCoords(e);
+            sendInput({ type: 'mouseUp', x, y, button: mouseButtonName(e.button) });
+          }}
+          onWheel={e => {
+            e.preventDefault();
+            const { x, y } = normCoords(e);
+            sendInput({ type: 'wheel', x, y, deltaX: e.deltaX, deltaY: e.deltaY });
+          }}
+        />
+
+        {status !== 'Terhubung' && (
+          <div className="session-message">
+            <LayoutGrid size={30} />
+            <h2>{status}</h2>
+            <p>{detail || (selectedWindow ? `Menghubungkan ke ${selectedWindow.title}…` : 'Memilih aplikasi berjalan…')}</p>
+            <div className="chrome-overlay-actions">
+              {minimizedNotice && (
+                <button type="button" className="primary" onClick={handleRestore}>
+                  <RotateCcw size={15} /> Restore &amp; Hubungkan
+                </button>
+              )}
+              <button type="button" onClick={loadWindows} disabled={refreshing}>
+                <RefreshCw size={15} className={refreshing ? 'spin' : ''} /> Muat Ulang Aplikasi
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
+    </section>
+  );
+}

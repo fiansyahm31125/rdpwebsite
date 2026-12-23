@@ -31,3 +31,6 @@ mysql_async = { version = "0.37", default-features = false, features = ["default
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
 rustls-native-certs = "0.8"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+jpeg-encoder = "0.7"

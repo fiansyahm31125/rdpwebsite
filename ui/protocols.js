@@ -2,6 +2,7 @@ export const PROTOCOLS = [
   { value: 'rdp', label: 'RDP', title: 'RDP (Windows)' },
   { value: 'vnc', label: 'VNC', title: 'VNC / VNC+SSH' },
   { value: 'chrome', label: 'Browser', title: 'Remote Browser (Chrome / Brave CDP)' },
+  { value: 'app', label: 'App', title: 'Aplikasi PC Lokal (Paint, GitHub Desktop, dll.)' },
   { value: 'ssh', label: 'SSH', title: 'SSH Terminal' },
   { value: 'sftp', label: 'SFTP', title: 'SFTP (SSH File)' },
   { value: 'ftp', label: 'FTP', title: 'FTP / FTPS' },
@@ -52,6 +53,7 @@ export function defaultPortForProtocol(proto, ftpSecurity = 'plain') {
     case 'postgres':
       return '5432';
     case 'sqlite':
+    case 'app':
       return '';
     default:
       return '3389';
@@ -81,6 +83,7 @@ export function protocolBadge(profile) {
   if (proto === 'mysql') return profile?.useSsh ? 'MySQL+SSH' : 'MySQL';
   if (proto === 'postgres') return profile?.useSsh ? 'PG+SSH' : 'PG';
   if (proto === 'sqlite') return 'SQLite';
+  if (proto === 'app') return 'APP';
   return proto.toUpperCase();
 }
 
@@ -111,6 +114,9 @@ export function destination(profile) {
   }
   if (proto === 'sqlite') {
     return String(profile?.database || '').trim() || ':memory:';
+  }
+  if (proto === 'app') {
+    return String(profile?.appProcess || '').trim() || 'Aplikasi Lokal (PC Ini)';
   }
   if (proto === 'mysql' || proto === 'postgres') {
     const rawHost = String(profile?.host || '').trim() || 'localhost';
