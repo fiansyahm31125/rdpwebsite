@@ -91,6 +91,7 @@ jobs:
           node-version: '22'
           cache: npm
       - name: Install Rust
+        shell: bash
         env:
           RUST_TARGET: ${{ matrix.rust_target }}
         run: |
