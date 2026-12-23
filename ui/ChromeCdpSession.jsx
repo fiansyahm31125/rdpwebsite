@@ -145,6 +145,11 @@ export function ChromeCdpSession({
   const bannerTimerRef = useRef(null);
   const decodingFrameRef = useRef(false);
   const latestFrameDataRef = useRef(null);
+  const lastScreencastAtRef = useRef(0);
+  const captureInFlightRef = useRef(false);
+  const snapshotTimerRef = useRef(null);
+  const electronModeRef = useRef(electronMode);
+  electronModeRef.current = electronMode;
   // Frames are only worth decoding while someone can see them. When the session tab is not
   // selected or the app window is hidden/minimized we stop the screencast instead of decoding
   // every JPEG in the background, which used to cost a full CPU core and hundreds of MB.
@@ -357,6 +362,46 @@ export function ChromeCdpSession({
     }, finish);
   }, []);
 
+  const requestSnapshot = useCallback((delayMs = 80) => {
+    if (!electronModeRef.current || !streamWantedRef.current) return;
+    if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return;
+    clearTimeout(snapshotTimerRef.current);
+    const run = async () => {
+      if (captureInFlightRef.current || !streamWantedRef.current) return;
+      if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return;
+      captureInFlightRef.current = true;
+      try {
+        const res = await sendCdp('Page.captureScreenshot', {
+          format: 'jpeg',
+          quality: liteMode ? 55 : 70,
+          fromSurface: true,
+          captureBeyondViewport: false,
+        });
+        if (res?.data && streamWantedRef.current) {
+          latestFrameDataRef.current = res.data;
+          drawLatestFrame();
+        }
+      } catch {} finally {
+        captureInFlightRef.current = false;
+      }
+    };
+    if (delayMs <= 0) {
+      run();
+    } else {
+      snapshotTimerRef.current = setTimeout(run, delayMs);
+    }
+  }, [drawLatestFrame, liteMode, sendCdp]);
+
+  useEffect(() => {
+    if (!electronMode || !live || !streamWanted) return undefined;
+    const timer = setInterval(() => {
+      if (Date.now() - lastScreencastAtRef.current > 700) {
+        requestSnapshot(0);
+      }
+    }, 700);
+    return () => clearInterval(timer);
+  }, [electronMode, live, streamWanted, requestSnapshot]);
+
   useEffect(() => {
     if (!activeTargetId) return undefined;
 
@@ -421,6 +466,7 @@ export function ChromeCdpSession({
 
       if (msg.method === 'Page.screencastFrame' && msg.params) {
         const { data, metadata, sessionId } = msg.params;
+        lastScreencastAtRef.current = Date.now();
         if (typeof sessionId === 'number') {
           sendCdpFireAndForget('Page.screencastFrameAck', { sessionId });
         }
@@ -503,6 +549,7 @@ export function ChromeCdpSession({
 
   useEffect(() => () => {
     clearTimeout(bannerTimerRef.current);
+    clearTimeout(snapshotTimerRef.current);
     cancelAnimationFrame(moveRafRef.current);
   }, []);
 
@@ -553,6 +600,7 @@ export function ChromeCdpSession({
       clickCount: Math.max(1, Number(event.detail) || 1),
       modifiers: cdpModifiers(event),
     });
+    requestSnapshot(80);
   };
 
   const handleCanvasPointerMove = (event) => {
@@ -596,6 +644,7 @@ export function ChromeCdpSession({
       deltaY: event.deltaY,
       modifiers: cdpModifiers(event),
     });
+    requestSnapshot(80);
   };
 
   const pasteClipboardText = useCallback(async () => {
@@ -718,6 +767,7 @@ export function ChromeCdpSession({
       nativeVirtualKeyCode: keyCode,
       modifiers: cdpModifiers(event),
     });
+    requestSnapshot(80);
   };
 
   const handleNavigate = async (event) => {

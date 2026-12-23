@@ -61,6 +61,10 @@ export function AppWindowSession({
   const [frameSize, setFrameSize] = useState({ width: 1024, height: 680 });
 
   const selectedWindow = windows.find(w => w.hwnd === selectedHwnd) || null;
+  const visibleWindows = useMemo(
+    () => (isCdpMode ? windows.filter(w => w.isElectron) : windows),
+    [isCdpMode, windows]
+  );
 
   useEffect(() => {
     const el = wrapRef.current;
@@ -97,16 +101,18 @@ export function AppWindowSession({
       }
 
       setSelectedHwnd(prev => {
-        if (prev && list.some(w => w.hwnd === prev)) return prev;
+        const pool = inputModeRef.current === 'cdp' ? list.filter(w => w.isElectron) : list;
+        const effectivePool = pool.length > 0 ? pool : list;
+        if (prev && effectivePool.some(w => w.hwnd === prev)) return prev;
         if (preferredProcess) {
-          const matched = list.find(
+          const matched = effectivePool.find(
             w =>
               w.processName.toLowerCase().includes(preferredProcess) ||
               w.title.toLowerCase().includes(preferredProcess)
           );
           if (matched) return matched.hwnd;
         }
-        return (list.find(w => !w.minimized) || list[0]).hwnd;
+        return (effectivePool.find(w => !w.minimized) || effectivePool[0]).hwnd;
       });
     } catch (err) {
       setStatus('Gagal memuat');
@@ -341,10 +347,12 @@ export function AppWindowSession({
                 setInputMode('compatible');
               }
             }}
-            disabled={windows.length === 0}
+            disabled={visibleWindows.length === 0}
           >
-            {windows.length === 0 && <option value="">(Tidak ada aplikasi)</option>}
-            {windows.map(w => (
+            {visibleWindows.length === 0 && (
+              <option value="">{isCdpMode ? '(Tidak ada aplikasi Electron)' : '(Tidak ada aplikasi)'}</option>
+            )}
+            {visibleWindows.map(w => (
               <option key={w.hwnd} value={w.hwnd}>
                 {w.isElectron ? '⚡ ' : ''}{w.processName ? `[${w.processName}] ` : ''}{w.title}{w.isElectron ? ' [CDP · 2 Kursor]' : ''}{w.minimized ? ' (Minimized)' : ''}
               </option>
@@ -360,7 +368,12 @@ export function AppWindowSession({
             onChange={e => {
               const next = e.target.value;
               setInputMode(next);
-              if (next !== 'cdp') {
+              if (next === 'cdp') {
+                const electronApps = windows.filter(w => w.isElectron);
+                if (electronApps.length > 0 && !selectedWindow?.isElectron) {
+                  setSelectedHwnd((electronApps.find(w => !w.minimized) || electronApps[0]).hwnd);
+                }
+              } else {
                 sendInput({ type: 'setMode', mode: next });
               }
             }}
@@ -368,7 +381,7 @@ export function AppWindowSession({
           >
             <option value="compatible">Compatible (Semua App)</option>
             <option value="background">Background (Win32)</option>
-            {(selectedWindow?.isElectron || isCdpMode) && (
+            {(selectedWindow?.isElectron || isCdpMode || windows.some(w => w.isElectron)) && (
               <option value="cdp">⚡ CDP Background (2 Kursor)</option>
             )}
           </select>

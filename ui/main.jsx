@@ -2500,7 +2500,7 @@ function ProfileForm({ profile, mode = 'computer', save, remove, close }) {
         <div className="ssh-box">
           <label>
             Target Aplikasi <small>opsional (kosongkan untuk pilih saat sesi dibuka)</small>
-            <input placeholder="mspaint.exe / GitHubDesktop.exe" {...field('appProcess')}/>
+            <input placeholder={form.appInputMode === 'cdp' ? 'GitHubDesktop.exe / Code.exe / Discord.exe' : 'mspaint.exe / GitHubDesktop.exe'} {...field('appProcess')}/>
           </label>
           <label>
             Mode Input
@@ -2516,15 +2516,17 @@ function ProfileForm({ profile, mode = 'computer', save, remove, close }) {
               <input type="number" min="1" max="65535" placeholder="9333" {...field('appCdpPort')}/>
             </label>
           )}
-          <label className="checkbox-field">
-            <input
-              type="checkbox"
-              checked={form.appNoHoverCursorHijack !== false}
-              onChange={e => setForm(f => ({ ...f, appNoHoverCursorHijack: e.target.checked }))}
-            />
-            <span>Cegah kursor geser saat hover (no-hover-cursor-hijack)</span>
-          </label>
-          <small>Mengakses jendela aplikasi yang sedang berjalan di komputer ini (PC lokal, tanpa Host/Port). Saat opsi no-hover-cursor-hijack aktif (default), kursor hanya berpindah ketika klik, drag, atau scroll.</small>
+          {form.appInputMode !== 'cdp' && (
+            <label className="checkbox-field">
+              <input
+                type="checkbox"
+                checked={form.appNoHoverCursorHijack !== false}
+                onChange={e => setForm(f => ({ ...f, appNoHoverCursorHijack: e.target.checked }))}
+              />
+              <span>Cegah kursor geser saat hover (no-hover-cursor-hijack)</span>
+            </label>
+          )}
+          <small>{form.appInputMode === 'cdp' ? 'Khusus aplikasi Electron (GitHub Desktop, VS Code, Discord, dll.) — 100% di background tanpa mengganggu mouse PC utama.' : 'Mengakses jendela aplikasi yang sedang berjalan di komputer ini (PC lokal, tanpa Host/Port). Saat opsi no-hover-cursor-hijack aktif (default), kursor hanya berpindah ketika klik, drag, atau scroll.'}</small>
         </div>
       )}
 
