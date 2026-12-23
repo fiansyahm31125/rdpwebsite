@@ -250,6 +250,9 @@ export function AppWindowSession({
               setStatus('Jendela di-minimize');
               setDetail(msg.message || 'Jendela aplikasi sedang di-minimize di taskbar.');
               update(session.id, 'Menunggu');
+            } else if (msg.state === 'blocked') {
+              setRestartNote(msg.message);
+              setTimeout(() => setRestartNote(note => (note === msg.message ? '' : note)), 6000);
             } else if (msg.state === 'closed') {
               setStatus('Aplikasi ditutup');
               setDetail(msg.message || 'Jendela aplikasi telah ditutup.');
@@ -341,6 +344,10 @@ export function AppWindowSession({
       setTimeout(() => {
         setReconnectKey(k => k + 1);
       }, 4500);
+      // WebView2 apps such as Teams take longer to open their debugging port.
+      if (selectedWindow.isWebview2) {
+        setTimeout(() => setReconnectKey(k => k + 1), 12000);
+      }
     } catch (err) {
       setRestartNote(err?.message || 'Gagal me-restart aplikasi dengan CDP.');
     } finally {
@@ -394,7 +401,7 @@ export function AppWindowSession({
             disabled={visibleWindows.length === 0}
           >
             {visibleWindows.length === 0 && (
-              <option value="">{isCdpMode ? '(Tidak ada aplikasi Electron)' : '(Tidak ada aplikasi)'}</option>
+              <option value="">{isCdpMode ? '(Tidak ada aplikasi Electron/WebView2)' : '(Tidak ada aplikasi)'}</option>
             )}
             {visibleWindows.map(w => (
               <option key={w.hwnd} value={w.hwnd}>
@@ -421,7 +428,7 @@ export function AppWindowSession({
                 sendInput({ type: 'setMode', mode: next });
               }
             }}
-            title="Compatible: bekerja di semua aplikasi. Background: PostMessage Win32. CDP (2 Kursor): khusus aplikasi Electron."
+            title="Compatible: bekerja di semua aplikasi. Background: PostMessage Win32. CDP (2 Kursor): khusus aplikasi Electron dan WebView2."
           >
             <option value="compatible">Compatible (Semua App)</option>
             <option value="background">Background (Win32)</option>
@@ -452,7 +459,7 @@ export function AppWindowSession({
                   className="app-restart-cdp-btn"
                   onClick={handleRestartWithCdp}
                   disabled={restartBusy}
-                  title={`Tutup dan jalankan ulang ${selectedWindow.processName || 'aplikasi'} dengan --remote-debugging-port=${Number(cdpPort) || 9333}`}
+                  title={`Tutup dan jalankan ulang ${selectedWindow.processName || 'aplikasi'} dengan port debugging ${Number(cdpPort) || 9333}. Selama port terbuka, program lain di PC ini bisa mengendalikannya.`}
                 >
                   <RotateCcw size={13} className={restartBusy ? 'spin' : ''} />
                   <span>{restartBusy ? 'Restarting…' : 'Restart CDP'}</span>
@@ -503,6 +510,12 @@ export function AppWindowSession({
           />
         </div>
       ) : (
+      <>
+      {restartNote && (
+        <div className="app-cdp-hint" role="status">
+          <span>{restartNote}</span>
+        </div>
+      )}
       <div
         ref={wrapRef}
         className="app-canvas-wrap"
@@ -592,6 +605,7 @@ export function AppWindowSession({
           </div>
         )}
       </div>
+      </>
       )}
     </section>
   );

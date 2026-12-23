@@ -18,7 +18,9 @@ pub struct AppWindowInfo {
     pub height: i32,
     pub minimized: bool,
     #[serde(default)]
+    /// Can be driven over CDP (Electron or WebView2).
     pub is_electron: bool,
+    pub is_webview2: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -214,7 +216,6 @@ pub fn is_electron_process(process_name: &str, exe_path: &str) -> bool {
             | "insomnia.exe"
             | "figma.exe"
             | "teams.exe"
-            | "ms-teams.exe"
             | "signal.exe"
             | "mattermost.exe"
             | "linear.exe"
@@ -240,6 +241,28 @@ pub fn is_electron_process(process_name: &str, exe_path: &str) -> bool {
         }
     }
     false
+}
+
+/// Apps whose UI is rendered by `msedgewebview2.exe`. They ignore `--remote-debugging-port`
+/// on their own command line; WebView2 reads it from an environment variable instead.
+#[cfg(any(target_os = "windows", test))]
+pub fn is_known_webview2_process(process_name: &str) -> bool {
+    matches!(
+        process_name.trim().to_ascii_lowercase().as_str(),
+        "ms-teams.exe" | "olk.exe" | "whatsapp.root.exe"
+    )
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub fn webview2_debug_arguments(existing: Option<&str>, port: u16) -> String {
+    let mut args: Vec<String> = existing
+        .unwrap_or_default()
+        .split_whitespace()
+        .filter(|arg| !arg.starts_with("--remote-debugging-port"))
+        .map(str::to_string)
+        .collect();
+    args.push(format!("--remote-debugging-port={port}"));
+    args.join(" ")
 }
 
 #[cfg(any(target_os = "windows", test))]
@@ -359,6 +382,8 @@ pub async fn relay_window_session(
         let mut mode = normalize_input_mode(&initial_mode).to_string();
         let mut paused = false;
         let mut last_state = String::new();
+        let mut input_state = imp::InputState::default();
+        let mut blocked_reported = false;
         let mut ticker = tokio::time::interval(frame_interval);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -415,7 +440,24 @@ pub async fn relay_window_session(
                                     }
                                     other => {
                                         let mode_c = mode.clone();
-                                        let _ = tokio::task::spawn_blocking(move || imp::dispatch_input(hwnd, &mode_c, &other)).await;
+                                        let mut state = input_state;
+                                        let sent = tokio::task::spawn_blocking(move || {
+                                            let outcome = imp::dispatch_input(hwnd, &mode_c, &other, &mut state);
+                                            (outcome, state)
+                                        })
+                                        .await;
+                                        let Ok((outcome, state)) = sent else { break };
+                                        input_state = state;
+                                        match outcome {
+                                            Ok(imp::InputOutcome::Blocked) if !blocked_reported => {
+                                                blocked_reported = true;
+                                                let _ = ws_tx.send(Message::Text(
+                                                    serde_json::json!({ "type": "status", "state": "blocked", "message": "Input dibatalkan: jendela aplikasi tertutup jendela lain dan Windows tidak mengizinkannya tampil di depan." }).to_string().into()
+                                                )).await;
+                                            }
+                                            Ok(imp::InputOutcome::Sent) => blocked_reported = false,
+                                            _ => {}
+                                        }
                                     }
                                 }
                             }
@@ -479,6 +521,13 @@ mod imp {
     const WM_KEYDOWN: u32 = 0x0100;
     const WM_KEYUP: u32 = 0x0101;
     const WM_CHAR: u32 = 0x0102;
+    const WM_MOUSEWHEEL: u32 = 0x020A;
+    const WM_MOUSEHWHEEL: u32 = 0x020E;
+
+    const GA_ROOT: u32 = 2;
+    const GA_ROOTOWNER: u32 = 3;
+    const WS_EX_TOPMOST: isize = 0x0000_0008;
+    const SWP_NOSIZE_NOMOVE_NOACTIVATE: u32 = 0x0001 | 0x0002 | 0x0010;
 
     const MK_LBUTTON: usize = 0x0001;
     const MK_RBUTTON: usize = 0x0002;
@@ -570,10 +619,7 @@ mod imp {
 
     #[link(name = "user32")]
     unsafe extern "system" {
-        fn EnumWindows(
-            cb: unsafe extern "system" fn(Hwnd, isize) -> Bool,
-            lparam: isize,
-        ) -> Bool;
+        fn EnumWindows(cb: unsafe extern "system" fn(Hwnd, isize) -> Bool, lparam: isize) -> Bool;
         fn IsWindow(hwnd: Hwnd) -> Bool;
         fn IsWindowVisible(hwnd: Hwnd) -> Bool;
         fn IsIconic(hwnd: Hwnd) -> Bool;
@@ -592,6 +638,23 @@ mod imp {
         fn PrintWindow(hwnd: Hwnd, hdc_blt: Hdc, n_flags: u32) -> Bool;
         fn GetDC(hwnd: Hwnd) -> Hdc;
         fn ReleaseDC(hwnd: Hwnd, hdc: Hdc) -> i32;
+        fn EnumChildWindows(
+            parent: Hwnd,
+            cb: unsafe extern "system" fn(Hwnd, isize) -> Bool,
+            lparam: isize,
+        ) -> Bool;
+        fn GetClassNameW(hwnd: Hwnd, lp_class_name: *mut u16, n_max_count: i32) -> i32;
+        fn WindowFromPoint(point: Point) -> Hwnd;
+        fn GetAncestor(hwnd: Hwnd, ga_flags: u32) -> Hwnd;
+        fn SetWindowPos(
+            hwnd: Hwnd,
+            insert_after: Hwnd,
+            x: i32,
+            y: i32,
+            cx: i32,
+            cy: i32,
+            flags: u32,
+        ) -> Bool;
     }
 
     #[link(name = "gdi32")]
@@ -624,7 +687,11 @@ mod imp {
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn GetCurrentProcessId() -> u32;
-        fn OpenProcess(dw_desired_access: u32, b_inherit_handle: Bool, dw_process_id: u32) -> Handle;
+        fn OpenProcess(
+            dw_desired_access: u32,
+            b_inherit_handle: Bool,
+            dw_process_id: u32,
+        ) -> Handle;
         fn QueryFullProcessImageNameW(
             h_process: Handle,
             dw_flags: u32,
@@ -658,7 +725,11 @@ mod imp {
     }
 
     pub enum CaptureOutcome {
-        Frame { width: u32, height: u32, jpeg: Vec<u8> },
+        Frame {
+            width: u32,
+            height: u32,
+            jpeg: Vec<u8>,
+        },
         Minimized,
         Closed,
     }
@@ -725,12 +796,16 @@ mod imp {
             if copied <= 0 {
                 return 1;
             }
-            let title = String::from_utf16_lossy(&title_buf[..copied as usize]).trim().to_string();
-            if title.is_empty() || title == "Program Manager" || title == "Windows Input Experience" {
+            let title = String::from_utf16_lossy(&title_buf[..copied as usize])
+                .trim()
+                .to_string();
+            if title.is_empty() || title == "Program Manager" || title == "Windows Input Experience"
+            {
                 return 1;
             }
             let (process_name, exe_path) = process_image_info(pid);
-            let is_electron = super::is_electron_process(&process_name, &exe_path);
+            let is_webview2 = is_webview2_app(hwnd, &process_name);
+            let is_electron = is_webview2 || super::is_electron_process(&process_name, &exe_path);
             ctx.list.push(AppWindowInfo {
                 hwnd: (hwnd as usize).to_string(),
                 title,
@@ -740,9 +815,174 @@ mod imp {
                 height: height.max(0),
                 minimized,
                 is_electron,
+                is_webview2,
             });
             1
         }
+    }
+
+    unsafe extern "system" fn child_cb(hwnd: Hwnd, lparam: isize) -> Bool {
+        unsafe { (*(lparam as *mut Vec<Hwnd>)).push(hwnd) };
+        1
+    }
+
+    fn child_windows(hwnd: Hwnd) -> Vec<Hwnd> {
+        let mut children: Vec<Hwnd> = Vec::new();
+        unsafe { EnumChildWindows(hwnd, child_cb, (&mut children as *mut Vec<Hwnd>) as isize) };
+        children
+    }
+
+    fn window_pid(hwnd: Hwnd) -> u32 {
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+        pid
+    }
+
+    fn hosts_webview2(hwnd: Hwnd) -> bool {
+        let own_pid = window_pid(hwnd);
+        let mut checked = vec![own_pid];
+        child_windows(hwnd).into_iter().any(|child| {
+            let pid = window_pid(child);
+            if checked.contains(&pid) {
+                return false;
+            }
+            checked.push(pid);
+            process_image_info(pid)
+                .0
+                .eq_ignore_ascii_case("msedgewebview2.exe")
+        })
+    }
+
+    fn is_webview2_app(hwnd: Hwnd, process_name: &str) -> bool {
+        // Never offer to restart the shell, or ShellCrab itself (that would kill this server).
+        let own_name = std::env::current_exe().ok().and_then(|path| {
+            path.file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+        });
+        let excluded = ["explorer.exe", "rdp-workspace.exe"]
+            .iter()
+            .copied()
+            .chain(own_name.as_deref())
+            .any(|name| process_name.eq_ignore_ascii_case(name));
+        !excluded && (super::is_known_webview2_process(process_name) || hosts_webview2(hwnd))
+    }
+
+    /// Chromium, Electron and WebView2 draw their page in a child window (for WebView2 even in
+    /// another process), and messages posted to the top-level window never reach it.
+    fn render_widgets(hwnd: Hwnd) -> Vec<(Hwnd, Rect)> {
+        child_windows(hwnd)
+            .into_iter()
+            .filter_map(|child| {
+                let mut class = [0u16; 64];
+                let len = unsafe { GetClassNameW(child, class.as_mut_ptr(), 64) }.max(0) as usize;
+                if String::from_utf16_lossy(&class[..len]) != "Chrome_RenderWidgetHostHWND"
+                    || unsafe { IsWindowVisible(child) } == 0
+                {
+                    return None;
+                }
+                let mut rect = Rect::default();
+                if unsafe { GetWindowRect(child, &mut rect) } == 0 {
+                    return None;
+                }
+                Some((child, rect))
+            })
+            .collect()
+    }
+
+    fn area(rect: &Rect) -> i64 {
+        i64::from((rect.right - rect.left).max(0)) * i64::from((rect.bottom - rect.top).max(0))
+    }
+
+    /// The smallest page window under the point, so overlays win over the page behind them.
+    fn widget_at(hwnd: Hwnd, x: i32, y: i32) -> Hwnd {
+        render_widgets(hwnd)
+            .into_iter()
+            .filter(|(_, r)| x >= r.left && x < r.right && y >= r.top && y < r.bottom)
+            .min_by_key(|(_, r)| area(r))
+            .map_or(hwnd, |(child, _)| child)
+    }
+
+    /// Keys go to the page window that was clicked last, else the largest one.
+    fn key_target(hwnd: Hwnd, state: &InputState) -> Hwnd {
+        let widgets = render_widgets(hwnd);
+        widgets
+            .iter()
+            .find(|(child, _)| *child as usize == state.focus_child)
+            .or_else(|| widgets.iter().max_by_key(|(_, r)| area(r)))
+            .map_or(hwnd, |(child, _)| *child)
+    }
+
+    fn client_lparam(target: Hwnd, x: i32, y: i32) -> isize {
+        let mut pt = Point { x, y };
+        unsafe { ScreenToClient(target, &mut pt) };
+        screen_lparam(pt.x, pt.y)
+    }
+
+    fn screen_lparam(x: i32, y: i32) -> isize {
+        (((y as u32 & 0xFFFF) << 16) | (x as u32 & 0xFFFF)) as isize
+    }
+
+    /// True if `other` is the target window, something inside it, or one of its popups.
+    fn belongs_to(target: Hwnd, other: Hwnd) -> bool {
+        if other.is_null() {
+            return false;
+        }
+        unsafe {
+            let root = GetAncestor(other, GA_ROOT);
+            root == target
+                || GetAncestor(other, GA_ROOTOWNER) == target
+                || (window_pid(root) == window_pid(target) && GetWindowTextLengthW(root) == 0)
+        }
+    }
+
+    /// A real mouse click lands on whatever is topmost at that pixel, so only allow it when
+    /// that is the target.
+    fn reveal_at(hwnd: Hwnd, x: i32, y: i32) -> bool {
+        let visible_there = || belongs_to(hwnd, unsafe { WindowFromPoint(Point { x, y }) });
+        if !belongs_to(hwnd, unsafe { GetForegroundWindow() }) {
+            ensure_foreground(hwnd);
+        }
+        if visible_there() {
+            return true;
+        }
+        unsafe {
+            if (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) == 0 {
+                // Raise without keeping it always-on-top: -1 = HWND_TOPMOST, -2 = HWND_NOTOPMOST.
+                for after in [-1isize, -2] {
+                    SetWindowPos(
+                        hwnd,
+                        after as Hwnd,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOSIZE_NOMOVE_NOACTIVATE,
+                    );
+                }
+            }
+        }
+        visible_there()
+    }
+
+    /// Typing goes to the foreground window, wherever the mouse is.
+    fn focus_for_typing(hwnd: Hwnd) -> bool {
+        if belongs_to(hwnd, unsafe { GetForegroundWindow() }) {
+            return true;
+        }
+        ensure_foreground(hwnd);
+        belongs_to(hwnd, unsafe { GetForegroundWindow() })
+    }
+
+    #[derive(Debug, Default, Clone, Copy)]
+    pub struct InputState {
+        focus_child: usize,
+        pressed: bool,
+    }
+
+    pub enum InputOutcome {
+        Sent,
+        Blocked,
+        Ignored,
     }
 
     pub fn enum_windows() -> Result<Vec<AppWindowInfo>> {
@@ -756,7 +996,11 @@ mod imp {
         ctx.list.sort_by(|a, b| {
             a.minimized
                 .cmp(&b.minimized)
-                .then_with(|| a.process_name.to_lowercase().cmp(&b.process_name.to_lowercase()))
+                .then_with(|| {
+                    a.process_name
+                        .to_lowercase()
+                        .cmp(&b.process_name.to_lowercase())
+                })
                 .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
         });
         Ok(ctx.list)
@@ -788,7 +1032,10 @@ mod imp {
         Ok(())
     }
 
-    pub fn restart_electron_with_cdp(hwnd_val: usize, port: u16) -> Result<super::AppRestartCdpResponse> {
+    pub fn restart_electron_with_cdp(
+        hwnd_val: usize,
+        port: u16,
+    ) -> Result<super::AppRestartCdpResponse> {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -801,7 +1048,8 @@ mod imp {
         if exe_path.is_empty() || process_name.is_empty() {
             bail!("Tidak dapat menemukan path executable aplikasi target.");
         }
-        if !super::is_electron_process(&process_name, &exe_path) {
+        let is_webview2 = is_webview2_app(hwnd, &process_name);
+        if !is_webview2 && !super::is_electron_process(&process_name, &exe_path) {
             bail!("Aplikasi '{process_name}' bukan aplikasi Electron/CDP yang didukung.");
         }
 
@@ -813,8 +1061,31 @@ mod imp {
 
         std::thread::sleep(std::time::Duration::from_millis(900));
 
-        std::process::Command::new(&exe_path)
-            .arg(format!("--remote-debugging-port={port}"))
+        let mut command;
+        if is_webview2 {
+            // Store apps must start through their execution alias to keep package identity.
+            let alias = std::env::var_os("LOCALAPPDATA")
+                .map(|base| {
+                    Path::new(&base)
+                        .join("Microsoft")
+                        .join("WindowsApps")
+                        .join(&process_name)
+                })
+                .filter(|path| {
+                    exe_path.contains("\\WindowsApps\\") && path.symlink_metadata().is_ok()
+                });
+            command = std::process::Command::new(alias.unwrap_or_else(|| exe_path.clone().into()));
+            // Scoped to this launch: nothing is written to the registry or user environment.
+            const ARGS_ENV: &str = "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS";
+            command.env(
+                ARGS_ENV,
+                super::webview2_debug_arguments(std::env::var(ARGS_ENV).ok().as_deref(), port),
+            );
+        } else {
+            command = std::process::Command::new(&exe_path);
+            command.arg(format!("--remote-debugging-port={port}"));
+        }
+        command
             .spawn()
             .map_err(|err| anyhow::anyhow!("Gagal menjalankan ulang '{process_name}': {err}"))?;
 
@@ -822,7 +1093,7 @@ mod imp {
             ok: true,
             process_name: process_name.clone(),
             port,
-            message: format!("{process_name} dijalankan ulang dengan --remote-debugging-port={port}."),
+            message: format!("{process_name} dijalankan ulang dengan port debugging {port}."),
         })
     }
 
@@ -881,11 +1152,17 @@ mod imp {
             let byte_len = (width as usize) * (height as usize) * 4;
 
             let mut ok = PrintWindow(hwnd, mem_dc, PW_RENDERFULLCONTENT);
-            if ok == 0 || super::slice_is_all_zero(std::slice::from_raw_parts(bits as *const u8, byte_len)) {
+            if ok == 0
+                || super::slice_is_all_zero(std::slice::from_raw_parts(bits as *const u8, byte_len))
+            {
                 ok = PrintWindow(hwnd, mem_dc, 0);
             }
-            if ok == 0 || super::slice_is_all_zero(std::slice::from_raw_parts(bits as *const u8, byte_len)) {
-                ok = BitBlt(mem_dc, 0, 0, width, height, screen_dc, rect.left, rect.top, SRCCOPY);
+            if ok == 0
+                || super::slice_is_all_zero(std::slice::from_raw_parts(bits as *const u8, byte_len))
+            {
+                ok = BitBlt(
+                    mem_dc, 0, 0, width, height, screen_dc, rect.left, rect.top, SRCCOPY,
+                );
             }
 
             let bgra = std::slice::from_raw_parts(bits as *const u8, byte_len);
@@ -907,7 +1184,12 @@ mod imp {
 
             let mut jpeg = Vec::with_capacity(byte_len / 8);
             let encoder = jpeg_encoder::Encoder::new(&mut jpeg, quality);
-            encoder.encode(&rgb, width as u16, height as u16, jpeg_encoder::ColorType::Rgb)?;
+            encoder.encode(
+                &rgb,
+                width as u16,
+                height as u16,
+                jpeg_encoder::ColorType::Rgb,
+            )?;
 
             Ok(CaptureOutcome::Frame {
                 width: width as u32,
@@ -1057,78 +1339,108 @@ mod imp {
         }
     }
 
-    pub fn dispatch_input(hwnd_val: usize, mode: &str, event: &AppInputEvent) -> Result<()> {
+    pub fn dispatch_input(
+        hwnd_val: usize,
+        mode: &str,
+        event: &AppInputEvent,
+        state: &mut InputState,
+    ) -> Result<InputOutcome> {
         let hwnd = validate_target_hwnd(hwnd_val)?;
         let mut rect = Rect::default();
         unsafe {
             if GetWindowRect(hwnd, &mut rect) == 0 {
-                return Ok(());
+                return Ok(InputOutcome::Ignored);
             }
         }
         let width = (rect.right - rect.left).max(1);
         let height = (rect.bottom - rect.top).max(1);
 
+        let at = |x: f64, y: f64| map_norm_to_rect(x, y, rect.left, rect.top, width, height);
+
         if mode == "background" {
             unsafe {
                 match event {
                     AppInputEvent::MouseDown { x, y, button } => {
-                        let (sx, sy) = map_norm_to_rect(*x, *y, rect.left, rect.top, width, height);
-                        let mut pt = Point { x: sx, y: sy };
-                        ScreenToClient(hwnd, &mut pt);
-                        let lp = ((pt.y as isize) << 16) | ((pt.x as isize) & 0xFFFF);
+                        let (sx, sy) = at(*x, *y);
+                        let target = widget_at(hwnd, sx, sy);
+                        state.focus_child = target as usize;
                         let (msg, mk) = match button.as_str() {
                             "right" => (WM_RBUTTONDOWN, MK_RBUTTON),
                             "middle" => (WM_MBUTTONDOWN, MK_MBUTTON),
                             _ => (WM_LBUTTONDOWN, MK_LBUTTON),
                         };
-                        PostMessageW(hwnd, msg, mk, lp);
+                        PostMessageW(target, msg, mk, client_lparam(target, sx, sy));
                     }
                     AppInputEvent::MouseMove { x, y } => {
-                        let (sx, sy) = map_norm_to_rect(*x, *y, rect.left, rect.top, width, height);
-                        let mut pt = Point { x: sx, y: sy };
-                        ScreenToClient(hwnd, &mut pt);
-                        let lp = ((pt.y as isize) << 16) | ((pt.x as isize) & 0xFFFF);
-                        PostMessageW(hwnd, WM_MOUSEMOVE, 0, lp);
+                        let (sx, sy) = at(*x, *y);
+                        let target = widget_at(hwnd, sx, sy);
+                        PostMessageW(target, WM_MOUSEMOVE, 0, client_lparam(target, sx, sy));
                     }
                     AppInputEvent::MouseUp { x, y, button } => {
-                        let (sx, sy) = map_norm_to_rect(*x, *y, rect.left, rect.top, width, height);
-                        let mut pt = Point { x: sx, y: sy };
-                        ScreenToClient(hwnd, &mut pt);
-                        let lp = ((pt.y as isize) << 16) | ((pt.x as isize) & 0xFFFF);
+                        let (sx, sy) = at(*x, *y);
+                        let target = widget_at(hwnd, sx, sy);
                         let msg = match button.as_str() {
                             "right" => WM_RBUTTONUP,
                             "middle" => WM_MBUTTONUP,
                             _ => WM_LBUTTONUP,
                         };
-                        PostMessageW(hwnd, msg, 0, lp);
+                        PostMessageW(target, msg, 0, client_lparam(target, sx, sy));
+                    }
+                    AppInputEvent::Wheel {
+                        x,
+                        y,
+                        delta_x,
+                        delta_y,
+                    } => {
+                        let (sx, sy) = at(*x, *y);
+                        let target = widget_at(hwnd, sx, sy);
+                        // Wheel messages carry screen coordinates and the delta in the high word.
+                        for (msg, delta) in [(WM_MOUSEWHEEL, -delta_y), (WM_MOUSEHWHEEL, *delta_x)]
+                        {
+                            if delta.abs() > 0.01 {
+                                let step = (delta.signum() * 120.0) as i16 as u16;
+                                PostMessageW(
+                                    target,
+                                    msg,
+                                    usize::from(step) << 16,
+                                    screen_lparam(sx, sy),
+                                );
+                            }
+                        }
                     }
                     AppInputEvent::KeyDown { key, code, .. } => {
                         if let Some((vk, _)) = map_js_key_to_vk(key, code) {
-                            PostMessageW(hwnd, WM_KEYDOWN, usize::from(vk), 0);
+                            PostMessageW(key_target(hwnd, state), WM_KEYDOWN, usize::from(vk), 0);
                         }
                     }
                     AppInputEvent::KeyUp { key, code, .. } => {
                         if let Some((vk, _)) = map_js_key_to_vk(key, code) {
-                            PostMessageW(hwnd, WM_KEYUP, usize::from(vk), 0);
+                            PostMessageW(key_target(hwnd, state), WM_KEYUP, usize::from(vk), 0);
                         }
                     }
                     AppInputEvent::Text { text } => {
+                        let target = key_target(hwnd, state);
                         for unit in text.encode_utf16() {
-                            PostMessageW(hwnd, WM_CHAR, usize::from(unit), 0);
+                            PostMessageW(target, WM_CHAR, usize::from(unit), 0);
                         }
                     }
                     _ => {}
                 }
             }
-            return Ok(());
+            return Ok(InputOutcome::Sent);
         }
 
         // Compatible mode: focus window + SendInput
         match event {
             AppInputEvent::MouseDown { x, y, button } => {
-                ensure_foreground(hwnd);
-                let (sx, sy) = map_norm_to_rect(*x, *y, rect.left, rect.top, width, height);
-                unsafe { SetCursorPos(sx, sy); }
+                let (sx, sy) = at(*x, *y);
+                state.pressed = reveal_at(hwnd, sx, sy);
+                if !state.pressed {
+                    return Ok(InputOutcome::Blocked);
+                }
+                unsafe {
+                    SetCursorPos(sx, sy);
+                }
                 let flag = match button.as_str() {
                     "right" => MOUSEEVENTF_RIGHTDOWN,
                     "middle" => MOUSEEVENTF_MIDDLEDOWN,
@@ -1137,12 +1449,21 @@ mod imp {
                 send_mouse_input(flag, 0);
             }
             AppInputEvent::MouseMove { x, y } => {
-                let (sx, sy) = map_norm_to_rect(*x, *y, rect.left, rect.top, width, height);
-                unsafe { SetCursorPos(sx, sy); }
+                let (sx, sy) = at(*x, *y);
+                unsafe {
+                    SetCursorPos(sx, sy);
+                }
+                return Ok(InputOutcome::Ignored);
             }
             AppInputEvent::MouseUp { x, y, button } => {
-                let (sx, sy) = map_norm_to_rect(*x, *y, rect.left, rect.top, width, height);
-                unsafe { SetCursorPos(sx, sy); }
+                // Never release a button that was not pressed; a press is always released.
+                if !std::mem::take(&mut state.pressed) {
+                    return Ok(InputOutcome::Ignored);
+                }
+                let (sx, sy) = at(*x, *y);
+                unsafe {
+                    SetCursorPos(sx, sy);
+                }
                 let flag = match button.as_str() {
                     "right" => MOUSEEVENTF_RIGHTUP,
                     "middle" => MOUSEEVENTF_MIDDLEUP,
@@ -1150,10 +1471,19 @@ mod imp {
                 };
                 send_mouse_input(flag, 0);
             }
-            AppInputEvent::Wheel { x, y, delta_x, delta_y } => {
-                ensure_foreground(hwnd);
-                let (sx, sy) = map_norm_to_rect(*x, *y, rect.left, rect.top, width, height);
-                unsafe { SetCursorPos(sx, sy); }
+            AppInputEvent::Wheel {
+                x,
+                y,
+                delta_x,
+                delta_y,
+            } => {
+                let (sx, sy) = at(*x, *y);
+                if !reveal_at(hwnd, sx, sy) {
+                    return Ok(InputOutcome::Blocked);
+                }
+                unsafe {
+                    SetCursorPos(sx, sy);
+                }
                 if delta_y.abs() > 0.01 {
                     let step = ((-delta_y).signum() * 120.0) as i32;
                     send_mouse_input(MOUSEEVENTF_WHEEL, step as u32);
@@ -1163,8 +1493,17 @@ mod imp {
                     send_mouse_input(MOUSEEVENTF_HWHEEL, step as u32);
                 }
             }
-            AppInputEvent::KeyDown { key, code, ctrl, alt, meta, .. } => {
-                ensure_foreground(hwnd);
+            AppInputEvent::KeyDown {
+                key,
+                code,
+                ctrl,
+                alt,
+                meta,
+                ..
+            } => {
+                if !focus_for_typing(hwnd) {
+                    return Ok(InputOutcome::Blocked);
+                }
                 let has_shortcut = *ctrl || *alt || *meta;
                 let is_printable = key.chars().count() == 1 && !has_shortcut;
                 if is_printable {
@@ -1173,22 +1512,30 @@ mod imp {
                     send_vk_input(vk, false, ext);
                 }
             }
-            AppInputEvent::KeyUp { key, code, ctrl, alt, meta, .. } => {
+            AppInputEvent::KeyUp {
+                key,
+                code,
+                ctrl,
+                alt,
+                meta,
+                ..
+            } => {
                 let has_shortcut = *ctrl || *alt || *meta;
                 let is_printable = key.chars().count() == 1 && !has_shortcut;
-                if !is_printable
-                    && let Some((vk, ext)) = map_js_key_to_vk(key, code)
-                {
+                if !is_printable && let Some((vk, ext)) = map_js_key_to_vk(key, code) {
                     send_vk_input(vk, true, ext);
                 }
+                return Ok(InputOutcome::Ignored);
             }
             AppInputEvent::Text { text } => {
-                ensure_foreground(hwnd);
+                if !focus_for_typing(hwnd) {
+                    return Ok(InputOutcome::Blocked);
+                }
                 send_unicode_str(text);
             }
-            _ => {}
+            _ => return Ok(InputOutcome::Ignored),
         }
-        Ok(())
+        Ok(InputOutcome::Sent)
     }
 }
 
@@ -1219,6 +1566,25 @@ mod tests {
         assert_eq!(&packet[0..4], &1280u32.to_le_bytes());
         assert_eq!(&packet[4..8], &720u32.to_le_bytes());
         assert_eq!(&packet[8..], &[0xFF, 0xD8, 0xFF]);
+    }
+
+    #[test]
+    fn teams_is_webview2_not_electron() {
+        assert!(is_known_webview2_process("ms-teams.exe"));
+        assert!(!is_electron_process("ms-teams.exe", ""));
+        assert!(!is_known_webview2_process("Code.exe"));
+    }
+
+    #[test]
+    fn webview2_debug_arguments_keep_other_flags_and_replace_the_port() {
+        assert_eq!(
+            webview2_debug_arguments(None, 9341),
+            "--remote-debugging-port=9341"
+        );
+        assert_eq!(
+            webview2_debug_arguments(Some("--foo --remote-debugging-port=1"), 9341),
+            "--foo --remote-debugging-port=9341"
+        );
     }
 
     #[test]
