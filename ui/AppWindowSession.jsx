@@ -67,7 +67,7 @@ export function AppWindowSession({
     setRefreshing(true);
     try {
       const resp = await fetch(gatewayUrl('/api/app/windows'));
-      if (!resp.ok) throw new Error((await resp.text()).trim() || 'Gagal membaca daftar aplikasi.');
+      if (!resp.ok) throw new Error((await resp.text()).trim() || `Gagal membaca daftar aplikasi (HTTP ${resp.status}).`);
       const data = await resp.json();
       if (data.supported === false) {
         setSupported(false);

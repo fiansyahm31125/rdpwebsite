@@ -4557,8 +4557,9 @@ async fn app_windows_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Response {
-    let Some(origin) = validated_origin(&state, &headers).map(str::to_string) else {
-        return StatusCode::FORBIDDEN.into_response();
+    let origin = match validated_read_origin(&state, &headers) {
+        Ok(origin) => origin.map(str::to_owned),
+        Err(status) => return status.into_response(),
     };
     let resp = tokio::task::spawn_blocking(app_window::list_windows)
         .await
@@ -4567,7 +4568,11 @@ async fn app_windows_handler(
             windows: Vec::new(),
             message: Some(err.to_string()),
         });
-    with_cors(Json(resp).into_response(), &origin)
+    let response = Json(resp).into_response();
+    match origin {
+        Some(origin) => with_cors(response, &origin),
+        None => response,
+    }
 }
 
 async fn app_restore_handler(
