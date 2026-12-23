@@ -17,6 +17,8 @@ pub struct AppWindowInfo {
     pub width: i32,
     pub height: i32,
     pub minimized: bool,
+    #[serde(default)]
+    pub is_electron: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -161,6 +163,62 @@ pub fn encode_frame_packet(width: u32, height: u32, jpeg: &[u8]) -> Vec<u8> {
     packet.extend_from_slice(&height.to_le_bytes());
     packet.extend_from_slice(jpeg);
     packet
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub fn is_electron_process(process_name: &str, exe_path: &str) -> bool {
+    let name = process_name.trim().to_ascii_lowercase();
+    if matches!(
+        name.as_str(),
+        "chrome.exe" | "brave.exe" | "msedge.exe" | "opera.exe" | "firefox.exe" | "vivaldi.exe"
+    ) {
+        return false;
+    }
+    if matches!(
+        name.as_str(),
+        "githubdesktop.exe"
+            | "code.exe"
+            | "code - insiders.exe"
+            | "cursor.exe"
+            | "windsurf.exe"
+            | "antigravity.exe"
+            | "discord.exe"
+            | "discordptb.exe"
+            | "discordcanary.exe"
+            | "slack.exe"
+            | "spotify.exe"
+            | "notion.exe"
+            | "obsidian.exe"
+            | "postman.exe"
+            | "insomnia.exe"
+            | "figma.exe"
+            | "teams.exe"
+            | "ms-teams.exe"
+            | "signal.exe"
+            | "mattermost.exe"
+            | "linear.exe"
+            | "bruno.exe"
+            | "hyper.exe"
+            | "tabby.exe"
+            | "element.exe"
+            | "bitwarden.exe"
+    ) {
+        return true;
+    }
+    if !exe_path.is_empty()
+        && let Some(dir) = std::path::Path::new(exe_path).parent()
+    {
+        let candidates = [
+            dir.join("resources").join("app.asar"),
+            dir.join("resources").join("electron.asar"),
+            dir.join("libcef.dll"),
+            dir.join("vk_swiftshader.dll"),
+        ];
+        if candidates.iter().any(|p| p.exists()) {
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(any(target_os = "windows", test))]
@@ -568,25 +626,26 @@ mod imp {
         Closed,
     }
 
-    fn process_basename(pid: u32) -> String {
+    fn process_image_info(pid: u32) -> (String, String) {
         unsafe {
             let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
             if handle.is_null() {
-                return String::new();
+                return (String::new(), String::new());
             }
             let mut buf = vec![0u16; 512];
             let mut len = buf.len() as u32;
             let ok = QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut len);
             CloseHandle(handle);
             if ok == 0 || len == 0 {
-                return String::new();
+                return (String::new(), String::new());
             }
             let full = String::from_utf16_lossy(&buf[..len as usize]);
-            Path::new(&full)
+            let base = Path::new(&full)
                 .file_name()
                 .and_then(|s| s.to_str())
                 .unwrap_or(&full)
-                .to_string()
+                .to_string();
+            (base, full)
         }
     }
 
@@ -633,7 +692,8 @@ mod imp {
             if title.is_empty() || title == "Program Manager" || title == "Windows Input Experience" {
                 return 1;
             }
-            let process_name = process_basename(pid);
+            let (process_name, exe_path) = process_image_info(pid);
+            let is_electron = super::is_electron_process(&process_name, &exe_path);
             ctx.list.push(AppWindowInfo {
                 hwnd: (hwnd as usize).to_string(),
                 title,
@@ -642,6 +702,7 @@ mod imp {
                 width: width.max(0),
                 height: height.max(0),
                 minimized,
+                is_electron,
             });
             1
         }
@@ -1092,5 +1153,17 @@ mod tests {
         let mut buf = vec![0u8; 4096];
         buf[2001] = 255;
         assert!(!slice_is_all_zero(&buf));
+    }
+
+    #[test]
+    fn is_electron_process_detects_known_apps_and_excludes_browsers() {
+        assert!(is_electron_process("GitHubDesktop.exe", ""));
+        assert!(is_electron_process("Code.exe", ""));
+        assert!(is_electron_process("Discord.exe", ""));
+        assert!(is_electron_process("obsidian.exe", ""));
+        assert!(!is_electron_process("mspaint.exe", ""));
+        assert!(!is_electron_process("CalculatorApp.exe", ""));
+        assert!(!is_electron_process("chrome.exe", ""));
+        assert!(!is_electron_process("brave.exe", ""));
     }
 }

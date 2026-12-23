@@ -1,5 +1,6 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Expand, LayoutGrid, RefreshCw, RotateCcw } from 'lucide-react';
+import { ChromeCdpSession } from './ChromeCdpSession';
 import { ZoomControl } from './ZoomControl';
 import { DEFAULT_ZOOM, computeZoomedSize, normalizeZoom } from './zoom';
 
@@ -36,13 +37,17 @@ export function AppWindowSession({
 
   const [windows, setWindows] = useState([]);
   const [selectedHwnd, setSelectedHwnd] = useState('');
-  const [inputMode, setInputMode] = useState(() =>
-    profile.appInputMode === 'background' ? 'background' : 'compatible'
-  );
+  const [inputMode, setInputMode] = useState(() => {
+    if (profile.appInputMode === 'background') return 'background';
+    if (profile.appInputMode === 'cdp') return 'cdp';
+    return 'compatible';
+  });
+  const [cdpPort, setCdpPort] = useState(() => String(profile.appCdpPort || '9223'));
   const inputModeRef = useRef(inputMode);
   inputModeRef.current = inputMode;
   const visibleRef = useRef(visible);
   visibleRef.current = visible;
+  const isCdpMode = inputMode === 'cdp';
   const [status, setStatus] = useState('Memuat daftar aplikasi');
   const [detail, setDetail] = useState('');
   const [supported, setSupported] = useState(true);
@@ -155,7 +160,7 @@ export function AppWindowSession({
   }, [drawPacket]);
 
   useEffect(() => {
-    if (!selectedHwnd || !supported) return;
+    if (!selectedHwnd || !supported || isCdpMode) return;
     setMinimizedNotice(false);
     setStatus('Menghubungkan');
     setDetail('');
@@ -217,7 +222,7 @@ export function AppWindowSession({
       ws.close();
       if (wsRef.current === ws) wsRef.current = null;
     };
-  }, [liteMode, pumpFrames, selectedHwnd, session.id, supported, update]);
+  }, [isCdpMode, liteMode, pumpFrames, selectedHwnd, session.id, supported, update]);
 
   useEffect(() => {
     const syncPause = () => {
@@ -261,6 +266,18 @@ export function AppWindowSession({
     }
   };
 
+  const cdpSessionObj = useMemo(() => ({
+    ...session,
+    profile: {
+      ...profile,
+      protocol: 'chrome',
+      host: '127.0.0.1',
+      port: String(Number(cdpPort) || 9223),
+      chromeBrowser: 'auto',
+      zoom,
+    },
+  }), [cdpPort, profile, session, zoom]);
+
   const hasWrapSize = wrapSize.width >= 20 && wrapSize.height >= 20;
   const zoomed = hasWrapSize
     ? computeZoomedSize({
@@ -284,13 +301,20 @@ export function AppWindowSession({
             className="app-window-select"
             aria-label="Pilih aplikasi berjalan"
             value={selectedHwnd}
-            onChange={e => setSelectedHwnd(e.target.value)}
+            onChange={e => {
+              const nextHwnd = e.target.value;
+              setSelectedHwnd(nextHwnd);
+              const nextWin = windows.find(w => w.hwnd === nextHwnd);
+              if (inputMode === 'cdp' && !nextWin?.isElectron) {
+                setInputMode('compatible');
+              }
+            }}
             disabled={windows.length === 0}
           >
             {windows.length === 0 && <option value="">(Tidak ada aplikasi)</option>}
             {windows.map(w => (
               <option key={w.hwnd} value={w.hwnd}>
-                {w.processName ? `[${w.processName}] ` : ''}{w.title}{w.minimized ? ' (Minimized)' : ''}
+                {w.isElectron ? '⚡ ' : ''}{w.processName ? `[${w.processName}] ` : ''}{w.title}{w.isElectron ? ' [CDP · 2 Kursor]' : ''}{w.minimized ? ' (Minimized)' : ''}
               </option>
             ))}
           </select>
@@ -304,13 +328,30 @@ export function AppWindowSession({
             onChange={e => {
               const next = e.target.value;
               setInputMode(next);
-              sendInput({ type: 'setMode', mode: next });
+              if (next !== 'cdp') {
+                sendInput({ type: 'setMode', mode: next });
+              }
             }}
-            title="Compatible: bekerja di semua aplikasi (Paint, GitHub Desktop, dll). Background: PostMessage Win32."
+            title="Compatible: bekerja di semua aplikasi. Background: PostMessage Win32. CDP (2 Kursor): khusus aplikasi Electron."
           >
             <option value="compatible">Compatible (Semua App)</option>
             <option value="background">Background (Win32)</option>
+            {(selectedWindow?.isElectron || isCdpMode) && (
+              <option value="cdp">⚡ CDP Background (2 Kursor)</option>
+            )}
           </select>
+          {isCdpMode && (
+            <input
+              type="number"
+              min="1"
+              max="65535"
+              className="app-cdp-port-input"
+              aria-label="Port CDP aplikasi Electron"
+              title="Port remote debugging (--remote-debugging-port)"
+              value={cdpPort}
+              onChange={e => setCdpPort(e.target.value)}
+            />
+          )}
           <ZoomControl
             zoom={zoom}
             onChange={(next) => {
@@ -330,6 +371,24 @@ export function AppWindowSession({
         </div>
       </div>
 
+      {isCdpMode ? (
+        <div className="app-cdp-embed">
+          <div className="app-cdp-hint">
+            <span>
+              <strong>⚡ Mode CDP (2 Kursor):</strong> Jalankan aplikasi Electron{selectedWindow?.processName ? ` (${selectedWindow.processName})` : ''} dengan flag <code>--remote-debugging-port={Number(cdpPort) || 9223}</code> agar mouse PC utama tidak ikut terganggu.
+            </span>
+          </div>
+          <ChromeCdpSession
+            session={cdpSessionObj}
+            visible={visible}
+            update={update}
+            onZoomChange={onZoomChange}
+            focusMode={focusMode}
+            onToggleFocus={onToggleFocus}
+            liteMode={liteMode}
+          />
+        </div>
+      ) : (
       <div
         ref={wrapRef}
         className="app-canvas-wrap"
@@ -419,6 +478,7 @@ export function AppWindowSession({
           </div>
         )}
       </div>
+      )}
     </section>
   );
 }

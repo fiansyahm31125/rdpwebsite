@@ -59,6 +59,7 @@ const defaults = {
   appProcess: '',
   appInputMode: 'compatible',
   appNoHoverCursorHijack: true,
+  appCdpPort: '9223',
   sshUsername: '',
   sshFingerprint: '',
   privateKey: '',
@@ -2252,8 +2253,9 @@ function ProfileForm({ profile, mode = 'computer', save, remove, close }) {
         port: isWebDav || isS3 || isSqlite || isApp ? '' : String(portNum),
         username: isS3 || isSqlite || isApp ? '' : username,
         appProcess: isApp ? form.appProcess.trim() : '',
-        appInputMode: isApp ? (form.appInputMode === 'background' ? 'background' : 'compatible') : 'compatible',
+        appInputMode: isApp ? (['background', 'cdp'].includes(form.appInputMode) ? form.appInputMode : 'compatible') : 'compatible',
         appNoHoverCursorHijack: isApp ? (form.appNoHoverCursorHijack !== false) : true,
+        appCdpPort: isApp ? String(Number(form.appCdpPort || 9223) || 9223) : '9223',
         database: isDb ? form.database.trim() : '',
         readOnly: isDb ? Boolean(form.readOnly) : false,
         domain: isRdp ? form.domain.trim() : '',
@@ -2505,8 +2507,15 @@ function ProfileForm({ profile, mode = 'computer', save, remove, close }) {
             <select value={form.appInputMode || 'compatible'} onChange={e => setForm(f => ({ ...f, appInputMode: e.target.value }))}>
               <option value="compatible">Compatible (SendInput — Semua Aplikasi)</option>
               <option value="background">Background (PostMessage — Win32 Klasik)</option>
+              <option value="cdp">⚡ CDP Background (2 Kursor — Khusus Electron)</option>
             </select>
           </label>
+          {form.appInputMode === 'cdp' && (
+            <label>
+              Port CDP Electron
+              <input type="number" min="1" max="65535" placeholder="9223" {...field('appCdpPort')}/>
+            </label>
+          )}
           <label className="checkbox-field">
             <input
               type="checkbox"
