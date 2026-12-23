@@ -71,12 +71,13 @@ jobs:
             update_target: linux-x86_64
             update_package: src-tauri/target/release/bundle/appimage/*.AppImage
             packages: src-tauri/target/release/bundle/deb/*.deb
-          - runner: macos-latest
+          - runner: macos-15-intel
             artifact: rdp-workspace-macos-arm64
+            rust_target: aarch64-apple-darwin
             bundles: app,dmg
             update_target: darwin-aarch64
-            update_package: src-tauri/target/release/bundle/macos/*.app.tar.gz
-            packages: src-tauri/target/release/bundle/dmg/*.dmg
+            update_package: src-tauri/target/aarch64-apple-darwin/release/bundle/macos/*.app.tar.gz
+            packages: src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg
           - runner: macos-15-intel
             artifact: rdp-workspace-macos-x64
             bundles: app,dmg
@@ -90,9 +91,14 @@ jobs:
           node-version: '22'
           cache: npm
       - name: Install Rust
+        env:
+          RUST_TARGET: ${{ matrix.rust_target }}
         run: |
           rustup toolchain install stable --profile minimal
           rustup default stable
+          if [[ -n "$RUST_TARGET" ]]; then
+            rustup target add "$RUST_TARGET"
+          fi
       - name: Install Linux build dependencies
         if: runner.os == 'Linux'
         run: |
@@ -115,8 +121,13 @@ jobs:
             max_attempts=4
           fi
 
+          target_args=()
+          if [[ -n "${{ matrix.rust_target }}" ]]; then
+            target_args=(--target "${{ matrix.rust_target }}")
+          fi
+
           for attempt in $(seq 1 "$max_attempts"); do
-            if npm run tauri -- build --bundles ${{ matrix.bundles }} -- --locked; then
+            if npm run tauri -- build "${target_args[@]}" --bundles ${{ matrix.bundles }} -- --locked; then
               exit 0
             fi
             if (( attempt == max_attempts )); then
@@ -127,7 +138,7 @@ jobs:
             for vol in /Volumes/"ShellCrab"* /Volumes/"RDP Workspace"*; do
               hdiutil detach -force "$vol" || true
             done
-            for dmg in src-tauri/target/release/bundle/dmg/*.dmg; do
+            for dmg in src-tauri/target/release/bundle/dmg/*.dmg src-tauri/target/*/release/bundle/dmg/*.dmg; do
               rm -f "$dmg"
             done
             sleep $((attempt * 5))
