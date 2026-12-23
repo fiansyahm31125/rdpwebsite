@@ -163,6 +163,22 @@ pub fn encode_frame_packet(width: u32, height: u32, jpeg: &[u8]) -> Vec<u8> {
     packet
 }
 
+#[cfg(any(target_os = "windows", test))]
+fn slice_is_all_zero(slice: &[u8]) -> bool {
+    if slice.is_empty() {
+        return true;
+    }
+    let step = (slice.len() / 512).max(4) & !3;
+    let mut i = 0;
+    while i < slice.len() {
+        if slice[i] != 0 {
+            return false;
+        }
+        i += step;
+    }
+    slice.iter().all(|&b| b == 0)
+}
+
 pub fn list_windows() -> AppWindowsResponse {
     #[cfg(target_os = "windows")]
     {
@@ -372,6 +388,7 @@ mod imp {
     const MK_LBUTTON: usize = 0x0001;
     const MK_RBUTTON: usize = 0x0002;
     const MK_MBUTTON: usize = 0x0010;
+    const DWMWA_CLOAKED: u32 = 14;
 
     #[repr(C)]
     #[derive(Default, Clone, Copy)]
@@ -522,6 +539,29 @@ mod imp {
         fn CloseHandle(h_object: Handle) -> Bool;
     }
 
+    #[link(name = "dwmapi")]
+    unsafe extern "system" {
+        fn DwmGetWindowAttribute(
+            hwnd: Hwnd,
+            dw_attribute: u32,
+            pv_attribute: *mut c_void,
+            cb_attribute: u32,
+        ) -> i32;
+    }
+
+    fn is_window_cloaked(hwnd: Hwnd) -> bool {
+        let mut cloaked: u32 = 0;
+        let hr = unsafe {
+            DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAKED,
+                (&mut cloaked as *mut u32).cast::<c_void>(),
+                std::mem::size_of::<u32>() as u32,
+            )
+        };
+        hr == 0 && cloaked != 0
+    }
+
     pub enum CaptureOutcome {
         Frame { width: u32, height: u32, jpeg: Vec<u8> },
         Minimized,
@@ -557,7 +597,7 @@ mod imp {
 
     unsafe extern "system" fn enum_cb(hwnd: Hwnd, lparam: isize) -> Bool {
         unsafe {
-            if IsWindowVisible(hwnd) == 0 {
+            if IsWindowVisible(hwnd) == 0 || is_window_cloaked(hwnd) {
                 return 1;
             }
             let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
@@ -702,12 +742,16 @@ mod imp {
             }
             let old = SelectObject(mem_dc, hbm);
 
+            let byte_len = (width as usize) * (height as usize) * 4;
+
             let mut ok = PrintWindow(hwnd, mem_dc, PW_RENDERFULLCONTENT);
-            if ok == 0 {
+            if ok == 0 || super::slice_is_all_zero(std::slice::from_raw_parts(bits as *const u8, byte_len)) {
+                ok = PrintWindow(hwnd, mem_dc, 0);
+            }
+            if ok == 0 || super::slice_is_all_zero(std::slice::from_raw_parts(bits as *const u8, byte_len)) {
                 ok = BitBlt(mem_dc, 0, 0, width, height, screen_dc, rect.left, rect.top, SRCCOPY);
             }
 
-            let byte_len = (width as usize) * (height as usize) * 4;
             let bgra = std::slice::from_raw_parts(bits as *const u8, byte_len);
             let mut rgb = Vec::with_capacity((width as usize) * (height as usize) * 3);
             for px in bgra.chunks_exact(4) {
@@ -1039,5 +1083,14 @@ mod tests {
         assert_eq!(&packet[0..4], &1280u32.to_le_bytes());
         assert_eq!(&packet[4..8], &720u32.to_le_bytes());
         assert_eq!(&packet[8..], &[0xFF, 0xD8, 0xFF]);
+    }
+
+    #[test]
+    fn slice_is_all_zero_detects_empty_and_non_empty_buffers() {
+        assert!(slice_is_all_zero(&[]));
+        assert!(slice_is_all_zero(&[0u8; 4096]));
+        let mut buf = vec![0u8; 4096];
+        buf[2001] = 255;
+        assert!(!slice_is_all_zero(&buf));
     }
 }

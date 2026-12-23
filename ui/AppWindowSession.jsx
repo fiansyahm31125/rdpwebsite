@@ -37,6 +37,10 @@ export function AppWindowSession({
   const [inputMode, setInputMode] = useState(() =>
     profile.appInputMode === 'background' ? 'background' : 'compatible'
   );
+  const inputModeRef = useRef(inputMode);
+  inputModeRef.current = inputMode;
+  const visibleRef = useRef(visible);
+  visibleRef.current = visible;
   const [status, setStatus] = useState('Memuat daftar aplikasi');
   const [detail, setDetail] = useState('');
   const [supported, setSupported] = useState(true);
@@ -69,7 +73,7 @@ export function AppWindowSession({
         setSupported(false);
         setStatus('Tidak didukung');
         setDetail(data.message || 'Fitur App / Window hanya mendukung host Windows.');
-        update(session.id, { state: 'error' });
+        update(session.id, 'Tidak terhubung');
         return;
       }
       const list = Array.isArray(data.windows) ? data.windows : [];
@@ -78,7 +82,7 @@ export function AppWindowSession({
         setSelectedHwnd('');
         setStatus('Tidak ada aplikasi terbuka');
         setDetail('Buka aplikasi (seperti Paint atau GitHub Desktop) di Windows lalu klik Muat Ulang.');
-        update(session.id, { state: 'idle' });
+        update(session.id, 'Menunggu');
         return;
       }
 
@@ -97,7 +101,7 @@ export function AppWindowSession({
     } catch (err) {
       setStatus('Gagal memuat');
       setDetail(err?.message || 'Gagal membaca aplikasi berjalan.');
-      update(session.id, { state: 'error' });
+      update(session.id, 'Tidak terhubung');
     } finally {
       setRefreshing(false);
     }
@@ -153,12 +157,12 @@ export function AppWindowSession({
     setMinimizedNotice(false);
     setStatus('Menghubungkan');
     setDetail('');
-    update(session.id, { state: 'connecting' });
+    update(session.id, 'Menghubungkan');
 
     const wsUrl = gatewayUrl('/api/app/ws');
     wsUrl.protocol = wsUrl.protocol === 'https:' ? 'wss:' : 'ws:';
     wsUrl.searchParams.set('hwnd', selectedHwnd);
-    wsUrl.searchParams.set('mode', inputMode);
+    wsUrl.searchParams.set('mode', inputModeRef.current);
     wsUrl.searchParams.set('fps', liteMode ? '10' : '15');
 
     const ws = new WebSocket(wsUrl.toString());
@@ -166,7 +170,7 @@ export function AppWindowSession({
     wsRef.current = ws;
 
     ws.onopen = () => {
-      if (!visible || document.hidden) {
+      if (!visibleRef.current || document.hidden) {
         ws.send(JSON.stringify({ type: 'pause' }));
       }
     };
@@ -180,21 +184,21 @@ export function AppWindowSession({
               setMinimizedNotice(false);
               setStatus('Terhubung');
               setDetail('');
-              update(session.id, { state: 'connected' });
+              update(session.id, 'Terhubung');
             } else if (msg.state === 'minimized') {
               setMinimizedNotice(true);
               setStatus('Jendela di-minimize');
               setDetail(msg.message || 'Jendela aplikasi sedang di-minimize di taskbar.');
-              update(session.id, { state: 'idle' });
+              update(session.id, 'Menunggu');
             } else if (msg.state === 'closed') {
               setStatus('Aplikasi ditutup');
               setDetail(msg.message || 'Jendela aplikasi telah ditutup.');
-              update(session.id, { state: 'error' });
+              update(session.id, 'Tidak terhubung');
             }
           } else if (msg.type === 'error') {
             setStatus('Gagal terhubung');
             setDetail(msg.message || 'Gagal mengakses aplikasi.');
-            update(session.id, { state: 'error' });
+            update(session.id, 'Tidak terhubung');
           }
         } catch {}
         return;
@@ -211,7 +215,7 @@ export function AppWindowSession({
       ws.close();
       if (wsRef.current === ws) wsRef.current = null;
     };
-  }, [inputMode, liteMode, pumpFrames, selectedHwnd, session.id, supported, update]);
+  }, [liteMode, pumpFrames, selectedHwnd, session.id, supported, update]);
 
   useEffect(() => {
     const syncPause = () => {
@@ -255,13 +259,17 @@ export function AppWindowSession({
     }
   };
 
-  const zoomed = computeZoomedSize(
-    frameSize.width,
-    frameSize.height,
-    wrapSize.width,
-    wrapSize.height,
-    zoom
-  );
+  const hasWrapSize = wrapSize.width >= 20 && wrapSize.height >= 20;
+  const zoomed = hasWrapSize
+    ? computeZoomedSize({
+        viewportWidth: wrapSize.width,
+        viewportHeight: wrapSize.height,
+        contentWidth: frameSize.width,
+        contentHeight: frameSize.height,
+        scaleMode: 'fit',
+        zoom,
+      })
+    : null;
 
   return (
     <section className="session app-session" style={{ display: visible ? 'flex' : 'none' }}>
@@ -355,8 +363,10 @@ export function AppWindowSession({
           ref={canvasRef}
           className="app-canvas"
           style={{
-            width: zoomed.width ? `${zoomed.width}px` : undefined,
-            height: zoomed.height ? `${zoomed.height}px` : undefined,
+            width: zoomed ? `${zoomed.width}px` : undefined,
+            height: zoomed ? `${zoomed.height}px` : undefined,
+            maxWidth: zoomed ? 'none' : '100%',
+            maxHeight: zoomed ? 'none' : '100%',
             display: status === 'Terhubung' ? 'block' : 'none',
           }}
           onContextMenu={e => e.preventDefault()}
