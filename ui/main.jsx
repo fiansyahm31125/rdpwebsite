@@ -59,7 +59,7 @@ const defaults = {
   appProcess: '',
   appInputMode: 'compatible',
   appNoHoverCursorHijack: true,
-  appCdpPort: '9223',
+  appCdpPort: '9333',
   sshUsername: '',
   sshFingerprint: '',
   privateKey: '',
@@ -2255,7 +2255,7 @@ function ProfileForm({ profile, mode = 'computer', save, remove, close }) {
         appProcess: isApp ? form.appProcess.trim() : '',
         appInputMode: isApp ? (['background', 'cdp'].includes(form.appInputMode) ? form.appInputMode : 'compatible') : 'compatible',
         appNoHoverCursorHijack: isApp ? (form.appNoHoverCursorHijack !== false) : true,
-        appCdpPort: isApp ? String(Number(form.appCdpPort || 9223) || 9223) : '9223',
+        appCdpPort: isApp ? String(Number(form.appCdpPort || 9333) || 9333) : '9333',
         database: isDb ? form.database.trim() : '',
         readOnly: isDb ? Boolean(form.readOnly) : false,
         domain: isRdp ? form.domain.trim() : '',
@@ -2513,7 +2513,7 @@ function ProfileForm({ profile, mode = 'computer', save, remove, close }) {
           {form.appInputMode === 'cdp' && (
             <label>
               Port CDP Electron
-              <input type="number" min="1" max="65535" placeholder="9223" {...field('appCdpPort')}/>
+              <input type="number" min="1" max="65535" placeholder="9333" {...field('appCdpPort')}/>
             </label>
           )}
           <label className="checkbox-field">

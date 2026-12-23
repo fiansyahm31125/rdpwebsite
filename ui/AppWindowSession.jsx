@@ -42,7 +42,7 @@ export function AppWindowSession({
     if (profile.appInputMode === 'cdp') return 'cdp';
     return 'compatible';
   });
-  const [cdpPort, setCdpPort] = useState(() => String(profile.appCdpPort || '9223'));
+  const [cdpPort, setCdpPort] = useState(() => String(profile.appCdpPort || '9333'));
   const inputModeRef = useRef(inputMode);
   inputModeRef.current = inputMode;
   const visibleRef = useRef(visible);
@@ -272,8 +272,8 @@ export function AppWindowSession({
       ...profile,
       protocol: 'chrome',
       host: '127.0.0.1',
-      port: String(Number(cdpPort) || 9223),
-      chromeBrowser: 'auto',
+      port: String(Number(cdpPort) || 9333),
+      chromeBrowser: 'electron',
       zoom,
     },
   }), [cdpPort, profile, session, zoom]);
@@ -375,7 +375,7 @@ export function AppWindowSession({
         <div className="app-cdp-embed">
           <div className="app-cdp-hint">
             <span>
-              <strong>⚡ Mode CDP (2 Kursor):</strong> Jalankan aplikasi Electron{selectedWindow?.processName ? ` (${selectedWindow.processName})` : ''} dengan flag <code>--remote-debugging-port={Number(cdpPort) || 9223}</code> agar mouse PC utama tidak ikut terganggu.
+              <strong>⚡ Mode CDP (2 Kursor):</strong> Jalankan aplikasi Electron{selectedWindow?.processName ? ` (${selectedWindow.processName})` : ''} dengan flag <code>--remote-debugging-port={Number(cdpPort) || 9333}</code> agar mouse PC utama tidak ikut terganggu.
             </span>
           </div>
           <ChromeCdpSession
@@ -386,6 +386,8 @@ export function AppWindowSession({
             focusMode={focusMode}
             onToggleFocus={onToggleFocus}
             liteMode={liteMode}
+            electronMode={true}
+            electronAppName={selectedWindow?.processName || selectedWindow?.title || 'Electron App'}
           />
         </div>
       ) : (

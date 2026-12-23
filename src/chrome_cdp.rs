@@ -451,6 +451,7 @@ pub fn normalize_browser_kind(raw: &str) -> &'static str {
     match raw.trim().to_ascii_lowercase().as_str() {
         "chrome" | "google-chrome" => "chrome",
         "brave" | "brave-browser" => "brave",
+        "electron" => "electron",
         _ => "auto",
     }
 }
@@ -459,6 +460,7 @@ pub fn browser_display_name(kind: &str) -> &'static str {
     match normalize_browser_kind(kind) {
         "chrome" => "Chrome",
         "brave" => "Brave",
+        "electron" => "Electron",
         _ => "Browser",
     }
 }
@@ -467,6 +469,7 @@ fn matches_browser_label(label: &str, browser_kind: &str) -> bool {
     match normalize_browser_kind(browser_kind) {
         "chrome" => label.eq_ignore_ascii_case("Chrome"),
         "brave" => label.eq_ignore_ascii_case("Brave"),
+        "electron" => false,
         _ => true,
     }
 }
@@ -475,6 +478,9 @@ pub fn discover_devtools_active_port(
     requested_port: u16,
     browser_kind: &str,
 ) -> Option<DevToolsActivePortInfo> {
+    if normalize_browser_kind(browser_kind) == "electron" {
+        return None;
+    }
     let mut fallback = None;
     for (label, dir) in default_browser_user_data_dirs() {
         if !matches_browser_label(label, browser_kind) {
@@ -783,6 +789,11 @@ pub async fn fetch_targets(
     match fetch_targets_via_http(pool, host, port).await {
         Ok(resp) => Ok(resp),
         Err(http_err) => {
+            if normalize_browser_kind(browser_kind) == "electron" {
+                bail!(
+                    "CDP aplikasi Electron tidak terjangkau di {host}:{port}. Tutup lalu jalankan ulang aplikasi Electron dengan flag --remote-debugging-port={port} (pastikan port tidak bentrok dengan proses lain)."
+                );
+            }
             if is_loopback_host(host) {
                 if let Some(active) = discover_devtools_active_port(port, browser_kind) {
                     return fetch_targets_via_browser_ws(pool, &active).await;

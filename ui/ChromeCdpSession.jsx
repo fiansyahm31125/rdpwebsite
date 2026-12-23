@@ -117,6 +117,8 @@ export function ChromeCdpSession({
   focusMode,
   onToggleFocus,
   liteMode = false,
+  electronMode = false,
+  electronAppName = '',
 }) {
   const host = String(session.profile.host || '127.0.0.1').trim() || '127.0.0.1';
   const port = Number(session.profile.port || 9222) || 9222;
@@ -152,11 +154,15 @@ export function ChromeCdpSession({
 
   const [status, setStatus] = useState('Menghubungkan');
   const [detail, setDetail] = useState('');
-  const [selectedBrowser, setSelectedBrowser] = useState(() => browserKindOf(session.profile));
+  const [selectedBrowser, setSelectedBrowser] = useState(() => (electronMode ? 'electron' : browserKindOf(session.profile)));
   const [browserName, setBrowserName] = useState('');
 
-  const browserLabel = selectedBrowser === 'brave' ? 'Brave' : selectedBrowser === 'chrome' ? 'Chrome' : 'Browser';
-  const browserBadge = selectedBrowser === 'brave' ? 'BRAVE' : selectedBrowser === 'chrome' ? 'CHROME' : 'BROWSER';
+  const browserLabel = electronMode
+    ? (electronAppName || 'Electron App')
+    : selectedBrowser === 'brave' ? 'Brave' : selectedBrowser === 'chrome' ? 'Chrome' : 'Browser';
+  const browserBadge = electronMode
+    ? 'ELECTRON'
+    : selectedBrowser === 'brave' ? 'BRAVE' : selectedBrowser === 'chrome' ? 'CHROME' : 'BROWSER';
   const inspectUrl = selectedBrowser === 'brave' ? 'brave://inspect/#remote-debugging' : 'chrome://inspect/#remote-debugging';
   const [connectionMode, setConnectionMode] = useState('');
   const [windows, setWindows] = useState([]);
@@ -982,16 +988,18 @@ export function ChromeCdpSession({
           <h2>{status}</h2>
           <p>{detail || `Menghubungkan ke ${browserLabel} CDP di ${host}:${port}…`}</p>
           <div className="chrome-overlay-actions">
-            <select
-              aria-label="Pilih browser"
-              value={selectedBrowser}
-              onChange={(e) => setSelectedBrowser(e.target.value)}
-            >
-              <option value="chrome">Google Chrome</option>
-              <option value="brave">Brave Browser</option>
-              <option value="auto">Otomatis (Chrome / Brave)</option>
-            </select>
-            {localTarget && (
+            {!electronMode && (
+              <select
+                aria-label="Pilih browser"
+                value={selectedBrowser}
+                onChange={(e) => setSelectedBrowser(e.target.value)}
+              >
+                <option value="chrome">Google Chrome</option>
+                <option value="brave">Brave Browser</option>
+                <option value="auto">Otomatis (Chrome / Brave)</option>
+              </select>
+            )}
+            {!electronMode && localTarget && (
               <button type="button" className="primary" onClick={handleLaunchLocalChrome} disabled={launching}>
                 <Play size={15}/> {launching ? `Membuka ${browserLabel}…` : `Buka ${browserLabel} Profil Utama`}
               </button>
@@ -1000,7 +1008,13 @@ export function ChromeCdpSession({
               <RefreshCw size={15} className={refreshingTabs ? 'spin' : ''}/> Coba Hubungkan Ulang
             </button>
           </div>
-          {localTarget && (
+          {electronMode ? (
+            <div className="chrome-help-box">
+              <strong>Cara mengaktifkan Mode 2 Kursor (CDP) untuk {browserLabel}:</strong>
+              <span>1. Tutup {browserLabel} sepenuhnya, lalu jalankan ulang dengan flag <code>--remote-debugging-port={port}</code>.</span>
+              <span>2. Pastikan port <code>{port}</code> belum dipakai aplikasi lain (mis. Node/server lokal), lalu klik <em>Coba Hubungkan Ulang</em>.</span>
+            </div>
+          ) : localTarget && (
             <div className="chrome-help-box">
               <strong>Cara menghubungkan ke {browserLabel} profil utama Anda:</strong>
               <span>1. Di {browserLabel} utama yang sedang terbuka, buka <code>{inspectUrl}</code> lalu centang <em>Allow remote debugging for this browser</em>.</span>
