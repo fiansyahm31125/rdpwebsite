@@ -43,6 +43,9 @@ export function AppWindowSession({
     return 'compatible';
   });
   const [cdpPort, setCdpPort] = useState(() => String(profile.appCdpPort || '9333'));
+  const [restartBusy, setRestartBusy] = useState(false);
+  const [restartNote, setRestartNote] = useState('');
+  const [reconnectKey, setReconnectKey] = useState(0);
   const inputModeRef = useRef(inputMode);
   inputModeRef.current = inputMode;
   const visibleRef = useRef(visible);
@@ -266,6 +269,35 @@ export function AppWindowSession({
     }
   };
 
+  const handleRestartWithCdp = useCallback(async () => {
+    if (!selectedHwnd || !selectedWindow?.isElectron || restartBusy) return;
+    const portNum = Math.max(1, Math.min(65535, Number(cdpPort) || 9333));
+    setRestartBusy(true);
+    setRestartNote('');
+    setDetail('');
+    try {
+      const resp = await fetch(gatewayUrl('/api/app/restart-cdp'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ hwnd: selectedHwnd, port: portNum }),
+      });
+      if (!resp.ok) throw new Error((await resp.text()).trim() || `Gagal me-restart aplikasi (HTTP ${resp.status}).`);
+      const data = await resp.json();
+      setRestartNote(data.message || `Dijalankan ulang dengan --remote-debugging-port=${portNum}. Menghubungkan…`);
+      setTimeout(async () => {
+        await loadWindows();
+        setReconnectKey(k => k + 1);
+      }, 2200);
+      setTimeout(() => {
+        setReconnectKey(k => k + 1);
+      }, 4500);
+    } catch (err) {
+      setRestartNote(err?.message || 'Gagal me-restart aplikasi dengan CDP.');
+    } finally {
+      setRestartBusy(false);
+    }
+  }, [cdpPort, loadWindows, restartBusy, selectedHwnd, selectedWindow]);
+
   const cdpSessionObj = useMemo(() => ({
     ...session,
     profile: {
@@ -341,16 +373,30 @@ export function AppWindowSession({
             )}
           </select>
           {isCdpMode && (
-            <input
-              type="number"
-              min="1"
-              max="65535"
-              className="app-cdp-port-input"
-              aria-label="Port CDP aplikasi Electron"
-              title="Port remote debugging (--remote-debugging-port)"
-              value={cdpPort}
-              onChange={e => setCdpPort(e.target.value)}
-            />
+            <>
+              <input
+                type="number"
+                min="1"
+                max="65535"
+                className="app-cdp-port-input"
+                aria-label="Port CDP aplikasi Electron"
+                title="Port remote debugging (--remote-debugging-port)"
+                value={cdpPort}
+                onChange={e => setCdpPort(e.target.value)}
+              />
+              {selectedWindow?.isElectron && (
+                <button
+                  type="button"
+                  className="app-restart-cdp-btn"
+                  onClick={handleRestartWithCdp}
+                  disabled={restartBusy}
+                  title={`Tutup dan jalankan ulang ${selectedWindow.processName || 'aplikasi'} dengan --remote-debugging-port=${Number(cdpPort) || 9333}`}
+                >
+                  <RotateCcw size={13} className={restartBusy ? 'spin' : ''} />
+                  <span>{restartBusy ? 'Restarting…' : 'Restart CDP'}</span>
+                </button>
+              )}
+            </>
           )}
           <ZoomControl
             zoom={zoom}
@@ -373,11 +419,11 @@ export function AppWindowSession({
 
       {isCdpMode ? (
         <div className="app-cdp-embed">
-          <div className="app-cdp-hint">
-            <span>
-              <strong>⚡ Mode CDP (2 Kursor):</strong> Jalankan aplikasi Electron{selectedWindow?.processName ? ` (${selectedWindow.processName})` : ''} dengan flag <code>--remote-debugging-port={Number(cdpPort) || 9333}</code> agar mouse PC utama tidak ikut terganggu.
-            </span>
-          </div>
+          {restartNote && (
+            <div className="app-cdp-hint">
+              <span>{restartNote}</span>
+            </div>
+          )}
           <ChromeCdpSession
             session={cdpSessionObj}
             visible={visible}
@@ -388,6 +434,9 @@ export function AppWindowSession({
             liteMode={liteMode}
             electronMode={true}
             electronAppName={selectedWindow?.processName || selectedWindow?.title || 'Electron App'}
+            onRestartCdp={selectedWindow?.isElectron ? handleRestartWithCdp : null}
+            restartBusy={restartBusy}
+            reconnectKey={reconnectKey}
           />
         </div>
       ) : (

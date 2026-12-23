@@ -37,6 +37,27 @@ pub struct AppRestoreRequest {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct AppRestartCdpRequest {
+    pub hwnd: String,
+    #[serde(default = "default_electron_cdp_port")]
+    pub port: u16,
+}
+
+fn default_electron_cdp_port() -> u16 {
+    9333
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppRestartCdpResponse {
+    pub ok: bool,
+    pub process_name: String,
+    pub port: u16,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AppWsQuery {
     pub hwnd: String,
     #[serde(default)]
@@ -273,6 +294,22 @@ pub fn restore_window(hwnd_raw: &str) -> Result<()> {
     {
         let _ = hwnd;
         bail!("Fitur App / Window lokal hanya mendukung host Windows.");
+    }
+}
+
+pub fn restart_electron_with_cdp(hwnd_raw: &str, port: u16) -> Result<AppRestartCdpResponse> {
+    let hwnd = parse_hwnd(hwnd_raw)?;
+    if port == 0 {
+        bail!("Port CDP harus antara 1 sampai 65535.");
+    }
+    #[cfg(target_os = "windows")]
+    {
+        imp::restart_electron_with_cdp(hwnd, port)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = hwnd;
+        bail!("Fitur Restart dengan CDP hanya mendukung host Windows.");
     }
 }
 
@@ -749,6 +786,44 @@ mod imp {
             SetForegroundWindow(hwnd);
         }
         Ok(())
+    }
+
+    pub fn restart_electron_with_cdp(hwnd_val: usize, port: u16) -> Result<super::AppRestartCdpResponse> {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let hwnd = validate_target_hwnd(hwnd_val)?;
+        let mut pid = 0u32;
+        unsafe {
+            GetWindowThreadProcessId(hwnd, &mut pid);
+        }
+        let (process_name, exe_path) = process_image_info(pid);
+        if exe_path.is_empty() || process_name.is_empty() {
+            bail!("Tidak dapat menemukan path executable aplikasi target.");
+        }
+        if !super::is_electron_process(&process_name, &exe_path) {
+            bail!("Aplikasi '{process_name}' bukan aplikasi Electron/CDP yang didukung.");
+        }
+
+        // Terminate the existing process tree so Electron releases its single-instance lock.
+        let _ = std::process::Command::new("taskkill")
+            .args(["/IM", &process_name, "/T", "/F"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+
+        std::thread::sleep(std::time::Duration::from_millis(900));
+
+        std::process::Command::new(&exe_path)
+            .arg(format!("--remote-debugging-port={port}"))
+            .spawn()
+            .map_err(|err| anyhow::anyhow!("Gagal menjalankan ulang '{process_name}': {err}"))?;
+
+        Ok(super::AppRestartCdpResponse {
+            ok: true,
+            process_name: process_name.clone(),
+            port,
+            message: format!("{process_name} dijalankan ulang dengan --remote-debugging-port={port}."),
+        })
     }
 
     pub fn capture_window(hwnd_val: usize, quality: u8) -> Result<CaptureOutcome> {

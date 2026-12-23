@@ -1453,6 +1453,7 @@ pub fn gateway_router_with_store(
         .route("/api/db/apply", post(db_apply_handler).options(api_preflight))
         .route("/api/app/windows", get(app_windows_handler).options(api_preflight))
         .route("/api/app/restore", post(app_restore_handler).options(api_preflight))
+        .route("/api/app/restart-cdp", post(app_restart_cdp_handler).options(api_preflight))
         .route("/api/app/ws", get(app_ws_upgrade))
         .layer(SetResponseHeaderLayer::overriding(
             header::X_CONTENT_TYPE_OPTIONS,
@@ -4585,6 +4586,29 @@ async fn app_restore_handler(
     };
     match app_window::restore_window(&req.hwnd) {
         Ok(()) => with_cors(Json(serde_json::json!({ "ok": true })).into_response(), &origin),
+        Err(err) => with_cors(
+            (StatusCode::BAD_REQUEST, err.to_string()).into_response(),
+            &origin,
+        ),
+    }
+}
+
+async fn app_restart_cdp_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<app_window::AppRestartCdpRequest>,
+) -> Response {
+    let Some(origin) = validated_origin(&state, &headers).map(str::to_string) else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    let hwnd = req.hwnd;
+    let port = req.port;
+    let result = tokio::task::spawn_blocking(move || app_window::restart_electron_with_cdp(&hwnd, port))
+        .await
+        .map_err(|err| anyhow::anyhow!(err.to_string()))
+        .and_then(|inner| inner);
+    match result {
+        Ok(res) => with_cors(Json(res).into_response(), &origin),
         Err(err) => with_cors(
             (StatusCode::BAD_REQUEST, err.to_string()).into_response(),
             &origin,

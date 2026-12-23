@@ -1771,6 +1771,7 @@ html[data-style="manga"] .header {
 .app-window-select { max-width: 260px; font-size: 12px; padding: 4px 8px; min-block-size: 28px; }
 .app-mode-select { max-width: 205px; font-size: 12px; padding: 4px 8px; min-block-size: 28px; }
 .app-cdp-port-input { width: 72px; font-size: 12px; padding: 4px 6px; min-block-size: 28px; font-family: var(--font-mono); }
+.app-restart-cdp-btn { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; padding: 4px 9px; min-block-size: 28px; white-space: nowrap; }
 .app-cdp-embed { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 .app-cdp-embed > .session { flex: 1; min-height: 0; }
 .app-cdp-hint {

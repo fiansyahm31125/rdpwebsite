@@ -119,6 +119,9 @@ export function ChromeCdpSession({
   liteMode = false,
   electronMode = false,
   electronAppName = '',
+  onRestartCdp = null,
+  restartBusy = false,
+  reconnectKey = 0,
 }) {
   const host = String(session.profile.host || '127.0.0.1').trim() || '127.0.0.1';
   const port = Number(session.profile.port || 9222) || 9222;
@@ -299,7 +302,7 @@ export function ChromeCdpSession({
 
   useEffect(() => {
     loadTargets();
-  }, [loadTargets]);
+  }, [loadTargets, reconnectKey]);
 
   useEffect(() => {
     if (!visible || !activeTargetId) return undefined;
@@ -895,7 +898,7 @@ export function ChromeCdpSession({
       </div>
     </div>
 
-    {targets.length > 0 && (
+    {targets.length > 0 && (!electronMode || targets.length > 1) && (
       <div className="chrome-toolbar">
         <div className="chrome-tabstrip" role="tablist" aria-label="Tab Chrome terbuka">
           {visibleTargets.map(item => {
@@ -988,6 +991,11 @@ export function ChromeCdpSession({
           <h2>{status}</h2>
           <p>{detail || `Menghubungkan ke ${browserLabel} CDP di ${host}:${port}…`}</p>
           <div className="chrome-overlay-actions">
+            {electronMode && onRestartCdp && (
+              <button type="button" className="primary" onClick={onRestartCdp} disabled={restartBusy}>
+                <Play size={15}/> {restartBusy ? `Me-restart ${browserLabel}…` : 'Restart dengan CDP'}
+              </button>
+            )}
             {!electronMode && (
               <select
                 aria-label="Pilih browser"
