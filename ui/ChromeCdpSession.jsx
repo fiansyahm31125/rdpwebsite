@@ -14,6 +14,7 @@ import {
   X,
 } from 'lucide-react';
 import { ZoomControl } from './ZoomControl';
+import { AFTER_INPUT_DELAYS_MS, fitWithin, needsSnapshot } from './cdpFrames';
 import { browserKindOf } from './protocols';
 import { DEFAULT_ZOOM, normalizeZoom } from './zoom';
 
@@ -147,9 +148,11 @@ export function ChromeCdpSession({
   const latestFrameDataRef = useRef(null);
   const lastScreencastAtRef = useRef(0);
   const captureInFlightRef = useRef(false);
-  const snapshotTimerRef = useRef(null);
-  const electronModeRef = useRef(electronMode);
-  electronModeRef.current = electronMode;
+  const snapshotTimersRef = useRef([]);
+  const trailingSnapshotRef = useRef(null);
+  const lastInputAtRef = useRef(0);
+  const liteModeRef = useRef(liteMode);
+  liteModeRef.current = liteMode;
   // Frames are only worth decoding while someone can see them. When the session tab is not
   // selected or the app window is hidden/minimized we stop the screencast instead of decoding
   // every JPEG in the background, which used to cost a full CPU core and hundreds of MB.
@@ -370,58 +373,91 @@ export function ChromeCdpSession({
     createImageBitmap(new Blob([bytes], { type: 'image/jpeg' })).then((bitmap) => {
       const canvas = canvasRef.current;
       if (canvas) {
-        if (canvas.width !== bitmap.width || canvas.height !== bitmap.height) {
-          canvas.width = bitmap.width;
-          canvas.height = bitmap.height;
-          setFrameSize({ width: bitmap.width, height: bitmap.height });
+        const lite = liteModeRef.current;
+        const size = fitWithin(bitmap.width, bitmap.height, lite ? 1024 : 1600, lite ? 768 : 1080);
+        if (canvas.width !== size.width || canvas.height !== size.height) {
+          canvas.width = size.width;
+          canvas.height = size.height;
+          setFrameSize(size);
         }
         const ctx = canvas.getContext('2d');
-        if (ctx) ctx.drawImage(bitmap, 0, 0);
+        if (ctx) ctx.drawImage(bitmap, 0, 0, size.width, size.height);
       }
       bitmap.close();
       finish();
     }, finish);
   }, []);
 
-  const requestSnapshot = useCallback((delayMs = 80) => {
-    if (!electronModeRef.current || !streamWantedRef.current) return;
+  const captureSnapshot = useCallback(async () => {
+    if (captureInFlightRef.current || !streamWantedRef.current) return;
     if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return;
-    clearTimeout(snapshotTimerRef.current);
-    const run = async () => {
-      if (captureInFlightRef.current || !streamWantedRef.current) return;
-      if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return;
-      captureInFlightRef.current = true;
-      try {
-        const res = await sendCdp('Page.captureScreenshot', {
-          format: 'jpeg',
-          quality: liteMode ? 55 : 70,
-          fromSurface: true,
-          captureBeyondViewport: false,
-        });
-        if (res?.data && streamWantedRef.current) {
-          latestFrameDataRef.current = res.data;
-          drawLatestFrame();
+    captureInFlightRef.current = true;
+    const startedAt = Date.now();
+    // A reply that never comes must not block every later screenshot.
+    const withTimeout = promise => Promise.race([
+      promise,
+      new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), 4000)),
+    ]);
+    try {
+      // Without screencast frames there is no size metadata, and clicks would be mapped wrong.
+      if (startedAt - lastScreencastAtRef.current > 1000) {
+        const size = await withTimeout(sendCdp('Runtime.evaluate', {
+          expression: '[innerWidth, innerHeight]',
+          returnByValue: true,
+        }));
+        const [width, height] = size?.result?.value || [];
+        if (width && height) {
+          frameMetaRef.current = { ...frameMetaRef.current, deviceWidth: width, deviceHeight: height };
         }
-      } catch {} finally {
-        captureInFlightRef.current = false;
       }
-    };
-    if (delayMs <= 0) {
-      run();
-    } else {
-      snapshotTimerRef.current = setTimeout(run, delayMs);
+      const res = await withTimeout(sendCdp('Page.captureScreenshot', {
+        format: 'jpeg',
+        quality: liteMode ? 55 : 70,
+        fromSurface: true,
+        captureBeyondViewport: false,
+      }));
+      // A screencast frame that arrived meanwhile is newer than this screenshot.
+      if (res?.data && streamWantedRef.current && needsSnapshot(lastScreencastAtRef.current, startedAt)) {
+        latestFrameDataRef.current = res.data;
+        drawLatestFrame();
+      }
+    } catch {} finally {
+      captureInFlightRef.current = false;
     }
   }, [drawLatestFrame, liteMode, sendCdp]);
 
+  const clearSnapshotTimers = useCallback(() => {
+    snapshotTimersRef.current.forEach(clearTimeout);
+    snapshotTimersRef.current = [];
+    clearTimeout(trailingSnapshotRef.current);
+  }, []);
+
+  // Call after sending input. Early screenshots are not rescheduled by further input, so fast
+  // typing or scrolling still updates; only the last one waits for the input to settle.
+  const requestSnapshot = useCallback(() => {
+    if (!streamWantedRef.current) return;
+    lastInputAtRef.current = Date.now();
+    const later = ms => setTimeout(() => {
+      if (needsSnapshot(lastScreencastAtRef.current, lastInputAtRef.current)) captureSnapshot();
+    }, ms);
+    const early = AFTER_INPUT_DELAYS_MS.slice(0, -1);
+    if (snapshotTimersRef.current.length === 0) {
+      snapshotTimersRef.current = early.map(later);
+      snapshotTimersRef.current.push(setTimeout(() => { snapshotTimersRef.current = []; }, early.at(-1) + 1));
+    }
+    clearTimeout(trailingSnapshotRef.current);
+    trailingSnapshotRef.current = later(AFTER_INPUT_DELAYS_MS.at(-1));
+  }, [captureSnapshot]);
+
+  // Changes the user did not cause (new chat messages, timers) in a tab Chrome is not painting.
   useEffect(() => {
-    if (!electronMode || !live || !streamWanted) return undefined;
+    if (!live || !streamWanted) return undefined;
+    const every = electronMode ? 700 : 1500;
     const timer = setInterval(() => {
-      if (Date.now() - lastScreencastAtRef.current > 700) {
-        requestSnapshot(0);
-      }
-    }, 700);
+      if (Date.now() - lastScreencastAtRef.current > every) captureSnapshot();
+    }, every);
     return () => clearInterval(timer);
-  }, [electronMode, live, streamWanted, requestSnapshot]);
+  }, [electronMode, live, streamWanted, captureSnapshot]);
 
   useEffect(() => {
     if (!activeTargetId) return undefined;
@@ -438,6 +474,8 @@ export function ChromeCdpSession({
     wsUrl.searchParams.set('targetId', activeTargetId);
     wsUrl.searchParams.set('browser', selectedBrowser);
 
+    // A new tab starts without frames or size metadata of its own.
+    lastScreencastAtRef.current = 0;
     const ws = new WebSocket(wsUrl.href);
     wsRef.current = ws;
 
@@ -570,7 +608,7 @@ export function ChromeCdpSession({
 
   useEffect(() => () => {
     clearTimeout(bannerTimerRef.current);
-    clearTimeout(snapshotTimerRef.current);
+    clearSnapshotTimers();
     cancelAnimationFrame(moveRafRef.current);
   }, []);
 
@@ -621,7 +659,7 @@ export function ChromeCdpSession({
       clickCount: Math.max(1, Number(event.detail) || 1),
       modifiers: cdpModifiers(event),
     });
-    requestSnapshot(80);
+    requestSnapshot();
   };
 
   const handleCanvasPointerMove = (event) => {
@@ -665,7 +703,7 @@ export function ChromeCdpSession({
       deltaY: event.deltaY,
       modifiers: cdpModifiers(event),
     });
-    requestSnapshot(80);
+    requestSnapshot();
   };
 
   const pasteClipboardText = useCallback(async () => {
@@ -788,7 +826,7 @@ export function ChromeCdpSession({
       nativeVirtualKeyCode: keyCode,
       modifiers: cdpModifiers(event),
     });
-    requestSnapshot(80);
+    requestSnapshot();
   };
 
   const handleNavigate = async (event) => {
