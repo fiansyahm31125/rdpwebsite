@@ -18,3 +18,8 @@ export function fitWithin(width, height, maxWidth, maxHeight) {
   const scale = Math.min(1, maxWidth / width, maxHeight / height);
   return { width: Math.round(width * scale), height: Math.round(height * scale) };
 }
+
+// First retry right away, since most drops are brief, then slow down.
+export function reconnectDelayMs(attempts) {
+  return [300, 1000, 2000, 3000][attempts] ?? 5000;
+}

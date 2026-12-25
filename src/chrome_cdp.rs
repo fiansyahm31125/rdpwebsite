@@ -5,7 +5,7 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, bail, ensure};
@@ -17,18 +17,21 @@ use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use tokio::{
     sync::{Mutex, mpsc, oneshot},
-    time::{sleep, timeout},
+    time::timeout,
 };
 use tokio_tungstenite::{
     connect_async_with_config,
     tungstenite::{
+        Error as TungError,
         client::IntoClientRequest,
         protocol::{Message as TungMessage, WebSocketConfig},
     },
 };
 
 const CDP_HTTP_TIMEOUT: Duration = Duration::from_secs(4);
-const CDP_WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// Long enough for the user to notice and answer Chrome's "Allow remote debugging?" prompt.
+/// Giving up early would only make the next attempt show a second prompt.
+const CDP_WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(120);
 const CDP_RPC_TIMEOUT: Duration = Duration::from_secs(15);
 const CDP_MAX_MESSAGE_BYTES: usize = 32 * 1024 * 1024;
 
@@ -158,11 +161,40 @@ pub struct DevToolsActivePortInfo {
 /// reuses a single approved WebSocket across tab polls and attached screencasts.
 #[derive(Default)]
 pub struct ChromeBrowserPool {
-    connections: Mutex<HashMap<String, Arc<BrowserWsConn>>>,
+    slots: Mutex<HashMap<u16, Arc<Mutex<PoolSlot>>>>,
+}
+
+/// Held locked while connecting, so callers that arrive meanwhile share that attempt.
+#[derive(Default)]
+struct PoolSlot {
+    conn: Option<Arc<BrowserWsConn>>,
+    last_failure: Option<(Instant, String, ConnectFailure)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConnectFailure {
+    /// Chrome's permission prompt was declined or left unanswered. Retrying shows it again.
+    NotAllowed(String),
+    Unreachable(String),
+}
+
+impl std::fmt::Display for ConnectFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (Self::NotAllowed(message) | Self::Unreachable(message)) = self;
+        f.write_str(message)
+    }
+}
+
+impl std::error::Error for ConnectFailure {}
+
+pub fn needs_user_approval(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<ConnectFailure>(),
+        Some(ConnectFailure::NotAllowed(_))
+    )
 }
 
 struct BrowserWsConn {
-    ws_url: String,
     next_id: AtomicU64,
     outbound_tx: mpsc::UnboundedSender<String>,
     pending_rpc: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<serde_json::Value>>>>>,
@@ -171,11 +203,18 @@ struct BrowserWsConn {
 }
 
 impl BrowserWsConn {
-    async fn connect(ws_url: String, port: u16) -> Result<Arc<Self>> {
-        let mut request = ws_url
-            .as_str()
-            .into_client_request()
-            .context("URL Browser WebSocket Chrome CDP tidak valid.")?;
+    async fn connect(ws_url: String, port: u16) -> Result<Arc<Self>, ConnectFailure> {
+        let unreachable = || {
+            ConnectFailure::Unreachable(format!(
+                "Gagal terhubung ke Browser WebSocket Chrome di 127.0.0.1:{port}."
+            ))
+        };
+        if !is_local_port_open(port).await {
+            return Err(unreachable());
+        }
+        let mut request = ws_url.as_str().into_client_request().map_err(|_| {
+            ConnectFailure::Unreachable("URL Browser WebSocket Chrome CDP tidak valid.".into())
+        })?;
         if let Ok(hv) = HeaderValue::from_str(&cdp_host_header(port)) {
             request.headers_mut().insert("Host", hv);
         }
@@ -190,12 +229,15 @@ impl BrowserWsConn {
         )
         .await
         .map_err(|_| {
-            anyhow::anyhow!(
-                "Timeout menunggu koneksi ke Chrome utama. Jika muncul popup izin debugging di Chrome, klik 'Allow'."
+            ConnectFailure::NotAllowed(
+                "Izin debugging di Chrome belum dijawab. Klik 'Hubungkan sekarang', lalu 'Allow' di Chrome.".into(),
             )
         })?
-        .with_context(|| {
-            format!("Gagal terhubung ke Browser WebSocket Chrome di 127.0.0.1:{port}.")
+        .map_err(|error| match error {
+            TungError::Http(response) if response.status() == 403 => ConnectFailure::NotAllowed(
+                "Chrome menolak izin debugging. Klik 'Hubungkan sekarang', lalu 'Allow' di Chrome.".into(),
+            ),
+            _ => unreachable(),
         })?;
 
         let (mut ws_tx, mut ws_rx) = stream.split();
@@ -248,6 +290,17 @@ impl BrowserWsConn {
                     }
                 }
 
+                // The tab was closed or replaced: dropping its route ends the relay, so the UI
+                // reconnects instead of showing a frozen page.
+                if val.get("method").and_then(|v| v.as_str()) == Some("Target.detachedFromTarget") {
+                    if let Some(session_id) =
+                        val.pointer("/params/sessionId").and_then(|v| v.as_str())
+                    {
+                        routes_reader.lock().await.remove(session_id);
+                    }
+                    continue;
+                }
+
                 // Otherwise resolve browser-level RPC waiter by `id`
                 if let Some(id) = val.get("id").and_then(|v| v.as_u64()) {
                     if let Some(waiter) = pending_reader.lock().await.remove(&id) {
@@ -277,7 +330,6 @@ impl BrowserWsConn {
         });
 
         Ok(Arc::new(Self {
-            ws_url,
             next_id: AtomicU64::new(100_000),
             outbound_tx,
             pending_rpc,
@@ -337,30 +389,55 @@ impl BrowserWsConn {
 }
 
 impl ChromeBrowserPool {
-    async fn get_or_connect(&self, port: u16, ws_path: &str) -> Result<Arc<BrowserWsConn>> {
-        let ws_url = format!("{}{}", build_ws_base("127.0.0.1", port), ws_path);
-        let key = format!("127.0.0.1:{port}");
-        {
-            let guard = self.connections.lock().await;
-            if let Some(existing) = guard.get(&key) {
-                if !existing.is_closed() && existing.ws_url == ws_url {
-                    return Ok(Arc::clone(existing));
-                }
-            }
-        }
-        let fresh = BrowserWsConn::connect(ws_url, port).await?;
-        self.connections
-            .lock()
-            .await
-            .insert(key, Arc::clone(&fresh));
-        Ok(fresh)
+    async fn slot(&self, port: u16) -> Arc<Mutex<PoolSlot>> {
+        Arc::clone(self.slots.lock().await.entry(port).or_default())
     }
 
-    async fn evict(&self, port: u16) {
-        self.connections
-            .lock()
-            .await
-            .remove(&format!("127.0.0.1:{port}"));
+    /// One connection attempt at a time per port: each one can make Chrome ask the user for
+    /// permission. The attempt runs in its own task so a caller that goes away does not cancel
+    /// a prompt the user is about to accept.
+    async fn get_or_connect(&self, port: u16, ws_path: &str) -> Result<Arc<BrowserWsConn>> {
+        let ws_url = format!("{}{}", build_ws_base("127.0.0.1", port), ws_path);
+        let slot = self.slot(port).await;
+        let asked_at = Instant::now();
+        let mut guard = slot.lock_owned().await;
+        // The path is not compared: right after a restart DevToolsActivePort can still hold the
+        // previous one, and an open connection to this port is always the current browser.
+        if let Some(existing) = &guard.conn
+            && !existing.is_closed()
+        {
+            return Ok(Arc::clone(existing));
+        }
+        if let Some((failed_at, failed_url, failure)) = &guard.last_failure
+            && *failed_at >= asked_at
+            && *failed_url == ws_url
+        {
+            return Err(failure.clone().into());
+        }
+        let attempt = tokio::spawn(async move {
+            let result = BrowserWsConn::connect(ws_url.clone(), port).await;
+            match &result {
+                Ok(conn) => {
+                    guard.conn = Some(Arc::clone(conn));
+                    guard.last_failure = None;
+                }
+                Err(failure) => {
+                    guard.conn = None;
+                    guard.last_failure = Some((Instant::now(), ws_url, failure.clone()));
+                }
+            }
+            result
+        });
+        Ok(attempt.await.context("Koneksi Chrome CDP dibatalkan.")??)
+    }
+
+    /// The open connection for this browser, without ever starting a new one. Waits for an
+    /// attempt that is already under way.
+    async fn open_connection(&self, port: u16) -> Option<Arc<BrowserWsConn>> {
+        let slot = self.slot(port).await;
+        let guard = slot.lock().await;
+        let conn = guard.conn.as_ref()?;
+        (!conn.is_closed()).then(|| Arc::clone(conn))
     }
 }
 
@@ -525,6 +602,16 @@ fn cdp_host_header(port: u16) -> String {
     format!("127.0.0.1:{port}")
 }
 
+/// Windows retries a refused loopback connection for about 2 seconds before reporting it.
+async fn is_local_port_open(port: u16) -> bool {
+    timeout(
+        Duration::from_millis(500),
+        tokio::net::TcpStream::connect(("127.0.0.1", port)),
+    )
+    .await
+    .is_ok_and(|result| result.is_ok())
+}
+
 fn build_cdp_http_client() -> Result<reqwest::Client> {
     reqwest::Client::builder()
         .timeout(CDP_HTTP_TIMEOUT)
@@ -608,6 +695,9 @@ async fn fetch_targets_via_http(
     host: &str,
     port: u16,
 ) -> Result<ChromeTargetsResponse> {
+    if host == "127.0.0.1" && !is_local_port_open(port).await {
+        bail!("Browser belum menerima koneksi di {host}:{port}.");
+    }
     let client = build_cdp_http_client()?;
     let base = build_http_base(host, port);
     let host_header = cdp_host_header(port);
@@ -708,26 +798,14 @@ async fn fetch_targets_via_browser_ws(
     active: &DevToolsActivePortInfo,
 ) -> Result<ChromeTargetsResponse> {
     let conn = pool.get_or_connect(active.port, &active.ws_path).await?;
-    let version_res = match conn
+    // Keep the connection when Chrome is merely slow to answer: replacing it would show the
+    // permission prompt again. A dead one is already marked closed.
+    let version_res = conn
         .call("Browser.getVersion", serde_json::json!({}))
-        .await
-    {
-        Ok(v) => v,
-        Err(err) => {
-            pool.evict(active.port).await;
-            return Err(err);
-        }
-    };
-    let targets_res = match conn
+        .await?;
+    let targets_res = conn
         .call("Target.getTargets", serde_json::json!({}))
-        .await
-    {
-        Ok(v) => v,
-        Err(err) => {
-            pool.evict(active.port).await;
-            return Err(err);
-        }
-    };
+        .await?;
 
     let browser = version_res
         .get("product")
@@ -1056,6 +1134,58 @@ fn find_browser_executable(browser_kind: &str) -> Option<PathBuf> {
     }
 }
 
+fn browser_label_of(executable: &std::path::Path) -> &'static str {
+    let path = executable.to_string_lossy().to_ascii_lowercase();
+    if is_google_chrome(executable) {
+        "Chrome"
+    } else if path.contains("brave") {
+        "Brave"
+    } else if path.contains("edge") {
+        "Edge"
+    } else {
+        "Chromium"
+    }
+}
+
+/// Whether a browser currently runs on this profile directory.
+fn is_profile_in_use(user_data_dir: &std::path::Path) -> bool {
+    // Windows: the browser deletes this file when it exits, even after a crash.
+    #[cfg(windows)]
+    {
+        user_data_dir.join("lockfile").exists()
+    }
+    // Elsewhere: a link to "<host>-<pid>" that a crash can leave behind.
+    #[cfg(not(windows))]
+    {
+        std::fs::read_link(user_data_dir.join("SingletonLock"))
+            .ok()
+            .and_then(|link| {
+                let link = link.to_string_lossy().into_owned();
+                link.rsplit('-').next()?.parse::<u32>().ok()
+            })
+            .is_some_and(|pid| {
+                std::process::Command::new("kill")
+                    .args(["-0", &pid.to_string()])
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                    .is_ok_and(|status| status.success())
+            })
+    }
+}
+
+/// The "Allow remote debugging for this browser instance" checkbox.
+fn is_remote_debugging_enabled(user_data_dir: &std::path::Path) -> bool {
+    std::fs::read(user_data_dir.join("Local State"))
+        .ok()
+        .and_then(|raw| serde_json::from_slice::<serde_json::Value>(&raw).ok())
+        .and_then(|state| {
+            state
+                .pointer("/devtools/remote_debugging/user-enabled")?
+                .as_bool()
+        })
+        .unwrap_or(false)
+}
+
 fn is_google_chrome(executable: &std::path::Path) -> bool {
     let path = executable.to_string_lossy().to_ascii_lowercase().replace('\\', "/");
     ["google/chrome", "google chrome", "google-chrome"]
@@ -1101,26 +1231,49 @@ pub async fn launch_local_chrome(
             anyhow::anyhow!(msg)
         })?;
 
-        let inspect_url = if kind == "brave" {
+        let browser = browser_label_of(&executable);
+        let user_data_dir = default_browser_user_data_dirs()
+            .into_iter()
+            .find(|(name, _)| *name == browser)
+            .map(|(_, dir)| dir);
+        let running = user_data_dir.as_deref().is_some_and(is_profile_in_use);
+        let debugging_enabled = user_data_dir.as_deref().is_some_and(is_remote_debugging_enabled);
+        if running && debugging_enabled {
+            // It is about to accept connections, or it was started with a port switch that
+            // blocks the server. Opening another window would help neither.
+            return Ok(ChromeLaunchResponse {
+                launched: false,
+                already_running: true,
+                needs_remote_debug_toggle: false,
+                executable: executable.to_string_lossy().into_owned(),
+                port,
+                message: format!(
+                    "{browser} terbuka tetapi belum menerima koneksi. Jika tetap begini, tutup {browser} sepenuhnya; ShellCrab akan membukanya lagi."
+                ),
+            });
+        }
+
+        let takes_port_switch = !is_google_chrome(&executable);
+        let needs_toggle = !debugging_enabled && (running || !takes_port_switch);
+        let inspect_url = if browser == "Brave" {
             "brave://inspect/#remote-debugging"
         } else {
             "chrome://inspect/#remote-debugging"
-        };
-        let start_url = if raw_url.trim().is_empty() {
-            inspect_url.to_string()
-        } else {
-            normalize_cdp_url(raw_url)
         };
 
         // Launch using the user's MAIN browser profile (no separate --user-data-dir).
         // Brave and Chromium take --remote-debugging-port there. Google Chrome 136+ does not, and
         // the switch also stops the server enabled at inspect/#remote-debugging, so leave it out.
         let mut cmd = std::process::Command::new(&executable);
-        if !is_google_chrome(&executable) {
+        if takes_port_switch {
             cmd.arg(format!("--remote-debugging-port={port}"));
         }
+        if !raw_url.trim().is_empty() {
+            cmd.arg(normalize_cdp_url(raw_url));
+        } else if needs_toggle {
+            cmd.arg(inspect_url);
+        }
         cmd.args(PAINT_WHEN_COVERED_ARGS)
-            .arg(&start_url)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
@@ -1136,29 +1289,20 @@ pub async fn launch_local_chrome(
         cmd.spawn()
             .with_context(|| format!("Gagal menjalankan {}", executable.display()))?;
 
-        for _ in 0..12 {
-            sleep(Duration::from_millis(250)).await;
-            if fetch_targets(pool, "127.0.0.1", port, kind).await.is_ok() {
-                return Ok(ChromeLaunchResponse {
-                    launched: true,
-                    already_running: false,
-                    needs_remote_debug_toggle: false,
-                    executable: executable.to_string_lossy().into_owned(),
-                    port,
-                    message: format!("{label} profil utama terhubung di port {port}."),
-                });
-            }
-        }
-
+        // The caller keeps retrying the connection, so there is no need to wait here.
         Ok(ChromeLaunchResponse {
             launched: true,
-            already_running: false,
-            needs_remote_debug_toggle: true,
+            already_running: running,
+            needs_remote_debug_toggle: needs_toggle,
             executable: executable.to_string_lossy().into_owned(),
             port,
-            message: format!(
-                "Tab {inspect_url} sudah dibuka di {label} utama Anda. Centang 'Allow remote debugging for this browser', lalu klik 'Coba Hubungkan Ulang'."
-            ),
+            message: if needs_toggle {
+                format!(
+                    "Sekali saja: di {browser}, buka {inspect_url} lalu centang 'Allow remote debugging for this browser instance'."
+                )
+            } else {
+                format!("Membuka {browser}…")
+            },
         })
     }
 }
@@ -1185,13 +1329,25 @@ pub async fn relay_cdp_websocket(
         }
     };
 
-    // First try direct page-level WebSocket (/devtools/page/<targetId>) for classic CDP.
+    // The main profile only has the browser-level connection; trying the page-level one first
+    // costs time and may ask the user for permission again.
+    let main_profile = if is_loopback_host(&host)
+        && let Some(active) = discover_devtools_active_port(port, &browser_kind)
+    {
+        pool.open_connection(active.port).await.is_some()
+    } else {
+        false
+    };
+
+    // Otherwise try direct page-level WebSocket (/devtools/page/<targetId>) for classic CDP.
     let page_ws_url = format!("{}/devtools/page/{target_id}", build_ws_base(&host, port));
     let mut ws_config = WebSocketConfig::default();
     ws_config.max_message_size = Some(CDP_MAX_MESSAGE_BYTES);
     ws_config.max_frame_size = Some(CDP_MAX_MESSAGE_BYTES);
 
-    let direct_upstream = if let Ok(mut request) = page_ws_url.into_client_request() {
+    let direct_upstream = if main_profile {
+        None
+    } else if let Ok(mut request) = page_ws_url.into_client_request() {
         if let Ok(hv) = HeaderValue::from_str(&cdp_host_header(port)) {
             request.headers_mut().insert("Host", hv);
         }
@@ -1486,5 +1642,89 @@ mod tests {
         assert_eq!(windows[1].window_id, 202);
         assert_eq!(windows[1].tab_count, 1);
         assert_eq!(windows[1].title, "WhatsApp");
+    }
+
+    async fn fake_browser(
+        reject: bool,
+    ) -> (u16, std::sync::Arc<std::sync::atomic::AtomicUsize>, tokio::task::JoinHandle<()>) {
+        use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let prompts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = prompts.clone();
+        let server = tokio::spawn(async move {
+            let mut open = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                let mut first = [0_u8; 1];
+                if stream.peek(&mut first).await.unwrap_or(0) == 0 {
+                    continue; // only probing whether the port is open
+                }
+                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                // The user takes a moment to answer the prompt.
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                #[allow(clippy::result_large_err)]
+                let answer = |_: &Request, response: Response| {
+                    if reject {
+                        let mut denied = ErrorResponse::new(None);
+                        *denied.status_mut() = axum::http::StatusCode::FORBIDDEN;
+                        Err(denied)
+                    } else {
+                        Ok(response)
+                    }
+                };
+                if let Ok(ws) = tokio_tungstenite::accept_hdr_async(stream, answer).await {
+                    open.push(ws);
+                }
+            }
+        });
+        (port, prompts, server)
+    }
+
+    #[tokio::test]
+    async fn simultaneous_callers_share_one_permission_prompt() {
+        let (port, prompts, _server) = fake_browser(false).await;
+        let pool = super::ChromeBrowserPool::default();
+        let path = "/devtools/browser/x";
+        let (a, b, c) = tokio::join!(
+            pool.get_or_connect(port, path),
+            pool.get_or_connect(port, path),
+            pool.get_or_connect(port, path),
+        );
+        assert!(a.is_ok() && b.is_ok() && c.is_ok());
+        assert_eq!(prompts.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn an_open_connection_survives_a_changed_browser_path() {
+        let (port, prompts, _server) = fake_browser(false).await;
+        let pool = super::ChromeBrowserPool::default();
+        assert!(pool.get_or_connect(port, "/devtools/browser/old").await.is_ok());
+        assert!(pool.get_or_connect(port, "/devtools/browser/new").await.is_ok());
+        assert_eq!(prompts.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_caller_that_leaves_does_not_cancel_the_prompt() {
+        let (port, prompts, _server) = fake_browser(false).await;
+        let pool = super::ChromeBrowserPool::default();
+        let path = "/devtools/browser/x";
+        let left = tokio::time::timeout(
+            std::time::Duration::from_millis(50),
+            pool.get_or_connect(port, path),
+        );
+        assert!(left.await.is_err());
+        assert!(pool.get_or_connect(port, path).await.is_ok());
+        assert_eq!(prompts.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_declined_prompt_is_reported_once_to_everyone_waiting() {
+        let (port, prompts, _server) = fake_browser(true).await;
+        let pool = super::ChromeBrowserPool::default();
+        let path = "/devtools/browser/x";
+        let (a, b) = tokio::join!(pool.get_or_connect(port, path), pool.get_or_connect(port, path));
+        assert!(super::needs_user_approval(&a.err().unwrap()));
+        assert!(super::needs_user_approval(&b.err().unwrap()));
+        assert_eq!(prompts.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }

@@ -4222,6 +4222,11 @@ async fn chrome_targets_handler(
     };
     match chrome_cdp::fetch_targets(&state.chrome_pool, &host, req.port, &req.browser).await {
         Ok(data) => with_cors(Json(data).into_response(), &origin),
+        // The UI stops retrying on this one, so Chrome does not keep prompting.
+        Err(error) if chrome_cdp::needs_user_approval(&error) => with_cors(
+            (StatusCode::FORBIDDEN, error.to_string()).into_response(),
+            &origin,
+        ),
         Err(error) => with_cors(
             (StatusCode::BAD_GATEWAY, error.to_string()).into_response(),
             &origin,

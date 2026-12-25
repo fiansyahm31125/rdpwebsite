@@ -14,7 +14,7 @@ import {
   X,
 } from 'lucide-react';
 import { ZoomControl } from './ZoomControl';
-import { AFTER_INPUT_DELAYS_MS, IDLE_AFTER_INPUT_MS, fitWithin, needsSnapshot } from './cdpFrames';
+import { AFTER_INPUT_DELAYS_MS, IDLE_AFTER_INPUT_MS, fitWithin, needsSnapshot, reconnectDelayMs } from './cdpFrames';
 import { browserKindOf } from './protocols';
 import { DEFAULT_ZOOM, normalizeZoom } from './zoom';
 
@@ -191,7 +191,19 @@ export function ChromeCdpSession({
   const [scaleMode, setScaleMode] = useState('fit');
   const [zoom, setZoom] = useState(() => normalizeZoom(session.profile.zoom));
   const [frameSize, setFrameSize] = useState(null);
-  const [launching, setLaunching] = useState(false);
+  // Guidance that outlives the individual failed attempts, e.g. "tick this box in Chrome".
+  const [launchHint, setLaunchHint] = useState('');
+  // Chrome declined the connection: retrying by itself would keep showing its permission prompt.
+  const [retryPaused, setRetryPaused] = useState(false);
+  const [wsEpoch, setWsEpoch] = useState(0);
+  const [retryNonce, setRetryNonce] = useState(0);
+  const connectingRef = useRef(false);
+  const attemptRef = useRef(0);
+  // Chrome is opened at most once, and never again after the user closed it themselves.
+  const mayLaunchRef = useRef(true);
+  // Which tab to come back to: a failed attempt clears the active one.
+  const lastTargetIdRef = useRef('');
+  if (activeTargetId) lastTargetIdRef.current = activeTargetId;
   const [refreshingTabs, setRefreshingTabs] = useState(false);
   const [banner, setBanner] = useState(null);
 
@@ -238,7 +250,7 @@ export function ChromeCdpSession({
     } catch {}
   }, []);
 
-  const loadTargets = useCallback(async ({ silent = false, preferredTargetId = '' } = {}) => {
+  const loadTargets = useCallback(async ({ silent = false, preferredTargetId = '', reconnect = false } = {}) => {
     if (!silent) setRefreshingTabs(true);
     try {
       const resp = await fetch(gatewayUrl('/api/chrome/targets'), {
@@ -253,6 +265,10 @@ export function ChromeCdpSession({
           setActiveTargetId('');
           setStatus('Belum terhubung');
           setDetail(msg);
+          if (resp.status === 403) {
+            mayLaunchRef.current = false;
+            setRetryPaused(true);
+          }
           update(session.id, 'Gagal terhubung');
         }
         return null;
@@ -276,6 +292,7 @@ export function ChromeCdpSession({
         if (expectedSlug && detectedOther && !uaSlug.includes(expectedSlug) && !targetBlob.includes(expectedSlug)) {
           setTargets([]);
           setActiveTargetId('');
+          setRetryPaused(true);
           setStatus('Port CDP dipakai aplikasi lain');
           setDetail(`Port ${host}:${port} saat ini terhubung ke aplikasi lain, bukan ${electronAppName}. Klik "Restart dengan CDP" untuk mengaktifkan CDP khusus ${electronAppName}.`);
           update(session.id, 'Gagal terhubung');
@@ -313,6 +330,8 @@ export function ChromeCdpSession({
         }
         return effectiveList[0]?.id || '';
       });
+      // Same tab as before the drop: its id does not change, so ask for a new socket explicitly.
+      if (reconnect && list.length > 0) setWsEpoch(epoch => epoch + 1);
       if (list.length === 0) {
         setStatus('Tidak ada tab');
         setDetail('Chrome terhubung tetapi belum ada tab halaman terbuka. Klik "+" untuk membuka tab baru.');
@@ -331,17 +350,78 @@ export function ChromeCdpSession({
     }
   }, [browserLabel, electronAppName, electronMode, host, port, selectedBrowser, session.id, update]);
 
-  useEffect(() => {
-    loadTargets();
-  }, [loadTargets, reconnectKey]);
+  const launchBrowser = useCallback(async () => {
+    try {
+      const resp = await fetch(gatewayUrl('/api/chrome/launch'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ port, browser: selectedBrowser }),
+      });
+      if (!resp.ok) throw new Error((await resp.text()).trim() || 'Gagal membuka browser.');
+      const result = await resp.json();
+      if (result.launched) mayLaunchRef.current = false;
+      setLaunchHint(result.message || '');
+    } catch (error) {
+      mayLaunchRef.current = false;
+      setLaunchHint(error?.message || 'Gagal membuka browser.');
+    }
+  }, [port, selectedBrowser]);
+
+  const connect = useCallback(async () => {
+    if (connectingRef.current) return;
+    connectingRef.current = true;
+    attemptRef.current += 1;
+    // Chrome holds the connection open while its permission prompt waits for an answer.
+    let prompted = false;
+    const promptTimer = electronMode ? 0 : setTimeout(() => {
+      prompted = true;
+      setLaunchHint('Jika Chrome menampilkan permintaan izin debugging, klik "Allow".');
+    }, 2500);
+    try {
+      const list = await loadTargets({ reconnect: true, preferredTargetId: lastTargetIdRef.current });
+      if (prompted) setLaunchHint('');
+      if (!list && localTarget && !electronMode && mayLaunchRef.current) await launchBrowser();
+    } finally {
+      clearTimeout(promptTimer);
+      connectingRef.current = false;
+      setRetryNonce(nonce => nonce + 1);
+    }
+  }, [electronMode, launchBrowser, loadTargets, localTarget]);
+
+  const connectNow = useCallback(() => {
+    attemptRef.current = 0;
+    mayLaunchRef.current = true;
+    setRetryPaused(false);
+    setLaunchHint('');
+    connect();
+  }, [connect]);
 
   useEffect(() => {
-    if (!visible || !activeTargetId) return undefined;
-    const timer = setInterval(() => {
-      loadTargets({ silent: true });
-    }, 5000);
-    return () => clearInterval(timer);
-  }, [visible, activeTargetId, loadTargets]);
+    connectNow();
+  }, [connectNow, reconnectKey]);
+
+  // Reconnect by itself until the tab is live again.
+  useEffect(() => {
+    if (!visible || live || retryPaused) return undefined;
+    if (status === 'Menghubungkan' && activeTargetId) return undefined;
+    const timer = setTimeout(connect, reconnectDelayMs(attemptRef.current));
+    return () => clearTimeout(timer);
+  }, [activeTargetId, connect, live, retryNonce, retryPaused, status, visible]);
+
+  useEffect(() => {
+    if (!live || !visible || !activeTargetId) return undefined;
+    // Wait for each answer: a busy Chrome would otherwise collect more and more requests.
+    let timer = 0;
+    let stopped = false;
+    const poll = () => {
+      timer = setTimeout(async () => {
+        await loadTargets({ silent: true });
+        if (!stopped) poll();
+      }, 5000);
+    };
+    poll();
+    return () => { stopped = true; clearTimeout(timer); };
+  }, [live, visible, activeTargetId, loadTargets]);
 
   useEffect(() => {
     if (!addressFocused && activeTarget?.url) {
@@ -506,11 +586,23 @@ export function ChromeCdpSession({
       });
     };
 
-    ws.onopen = () => {
-      if (cancelled) return;
+    // The gateway accepts the socket before it reaches the tab, so an open socket alone does not
+    // mean connected. A hidden tab can be slow to answer, hence the time limit.
+    let marked = false;
+    let liveTimer = 0;
+    const markLive = () => {
+      if (cancelled || marked) return;
+      marked = true;
+      clearTimeout(liveTimer);
       setStatus('Terhubung');
       setDetail('');
+      setLaunchHint('');
       update(session.id, 'Terhubung');
+    };
+
+    ws.onopen = () => {
+      if (cancelled) return;
+      liveTimer = setTimeout(markLive, 2500);
       sendCdpFireAndForget('Page.enable');
       if (streamWantedRef.current) startStream();
     };
@@ -518,6 +610,9 @@ export function ChromeCdpSession({
 
     ws.onmessage = (event) => {
       if (cancelled || typeof event.data !== 'string') return;
+      attemptRef.current = 0;
+      mayLaunchRef.current = false;
+      markLive();
       let msg;
       try {
         msg = JSON.parse(event.data);
@@ -572,19 +667,23 @@ export function ChromeCdpSession({
     };
 
     ws.onclose = (event) => {
+      clearTimeout(liveTimer);
       if (cancelled) return;
+      marked = true;
+      streamingRef.current = false;
       for (const waiter of pendingCmdsRef.current.values()) {
         waiter.reject(new Error('Koneksi Chrome CDP terputus.'));
       }
       pendingCmdsRef.current.clear();
       wsRef.current = null;
       setStatus('Terputus');
-      setDetail(event.reason || 'Koneksi ke tab Chrome berakhir. Pilih tab lain atau muat ulang.');
+      setDetail(event.reason || 'Koneksi ke tab berakhir.');
       update(session.id, 'Terputus');
     };
 
     return () => {
       cancelled = true;
+      clearTimeout(liveTimer);
       streamingRef.current = false;
       startStreamRef.current = null;
       cancelAnimationFrame(moveRafRef.current);
@@ -601,7 +700,7 @@ export function ChromeCdpSession({
       }
       pendingCmdsRef.current.clear();
     };
-  }, [activeTargetId, host, port, liteMode, session.id, update, drawLatestFrame, sendCdpFireAndForget]);
+  }, [activeTargetId, wsEpoch, host, port, liteMode, session.id, update, drawLatestFrame, sendCdpFireAndForget]);
 
   useEffect(() => {
     const onVisibility = () => setPageVisible(document.visibilityState !== 'hidden');
@@ -944,40 +1043,6 @@ export function ChromeCdpSession({
     return `${browserLabel} #${idx + 1} (${win.tabCount} tab)${shortTitle ? ` · ${shortTitle}` : ''}`;
   };
 
-  const handleLaunchLocalChrome = async () => {
-    setLaunching(true);
-    setDetail('');
-    try {
-      const resp = await fetch(gatewayUrl('/api/chrome/launch'), {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ port, browser: selectedBrowser, url: inspectUrl }),
-      });
-      if (!resp.ok) {
-        throw new Error((await resp.text()).trim() || 'Gagal membuka Chrome profil utama.');
-      }
-      const result = await resp.json();
-      if (result.needsRemoteDebugToggle) {
-        setDetail(result.message || 'Aktifkan remote debugging di tab Chrome yang baru dibuka, lalu klik Coba Hubungkan Ulang.');
-        showBanner({
-          kind: 'ready',
-          text: result.message || 'Aktifkan remote debugging di Chrome utama lalu klik Coba Hubungkan Ulang.',
-        }, 8000);
-      } else {
-        showBanner({
-          kind: 'done',
-          text: result.message || `Chrome profil utama terhubung di port ${port}.`,
-        }, 3200);
-        await loadTargets();
-      }
-    } catch (error) {
-      setDetail(error?.message || 'Gagal membuka Chrome.');
-      showBanner({ kind: 'error', text: error?.message || 'Gagal membuka Chrome.' }, 5000);
-    } finally {
-      setLaunching(false);
-    }
-  };
-
   const subtitleText = `${host}:${port}${browserName ? ` · ${browserName}` : ''}${connectionMode === 'main-profile' ? ' · Profil Utama' : ''}${frameSize ? ` · ${frameSize.width}×${frameSize.height}` : ''} · Background CDP${liteMode ? ' · Ringan' : ''}`;
   const canvasStyle = scaleMode === 'real'
     ? {
@@ -1127,7 +1192,7 @@ export function ChromeCdpSession({
         <div className="session-message overlay chrome-overlay">
           <Globe size={30}/>
           <h2>{status}</h2>
-          <p>{detail || `Menghubungkan ke ${browserLabel} CDP di ${host}:${port}…`}</p>
+          <p>{(!retryPaused && launchHint) || detail || `Menghubungkan ke ${browserLabel} CDP di ${host}:${port}…`}</p>
           <div className="chrome-overlay-actions">
             {electronMode && onRestartCdp && (
               <button type="button" className="primary" onClick={onRestartCdp} disabled={restartBusy}>
@@ -1145,26 +1210,20 @@ export function ChromeCdpSession({
                 <option value="auto">Otomatis (Chrome / Brave)</option>
               </select>
             )}
-            {!electronMode && localTarget && (
-              <button type="button" className="primary" onClick={handleLaunchLocalChrome} disabled={launching}>
-                <Play size={15}/> {launching ? `Membuka ${browserLabel}…` : `Buka ${browserLabel} Profil Utama`}
-              </button>
-            )}
-            <button type="button" onClick={() => loadTargets()} disabled={refreshingTabs}>
-              <RefreshCw size={15} className={refreshingTabs ? 'spin' : ''}/> Coba Hubungkan Ulang
+            <button type="button" className={retryPaused ? 'primary' : ''} onClick={connectNow}>
+              <RefreshCw size={15} className={retryPaused ? '' : 'spin'}/> {retryPaused ? 'Hubungkan sekarang' : 'Menyambung otomatis…'}
             </button>
           </div>
           {electronMode ? (
             <div className="chrome-help-box">
               <strong>Cara mengaktifkan Mode 2 Kursor (CDP) untuk {browserLabel}:</strong>
               <span>1. Tutup {browserLabel} sepenuhnya, lalu jalankan ulang dengan flag <code>--remote-debugging-port={port}</code>.</span>
-              <span>2. Pastikan port <code>{port}</code> belum dipakai aplikasi lain (mis. Node/server lokal), lalu klik <em>Coba Hubungkan Ulang</em>.</span>
+              <span>2. Pastikan port <code>{port}</code> belum dipakai aplikasi lain (mis. Node/server lokal), lalu tunggu; ShellCrab menyambung sendiri.</span>
             </div>
           ) : localTarget && (
             <div className="chrome-help-box">
-              <strong>Cara menghubungkan ke {browserLabel} profil utama Anda:</strong>
-              <span>1. Di {browserLabel} utama yang sedang terbuka, buka <code>{inspectUrl}</code> lalu centang <em>Allow remote debugging for this browser</em>.</span>
-              <span>2. Klik <em>Coba Hubungkan Ulang</em> (jika muncul popup izin di {browserLabel}, klik <em>Allow</em> sekali saja — ShellCrab otomatis membaca <code>DevToolsActivePort</code> profil utama).</span>
+              <strong>Hanya sekali di awal:</strong>
+              <span>Di {browserLabel}, buka <code>{inspectUrl}</code> lalu centang <em>Allow remote debugging for this browser instance</em>. Klik <em>Allow</em> bila {browserLabel} meminta izin.</span>
             </div>
           )}
         </div>
