@@ -144,8 +144,6 @@ export function ChromeCdpSession({
   const moveRafRef = useRef(0);
   const pendingMoveRef = useRef(null);
   const moveInFlightRef = useRef(false);
-  // False while Chrome is not painting the tab (window covered or minimized).
-  const [pagePainted, setPagePainted] = useState(true);
   const bannerTimerRef = useRef(null);
   const decodingFrameRef = useRef(false);
   const latestFrameDataRef = useRef(null);
@@ -491,7 +489,6 @@ export function ChromeCdpSession({
     // A new tab starts without frames or size metadata of its own.
     lastScreencastAtRef.current = 0;
     moveInFlightRef.current = false;
-    setPagePainted(true);
     const ws = new WebSocket(wsUrl.href);
     wsRef.current = ws;
 
@@ -560,7 +557,6 @@ export function ChromeCdpSession({
       } else if (msg.method === 'Page.screencastVisibilityChanged') {
         // A frame counts as recent for a second; forget it so the next screenshot re-checks size.
         lastScreencastAtRef.current = 0;
-        setPagePainted(msg.params?.visible !== false);
       } else if (msg.method === 'Page.frameNavigated' && msg.params?.frame && !msg.params.frame.parentId) {
         const nextUrl = msg.params.frame.url;
         if (nextUrl) {
@@ -681,19 +677,6 @@ export function ChromeCdpSession({
     });
     requestSnapshot();
   };
-
-  // Chrome does not announce a tab that was already hidden when the screencast started, so ask.
-  // Kept apart from the screenshots, which can hang for seconds on a hidden tab.
-  useEffect(() => {
-    if (!live || !streamWanted || electronMode) return undefined;
-    const check = () => {
-      sendCdp('Runtime.evaluate', { expression: 'document.visibilityState', returnByValue: true })
-        .then(res => { if (res?.result?.value) setPagePainted(res.result.value === 'visible'); })
-        .catch(() => {});
-    };
-    const timer = setInterval(check, 3000);
-    return () => clearInterval(timer);
-  }, [electronMode, live, streamWanted, sendCdp]);
 
   // Send the newest position only after Chrome took the previous one. A slow page would otherwise
   // queue hundreds of moves ahead of the next click.
@@ -1098,15 +1081,6 @@ export function ChromeCdpSession({
       </div>
     )}
 
-    {live && !pagePainted && !electronMode && (
-      <div className="app-cdp-hint" role="status">
-        <span>
-          Tab ini sedang tidak digambar {browserLabel} (bukan tab terdepan, atau jendelanya tertutup/di-minimize),
-          jadi tampilannya bisa telat beberapa detik. Untuk jendela yang tertutup: tutup {browserLabel} sepenuhnya,
-          lalu buka lagi lewat ShellCrab.
-        </span>
-      </div>
-    )}
     {banner && (
       <div className={'transfer-bar ' + banner.kind} role="status">
         <span>{banner.text}</span>

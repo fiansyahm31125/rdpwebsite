@@ -1056,6 +1056,13 @@ fn find_browser_executable(browser_kind: &str) -> Option<PathBuf> {
     }
 }
 
+fn is_google_chrome(executable: &std::path::Path) -> bool {
+    let path = executable.to_string_lossy().to_ascii_lowercase().replace('\\', "/");
+    ["google/chrome", "google chrome", "google-chrome"]
+        .iter()
+        .any(|name| path.contains(name))
+}
+
 pub async fn launch_local_chrome(
     pool: &ChromeBrowserPool,
     port: u16,
@@ -1106,11 +1113,13 @@ pub async fn launch_local_chrome(
         };
 
         // Launch using the user's MAIN browser profile (no separate --user-data-dir).
-        // On Chrome < 136 / Brave, --remote-debugging-port works directly; on Chromium 136+,
-        // opening inspect/#remote-debugging lets the user toggle remote debugging in 1 click.
+        // Brave and Chromium take --remote-debugging-port there. Google Chrome 136+ does not, and
+        // the switch also stops the server enabled at inspect/#remote-debugging, so leave it out.
         let mut cmd = std::process::Command::new(&executable);
-        cmd.arg(format!("--remote-debugging-port={port}"))
-            .args(PAINT_WHEN_COVERED_ARGS)
+        if !is_google_chrome(&executable) {
+            cmd.arg(format!("--remote-debugging-port={port}"));
+        }
+        cmd.args(PAINT_WHEN_COVERED_ARGS)
             .arg(&start_url)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
@@ -1371,6 +1380,16 @@ pub async fn relay_cdp_websocket(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_google_chrome_is_launched_without_the_port_switch() {
+        let chrome = |path: &str| super::is_google_chrome(std::path::Path::new(path));
+        assert!(chrome(r"C:\Program Files\Google\Chrome\Application\chrome.exe"));
+        assert!(chrome("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"));
+        assert!(chrome("/usr/bin/google-chrome-stable"));
+        assert!(!chrome(r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe"));
+        assert!(!chrome("/usr/bin/chromium-browser"));
+    }
+
     use super::{
         ChromeTargetInfo, browser_display_name, is_loopback_host, matches_browser_label,
         normalize_browser_kind, normalize_cdp_url, parse_devtools_active_port, summarize_windows,
