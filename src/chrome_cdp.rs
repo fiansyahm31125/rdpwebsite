@@ -916,6 +916,14 @@ pub async fn close_tab(
     bail!("Gagal menutup tab Chrome di {host}:{port}.");
 }
 
+/// Keep Chrome painting while other windows cover it. Without these a covered window counts as
+/// hidden: it sends no screencast frames and each click takes seconds. Only applies when
+/// ShellCrab starts the browser; a browser that is already running ignores them.
+const PAINT_WHEN_COVERED_ARGS: [&str; 2] = [
+    "--disable-features=CalculateNativeWinOcclusion",
+    "--disable-backgrounding-occluded-windows",
+];
+
 pub async fn activate_tab(
     pool: &ChromeBrowserPool,
     host: &str,
@@ -1102,6 +1110,7 @@ pub async fn launch_local_chrome(
         // opening inspect/#remote-debugging lets the user toggle remote debugging in 1 click.
         let mut cmd = std::process::Command::new(&executable);
         cmd.arg(format!("--remote-debugging-port={port}"))
+            .args(PAINT_WHEN_COVERED_ARGS)
             .arg(&start_url)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())

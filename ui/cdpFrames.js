@@ -3,7 +3,11 @@
 // session also takes screenshots on its own.
 
 // After input: take a screenshot at these moments unless a screencast frame arrived first.
-export const AFTER_INPUT_DELAYS_MS = [120, 450, 1200];
+export const AFTER_INPUT_DELAYS_MS = [120, 1200, 4000];
+
+// A screenshot waiting in a hidden tab delays the next click, so the periodic poll stays out of
+// the way while the user is interacting.
+export const IDLE_AFTER_INPUT_MS = 8000;
 
 export function needsSnapshot(lastFrameAt, since) {
   return lastFrameAt < since;

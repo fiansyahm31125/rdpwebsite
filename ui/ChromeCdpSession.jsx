@@ -14,7 +14,7 @@ import {
   X,
 } from 'lucide-react';
 import { ZoomControl } from './ZoomControl';
-import { AFTER_INPUT_DELAYS_MS, fitWithin, needsSnapshot } from './cdpFrames';
+import { AFTER_INPUT_DELAYS_MS, IDLE_AFTER_INPUT_MS, fitWithin, needsSnapshot } from './cdpFrames';
 import { browserKindOf } from './protocols';
 import { DEFAULT_ZOOM, normalizeZoom } from './zoom';
 
@@ -143,14 +143,18 @@ export function ChromeCdpSession({
   const frameMetaRef = useRef({ deviceWidth: 1280, deviceHeight: 720, pageScaleFactor: 1, offsetTop: 0 });
   const moveRafRef = useRef(0);
   const pendingMoveRef = useRef(null);
+  const moveInFlightRef = useRef(false);
+  // False while Chrome is not painting the tab (window covered or minimized).
+  const [pagePainted, setPagePainted] = useState(true);
   const bannerTimerRef = useRef(null);
   const decodingFrameRef = useRef(false);
   const latestFrameDataRef = useRef(null);
   const lastScreencastAtRef = useRef(0);
-  const captureInFlightRef = useRef(false);
+  const captureInFlightRef = useRef(null);
   const snapshotTimersRef = useRef([]);
   const trailingSnapshotRef = useRef(null);
   const lastInputAtRef = useRef(0);
+  const captureSnapshotRef = useRef(null);
   const liteModeRef = useRef(liteMode);
   liteModeRef.current = liteMode;
   // Frames are only worth decoding while someone can see them. When the session tab is not
@@ -389,14 +393,17 @@ export function ChromeCdpSession({
   }, []);
 
   const captureSnapshot = useCallback(async () => {
-    if (captureInFlightRef.current || !streamWantedRef.current) return;
-    if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return;
-    captureInFlightRef.current = true;
+    const socket = wsRef.current;
+    if (!streamWantedRef.current || socket?.readyState !== WebSocket.OPEN) return;
+    // Held per socket, so a screenshot stuck on the previous tab does not block this one.
+    if (captureInFlightRef.current === socket) return;
+    captureInFlightRef.current = socket;
     const startedAt = Date.now();
-    // A reply that never comes must not block every later screenshot.
+    // Only one screenshot may wait in Chrome: on a hidden page it takes seconds, and queued
+    // ones delay the user's clicks. The long limit only covers a reply that never comes.
     const withTimeout = promise => Promise.race([
       promise,
-      new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), 4000)),
+      new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), 30000)),
     ]);
     try {
       // Without screencast frames there is no size metadata, and clicks would be mapped wrong.
@@ -417,14 +424,20 @@ export function ChromeCdpSession({
         captureBeyondViewport: false,
       }));
       // A screencast frame that arrived meanwhile is newer than this screenshot.
-      if (res?.data && streamWantedRef.current && needsSnapshot(lastScreencastAtRef.current, startedAt)) {
+      if (res?.data && wsRef.current === socket && streamWantedRef.current && needsSnapshot(lastScreencastAtRef.current, startedAt)) {
         latestFrameDataRef.current = res.data;
         drawLatestFrame();
       }
     } catch {} finally {
-      captureInFlightRef.current = false;
+      if (captureInFlightRef.current === socket) captureInFlightRef.current = null;
+      // Input sent while this one was running is not in it, so take one more.
+      if (lastInputAtRef.current > startedAt && needsSnapshot(lastScreencastAtRef.current, lastInputAtRef.current)) {
+        setTimeout(() => captureSnapshotRef.current?.(), 100);
+      }
     }
   }, [drawLatestFrame, liteMode, sendCdp]);
+
+  captureSnapshotRef.current = captureSnapshot;
 
   const clearSnapshotTimers = useCallback(() => {
     snapshotTimersRef.current.forEach(clearTimeout);
@@ -454,6 +467,7 @@ export function ChromeCdpSession({
     if (!live || !streamWanted) return undefined;
     const every = electronMode ? 700 : 1500;
     const timer = setInterval(() => {
+      if (Date.now() - lastInputAtRef.current < IDLE_AFTER_INPUT_MS) return;
       if (Date.now() - lastScreencastAtRef.current > every) captureSnapshot();
     }, every);
     return () => clearInterval(timer);
@@ -476,6 +490,8 @@ export function ChromeCdpSession({
 
     // A new tab starts without frames or size metadata of its own.
     lastScreencastAtRef.current = 0;
+    moveInFlightRef.current = false;
+    setPagePainted(true);
     const ws = new WebSocket(wsUrl.href);
     wsRef.current = ws;
 
@@ -541,6 +557,10 @@ export function ChromeCdpSession({
           latestFrameDataRef.current = data;
           drawLatestFrame();
         }
+      } else if (msg.method === 'Page.screencastVisibilityChanged') {
+        // A frame counts as recent for a second; forget it so the next screenshot re-checks size.
+        lastScreencastAtRef.current = 0;
+        setPagePainted(msg.params?.visible !== false);
       } else if (msg.method === 'Page.frameNavigated' && msg.params?.frame && !msg.params.frame.parentId) {
         const nextUrl = msg.params.frame.url;
         if (nextUrl) {
@@ -662,6 +682,43 @@ export function ChromeCdpSession({
     requestSnapshot();
   };
 
+  // Chrome does not announce a tab that was already hidden when the screencast started, so ask.
+  // Kept apart from the screenshots, which can hang for seconds on a hidden tab.
+  useEffect(() => {
+    if (!live || !streamWanted || electronMode) return undefined;
+    const check = () => {
+      sendCdp('Runtime.evaluate', { expression: 'document.visibilityState', returnByValue: true })
+        .then(res => { if (res?.result?.value) setPagePainted(res.result.value === 'visible'); })
+        .catch(() => {});
+    };
+    const timer = setInterval(check, 3000);
+    return () => clearInterval(timer);
+  }, [electronMode, live, streamWanted, sendCdp]);
+
+  // Send the newest position only after Chrome took the previous one. A slow page would otherwise
+  // queue hundreds of moves ahead of the next click.
+  const scheduleMove = () => {
+    if (moveRafRef.current || moveInFlightRef.current) return;
+    moveRafRef.current = requestAnimationFrame(() => {
+      moveRafRef.current = 0;
+      const next = pendingMoveRef.current;
+      pendingMoveRef.current = null;
+      if (!next) return;
+      moveInFlightRef.current = true;
+      sendCdp('Input.dispatchMouseEvent', {
+        type: 'mouseMoved',
+        x: next.x,
+        y: next.y,
+        button: next.buttons & 1 ? 'left' : next.buttons & 2 ? 'right' : 'none',
+        buttons: next.buttons,
+        modifiers: next.modifiers,
+      }).catch(() => {}).finally(() => {
+        moveInFlightRef.current = false;
+        if (pendingMoveRef.current) scheduleMove();
+      });
+    });
+  };
+
   const handleCanvasPointerMove = (event) => {
     if (!live) return;
     const pt = mapPointerToDevice(event);
@@ -672,22 +729,7 @@ export function ChromeCdpSession({
       buttons: cdpButtonsMask(event.buttons),
       modifiers: cdpModifiers(event),
     };
-    if (!moveRafRef.current) {
-      moveRafRef.current = requestAnimationFrame(() => {
-        moveRafRef.current = 0;
-        const next = pendingMoveRef.current;
-        pendingMoveRef.current = null;
-        if (!next) return;
-        sendCdpFireAndForget('Input.dispatchMouseEvent', {
-          type: 'mouseMoved',
-          x: next.x,
-          y: next.y,
-          button: next.buttons & 1 ? 'left' : next.buttons & 2 ? 'right' : 'none',
-          buttons: next.buttons,
-          modifiers: next.modifiers,
-        });
-      });
-    }
+    scheduleMove();
   };
 
   const handleCanvasWheel = (event) => {
@@ -888,11 +930,15 @@ export function ChromeCdpSession({
 
   const handleSelectTab = async (targetId) => {
     setActiveTargetId(targetId);
-    fetch(gatewayUrl('/api/chrome/tab/activate'), {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ host, port, browser: selectedBrowser, targetId }),
-    }).catch(() => {});
+    // Activating a tab raises the Chrome window on this computer, so only app windows get it.
+    // A Chrome tab is viewed and clicked through CDP where it is.
+    if (electronMode) {
+      fetch(gatewayUrl('/api/chrome/tab/activate'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ host, port, browser: selectedBrowser, targetId }),
+      }).catch(() => {});
+    }
   };
 
   const handleSelectWindow = (nextWinId) => {
@@ -1052,6 +1098,15 @@ export function ChromeCdpSession({
       </div>
     )}
 
+    {live && !pagePainted && !electronMode && (
+      <div className="app-cdp-hint" role="status">
+        <span>
+          Tab ini sedang tidak digambar {browserLabel} (bukan tab terdepan, atau jendelanya tertutup/di-minimize),
+          jadi tampilannya bisa telat beberapa detik. Untuk jendela yang tertutup: tutup {browserLabel} sepenuhnya,
+          lalu buka lagi lewat ShellCrab.
+        </span>
+      </div>
+    )}
     {banner && (
       <div className={'transfer-bar ' + banner.kind} role="status">
         <span>{banner.text}</span>
