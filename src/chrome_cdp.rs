@@ -69,6 +69,9 @@ pub struct ChromeTargetActionRequest {
     pub target_id: String,
     #[serde(default)]
     pub browser: String,
+    /// Activate only: show the tab for this long, then put the browser window back where it was.
+    #[serde(default)]
+    pub glimpse_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1001,6 +1004,33 @@ const PAINT_WHEN_COVERED_ARGS: [&str; 2] = [
     "--disable-features=CalculateNativeWinOcclusion",
     "--disable-backgrounding-occluded-windows",
 ];
+
+/// Chrome does not draw a tab it never displayed (opened in the background, or unloaded by
+/// Memory Saver) and answers no screenshot of it. Displaying it for a moment is enough, so do
+/// that and move the window back behind whatever the user was working in.
+pub async fn glimpse_tab(
+    pool: &ChromeBrowserPool,
+    host: &str,
+    port: u16,
+    target_id: &str,
+    browser_kind: &str,
+    hold: Duration,
+) -> Result<()> {
+    let before = crate::app_window::window_order();
+    activate_tab(pool, host, port, target_id, browser_kind).await?;
+    if !is_loopback_host(host) {
+        return Ok(());
+    }
+    tokio::time::sleep(hold.min(Duration::from_secs(2))).await;
+    // The window comes forward a moment after Chrome confirms the command.
+    for _ in 0..20 {
+        if crate::app_window::send_browser_back(&before) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    Ok(())
+}
 
 pub async fn activate_tab(
     pool: &ChromeBrowserPool,

@@ -4301,14 +4301,27 @@ async fn chrome_activate_tab_handler(
             &origin,
         );
     };
-    match chrome_cdp::activate_tab(
-        &state.chrome_pool,
-        &host,
-        req.port,
-        &req.target_id,
-        &req.browser,
-    )
-    .await {
+    let result = if let Some(hold_ms) = req.glimpse_ms {
+        chrome_cdp::glimpse_tab(
+            &state.chrome_pool,
+            &host,
+            req.port,
+            &req.target_id,
+            &req.browser,
+            std::time::Duration::from_millis(hold_ms),
+        )
+        .await
+    } else {
+        chrome_cdp::activate_tab(
+            &state.chrome_pool,
+            &host,
+            req.port,
+            &req.target_id,
+            &req.browser,
+        )
+        .await
+    };
+    match result {
         Ok(()) => with_cors(Json(serde_json::json!({ "ok": true })).into_response(), &origin),
         Err(error) => with_cors(
             (StatusCode::BAD_GATEWAY, error.to_string()).into_response(),

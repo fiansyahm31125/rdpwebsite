@@ -207,7 +207,14 @@ export function ChromeCdpSession({
   const [refreshingTabs, setRefreshingTabs] = useState(false);
   const [banner, setBanner] = useState(null);
 
+  // Whether the canvas shows the selected tab. Until it does, input would land on a page the
+  // user cannot see, so it is held back.
+  const [painted, setPainted] = useState(false);
+  const paintedTargetRef = useRef('');
+  const socketTargetRef = useRef('');
+
   const live = status === 'Terhubung';
+  const interactive = live && painted;
   const activeTarget = targets.find(item => item.id === activeTargetId) || null;
 
   const showBanner = useCallback((next, autoHideMs = 0) => {
@@ -435,6 +442,7 @@ export function ChromeCdpSession({
     if (!base64Data) return;
     latestFrameDataRef.current = null;
     decodingFrameRef.current = true;
+    const socket = wsRef.current;
 
     const finish = () => {
       decodingFrameRef.current = false;
@@ -454,7 +462,8 @@ export function ChromeCdpSession({
     }
     createImageBitmap(new Blob([bytes], { type: 'image/jpeg' })).then((bitmap) => {
       const canvas = canvasRef.current;
-      if (canvas) {
+      // Skip a picture of the previous tab that finished decoding after the switch.
+      if (canvas && wsRef.current === socket) {
         const lite = liteModeRef.current;
         const size = fitWithin(bitmap.width, bitmap.height, lite ? 1024 : 1600, lite ? 768 : 1080);
         if (canvas.width !== size.width || canvas.height !== size.height) {
@@ -464,6 +473,8 @@ export function ChromeCdpSession({
         }
         const ctx = canvas.getContext('2d');
         if (ctx) ctx.drawImage(bitmap, 0, 0, size.width, size.height);
+        paintedTargetRef.current = socketTargetRef.current;
+        setPainted(true);
       }
       bitmap.close();
       finish();
@@ -569,6 +580,13 @@ export function ChromeCdpSession({
     // A new tab starts without frames or size metadata of its own.
     lastScreencastAtRef.current = 0;
     moveInFlightRef.current = false;
+    socketTargetRef.current = activeTargetId;
+    if (paintedTargetRef.current !== activeTargetId) {
+      paintedTargetRef.current = '';
+      setPainted(false);
+      const canvas = canvasRef.current;
+      canvas?.getContext('2d')?.clearRect(0, 0, canvas.width, canvas.height);
+    }
     const ws = new WebSocket(wsUrl.href);
     wsRef.current = ws;
 
@@ -727,6 +745,27 @@ export function ChromeCdpSession({
     cancelAnimationFrame(moveRafRef.current);
   }, []);
 
+  // No picture yet: Chrome never displayed this tab. Have it displayed for a moment, longer the
+  // second time, then start over on a fresh connection.
+  const glimpsesRef = useRef({ targetId: '', count: 0 });
+  useEffect(() => {
+    if (!live || !streamWanted || painted || electronMode || !activeTargetId) return undefined;
+    if (glimpsesRef.current.targetId !== activeTargetId) glimpsesRef.current = { targetId: activeTargetId, count: 0 };
+    const { count } = glimpsesRef.current;
+    if (count >= 2) return undefined;
+    let stopped = false;
+    const timer = setTimeout(async () => {
+      glimpsesRef.current.count += 1;
+      await fetch(gatewayUrl('/api/chrome/tab/activate'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ host, port, browser: selectedBrowser, targetId: activeTargetId, glimpseMs: count === 0 ? 0 : 1200 }),
+      }).catch(() => {});
+      if (!stopped) setWsEpoch(epoch => epoch + 1);
+    }, count === 0 ? 2000 : 5000);
+    return () => { stopped = true; clearTimeout(timer); };
+  }, [activeTargetId, electronMode, host, live, painted, port, selectedBrowser, streamWanted, wsEpoch]);
+
   const mapPointerToDevice = useCallback((event) => {
     const canvas = canvasRef.current;
     if (!canvas) return null;
@@ -742,7 +781,7 @@ export function ChromeCdpSession({
   }, []);
 
   const handleCanvasPointerDown = (event) => {
-    if (!live) return;
+    if (!interactive) return;
     focusRemoteInput();
     // Keep receiving pointermove/up even if the cursor leaves the canvas mid-drag, otherwise the
     // remote page never sees mouseReleased and the button stays "stuck" pressed.
@@ -802,7 +841,7 @@ export function ChromeCdpSession({
   };
 
   const handleCanvasPointerMove = (event) => {
-    if (!live) return;
+    if (!interactive) return;
     const pt = mapPointerToDevice(event);
     if (!pt) return;
     pendingMoveRef.current = {
@@ -815,7 +854,7 @@ export function ChromeCdpSession({
   };
 
   const handleCanvasWheel = (event) => {
-    if (!live) return;
+    if (!interactive) return;
     event.preventDefault();
     const pt = mapPointerToDevice(event);
     if (!pt) return;
@@ -861,11 +900,11 @@ export function ChromeCdpSession({
   }, [live, sendCdp, showBanner, focusRemoteInput]);
 
   const insertRemoteText = useCallback((text) => {
-    if (!live || !text) return;
+    if (!interactive || !text) return;
     sendCdp('Input.insertText', { text }).catch((error) => {
       showBanner({ kind: 'error', text: `Gagal mengirim teks ke Chrome: ${error?.message || error}` }, 4000);
     });
-  }, [live, sendCdp, showBanner]);
+  }, [interactive, sendCdp, showBanner]);
 
   const isComposingKey = (event) => event.nativeEvent?.isComposing || event.key === 'Process' || event.keyCode === 229;
 
@@ -912,7 +951,7 @@ export function ChromeCdpSession({
   }, []);
 
   const handleCanvasKeyDown = (event) => {
-    if (!live) return;
+    if (!interactive) return;
     if ((event.ctrlKey || event.metaKey) && !event.altKey && event.key.toLowerCase() === 'v') {
       event.preventDefault();
       pasteClipboardText();
@@ -1188,6 +1227,12 @@ export function ChromeCdpSession({
         onPaste={handleSinkPaste}
       />
 
+      {live && !painted && (
+        <div className="session-message overlay chrome-overlay" role="status">
+          <RefreshCw size={26} className="spin"/>
+          <p>Memuat tampilan tab…</p>
+        </div>
+      )}
       {!live && (
         <div className="session-message overlay chrome-overlay">
           <Globe size={30}/>

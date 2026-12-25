@@ -307,6 +307,35 @@ pub fn list_windows() -> AppWindowsResponse {
     }
 }
 
+/// Which windows were where, to undo a browser raising itself.
+#[derive(Debug, Default, Clone)]
+pub struct WindowOrder {
+    #[cfg(target_os = "windows")]
+    foreground: usize,
+    /// Visible windows, front to back, with whether each was minimized.
+    #[cfg(target_os = "windows")]
+    windows: Vec<(usize, bool)>,
+}
+
+pub fn window_order() -> WindowOrder {
+    #[cfg(target_os = "windows")]
+    return imp::window_order();
+    #[cfg(not(target_os = "windows"))]
+    WindowOrder::default()
+}
+
+/// Put a browser window that has come to the front since `before` back where it was. Returns
+/// whether there was one.
+pub fn send_browser_back(before: &WindowOrder) -> bool {
+    #[cfg(target_os = "windows")]
+    return imp::send_browser_back(before);
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = before;
+        false
+    }
+}
+
 pub fn restore_window(hwnd_raw: &str) -> Result<()> {
     let hwnd = parse_hwnd(hwnd_raw)?;
     #[cfg(target_os = "windows")]
@@ -1019,6 +1048,79 @@ mod imp {
             }
         }
         Ok(hwnd)
+    }
+
+    unsafe extern "system" fn order_cb(hwnd: Hwnd, lparam: isize) -> Bool {
+        let windows = unsafe { &mut *(lparam as *mut Vec<(usize, bool)>) };
+        if unsafe { IsWindowVisible(hwnd) } != 0 {
+            windows.push((hwnd as usize, unsafe { IsIconic(hwnd) } != 0));
+        }
+        1
+    }
+
+    pub fn window_order() -> super::WindowOrder {
+        let mut windows: Vec<(usize, bool)> = Vec::new();
+        unsafe {
+            EnumWindows(order_cb, (&mut windows as *mut Vec<(usize, bool)>) as isize);
+        }
+        super::WindowOrder {
+            foreground: unsafe { GetForegroundWindow() } as usize,
+            windows,
+        }
+    }
+
+    fn is_browser_window(hwnd: Hwnd) -> bool {
+        let (process_name, _) = process_image_info(window_pid(hwnd));
+        let process_name = process_name.to_ascii_lowercase();
+        ["chrome", "brave", "msedge", "chromium"]
+            .contains(&process_name.trim_end_matches(".exe"))
+    }
+
+    /// Windows may raise the browser without making it the active window, so compare positions
+    /// rather than only the foreground window.
+    pub fn send_browser_back(before: &super::WindowOrder) -> bool {
+        const SW_SHOWMINNOACTIVE: i32 = 7;
+        let now = window_order();
+        let position = |hwnd: usize| now.windows.iter().position(|(other, _)| *other == hwnd);
+        for (index, (hwnd, was_minimized)) in before.windows.iter().enumerate() {
+            let Some(current) = position(*hwnd) else {
+                continue;
+            };
+            let raised = *hwnd as Hwnd;
+            // Placing it behind an always-on-top window would make it one too.
+            let in_front = before.windows[..index].iter().rev().find(|(other, minimized)| {
+                !minimized
+                    && position(*other).is_some()
+                    && unsafe { GetWindowLongPtrW(*other as Hwnd, GWL_EXSTYLE) } & WS_EX_TOPMOST
+                        == 0
+            });
+            let restored = *was_minimized && !now.windows[current].1;
+            let overtook = !was_minimized
+                && in_front.is_some_and(|(other, _)| position(*other) > Some(current));
+            if !(restored || overtook) || !is_browser_window(raised) {
+                continue;
+            }
+            unsafe {
+                if restored {
+                    ShowWindow(raised, SW_SHOWMINNOACTIVE);
+                } else if let Some((other, _)) = in_front {
+                    SetWindowPos(
+                        raised,
+                        *other as Hwnd,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOSIZE_NOMOVE_NOACTIVATE,
+                    );
+                }
+                if GetForegroundWindow() == raised && IsWindow(before.foreground as Hwnd) != 0 {
+                    SetForegroundWindow(before.foreground as Hwnd);
+                }
+            }
+            return true;
+        }
+        false
     }
 
     pub fn restore_window(hwnd_val: usize) -> Result<()> {
