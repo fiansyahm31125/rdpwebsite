@@ -2,6 +2,7 @@ mod app_window;
 mod chrome_cdp;
 mod db_client;
 mod ftp_client;
+mod mcp;
 mod remote_files;
 mod s3_client;
 mod sftp_client;
@@ -79,6 +80,10 @@ pub struct WorkspaceData {
     pub appearance: Option<serde_json::Value>,
     #[serde(default)]
     pub web_mode: bool,
+    #[serde(default)]
+    pub mcp_enabled: bool,
+    #[serde(default)]
+    pub mcp_token: String,
 }
 
 pub fn default_data_dir() -> PathBuf {
@@ -123,6 +128,8 @@ pub fn default_data_dir() -> PathBuf {
 pub struct WorkspaceStore {
     path: PathBuf,
     data: Mutex<WorkspaceData>,
+    /// Shared by every gateway of this process, since a session can be open in any of them.
+    mcp: Arc<mcp::McpHub>,
 }
 
 impl WorkspaceStore {
@@ -144,6 +151,7 @@ impl WorkspaceStore {
         Arc::new(Self {
             path,
             data: Mutex::new(initial),
+            mcp: Arc::default(),
         })
     }
 
@@ -174,6 +182,34 @@ impl WorkspaceStore {
     pub async fn set_web_mode(&self, enabled: bool) -> Result<()> {
         let mut guard = self.data.lock().await;
         guard.web_mode = enabled;
+        write_workspace_file(&self.path, &guard)
+    }
+
+    /// Starts MCP if the user left it on.
+    async fn resume_mcp(&self) {
+        let (enabled, token) = {
+            let data = self.data.lock().await;
+            (data.mcp_enabled, data.mcp_token.clone())
+        };
+        if enabled
+            && !token.is_empty()
+            && let Err(error) = self.mcp.start(token).await
+        {
+            eprintln!("Gagal menjalankan MCP: {error:#}");
+        }
+    }
+
+    async fn set_mcp(&self, enabled: bool, renew_token: bool) -> Result<()> {
+        let mut guard = self.data.lock().await;
+        if enabled && (renew_token || guard.mcp_token.is_empty()) {
+            guard.mcp_token = mcp::new_token();
+        }
+        if enabled {
+            self.mcp.start(guard.mcp_token.clone()).await?;
+        } else {
+            self.mcp.stop().await;
+        }
+        guard.mcp_enabled = enabled;
         write_workspace_file(&self.path, &guard)
     }
 }
@@ -1296,8 +1332,17 @@ pub fn gateway_router_with_store(
     store: Arc<WorkspaceStore>,
 ) -> Router {
     ensure_rustls_provider();
+    if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+        let store = Arc::clone(&store);
+        runtime.spawn(async move { store.resume_mcp().await });
+    }
     Router::new()
         .route("/gateway", get(upgrade))
+        .route(
+            "/api/mcp",
+            get(get_mcp).post(post_mcp).options(api_preflight),
+        )
+        .route("/api/mcp/bridge", get(mcp_bridge_upgrade))
         .route("/vnc", get(vnc_upgrade))
         .route(
             "/api/ssh/terminal/connect",
@@ -1632,6 +1677,56 @@ async fn put_profiles(
         }
     };
     with_cors(response, &origin)
+}
+
+async fn get_mcp(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let origin = match validated_read_origin(&state, &headers) {
+        Ok(origin) => origin.map(str::to_owned),
+        Err(status) => return status.into_response(),
+    };
+    let response = with_no_store(Json(state.store.mcp.status().await).into_response());
+    match origin {
+        Some(origin) => with_cors(response, &origin),
+        None => response,
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct McpRequest {
+    enabled: bool,
+    #[serde(default)]
+    renew_token: bool,
+}
+
+async fn post_mcp(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<McpRequest>,
+) -> Response {
+    let Some(origin) = validated_origin(&state, &headers) else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    let response = match state.store.set_mcp(request.enabled, request.renew_token).await {
+        Ok(()) => with_no_store(Json(state.store.mcp.status().await).into_response()),
+        Err(error) => {
+            eprintln!("Failed to change MCP: {error:#}");
+            (StatusCode::INTERNAL_SERVER_ERROR, "Gagal mengubah status MCP.").into_response()
+        }
+    };
+    with_cors(response, origin)
+}
+
+async fn mcp_bridge_upgrade(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    ws: WebSocketUpgrade,
+) -> Response {
+    if validated_origin(&state, &headers).is_none() {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let hub = Arc::clone(&state.store.mcp);
+    ws.on_upgrade(move |socket| hub.serve_bridge(socket))
 }
 
 async fn get_appearance(State(state): State<AppState>, headers: HeaderMap) -> Response {

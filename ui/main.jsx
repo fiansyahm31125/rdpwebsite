@@ -12,6 +12,8 @@ import { FileManagerSession } from './FileManagerSession';
 import { ChromeCdpSession } from './ChromeCdpSession';
 import { AppWindowSession } from './AppWindowSession';
 import { DbSession } from './DbSession';
+import { McpButton, McpDialog } from './McpControl';
+import { GUARDED_CLIPBOARD_MESSAGE, guardRdpClipboard, isGuardedText, offerRemote, rdpRemote, useMcpBridge, vncRemote, watchSentText } from './mcpBridge';
 import { DB_PROTOCOLS, PROTOCOLS, defaultPortForProtocol, destination, formatBytes, isDatabaseProtocol, isFileProtocol, protocolBadge, protocolOf, workspaceModeOf } from './protocols';
 import { DEFAULT_ZOOM, RDP_RESOLUTIONS, VNC_RESOLUTIONS, ZOOM_LEVELS, computeRdpTargetResolution, computeVncTargetResolution, computeZoomedSize, normalizeZoom } from './zoom';
 import {
@@ -109,6 +111,10 @@ async function uploadFileViaSsh(session, file) {
 function gatewayUrl(path) {
   return new URL(path, window.__RDP_GATEWAY__ || location.href);
 }
+
+const mcpAvailable = !window.__RDP_MOBILE__;
+const mcpBridgeUrl = gatewayUrl('/api/mcp/bridge').href.replace(/^http/, 'ws');
+const mcpEndpoint = gatewayUrl('/api/mcp').href;
 
 function normalizeProfiles(list) {
   if (!Array.isArray(list)) return [];
@@ -316,6 +322,10 @@ function RdpSession({ session, visible, update, onZoomChange, onRdpResolutionCha
         }
 
         if (data?.kind === 'text' && typeof data.text === 'string' && data.text.length > 0) {
+          if (isGuardedText(data.text)) {
+            showBanner({ kind: 'error', text: GUARDED_CLIPBOARD_MESSAGE }, 5000);
+            return;
+          }
           const liveSession = rdpSessionRef.current;
           const ClipboardData = rdpModuleRef.current?.Backend?.ClipboardData;
           if (liveSession && ClipboardData) {
@@ -570,6 +580,7 @@ function RdpSession({ session, visible, update, onZoomChange, onRdpResolutionCha
     let cancelled = false;
     let desktop;
     let fileTransfer;
+    let unguardClipboard;
     const show = (next, message = '') => {
       if (cancelled) return;
       setStatus(next);
@@ -701,6 +712,10 @@ function RdpSession({ session, visible, update, onZoomChange, onRdpResolutionCha
               const origSetSession = fileTransfer.setSession.bind(fileTransfer);
               fileTransfer.setSession = (liveSession) => {
                 rdpSessionRef.current = liveSession;
+                unguardClipboard?.();
+                unguardClipboard = guardRdpClipboard(liveSession, rdp.Backend.ClipboardData, () => {
+                  if (!cancelled) showBanner({ kind: 'error', text: GUARDED_CLIPBOARD_MESSAGE }, 5000);
+                });
                 origSetSession(liveSession);
               };
               fileTransfer.on('upload-progress', (progress) => {
@@ -812,6 +827,7 @@ function RdpSession({ session, visible, update, onZoomChange, onRdpResolutionCha
         }).catch(() => {});
       }
       clearTimeout(bannerTimerRef.current);
+      unguardClipboard?.();
       fileTransfer?.dispose();
       fileTransferRef.current = null;
       rdpSessionRef.current = null;
@@ -821,6 +837,15 @@ function RdpSession({ session, visible, update, onZoomChange, onRdpResolutionCha
       desktop?.remove();
     };
   }, [session, update, showBanner]);
+
+  useEffect(() => {
+    if (!live || !rdpSessionRef.current) return undefined;
+    return offerRemote(session.id, rdpRemote({
+      canvas: () => desktopRef.current?.shadowRoot?.querySelector('canvas'),
+      session: rdpSessionRef.current,
+      backend: rdpModuleRef.current.Backend,
+    }));
+  }, [live, session.id]);
 
   useEffect(() => {
     if (!live) {
@@ -1261,6 +1286,7 @@ function VncSession({ session, visible, update, onZoomChange, onVncResolutionCha
   const fileInputRef = useRef(null);
   const rfbRef = useRef(null);
   const rfbClassRef = useRef(null);
+  const sentTextRef = useRef(null);
   const sshTokenRef = useRef('');
   const sshClipboardSupportedRef = useRef(true);
   const desktopNameRef = useRef('');
@@ -1313,6 +1339,11 @@ function VncSession({ session, visible, update, onZoomChange, onVncResolutionCha
     if (!rfb || !live || session.profile.viewOnly || !rawText) {
       return { ok: false, via: 'none', readyImmediately: false };
     }
+    if (isGuardedText(rawText)) {
+      showBanner({ kind: 'error', text: GUARDED_CLIPBOARD_MESSAGE }, 5000);
+      return { ok: false, via: 'none', readyImmediately: false, blocked: true };
+    }
+    sentTextRef.current?.sent(rawText);
     const normalized = normalizeVncNewlines(rawText);
     lastSentToRemoteRef.current = { text: normalized, at: Date.now() };
 
@@ -1342,7 +1373,28 @@ function VncSession({ session, visible, update, onZoomChange, onVncResolutionCha
     rfb.clipboardPasteFrom(prepared);
     lastRfbPushAtRef.current = Date.now();
     return { ok: true, via: 'rfb', readyImmediately: false };
-  }, [canSshUpload, live, session.profile.port, session.profile.viewOnly]);
+  }, [canSshUpload, live, session.profile.port, session.profile.viewOnly, showBanner]);
+
+  const pushTextToVncRef = useRef(pushTextToVnc);
+  pushTextToVncRef.current = pushTextToVnc;
+
+  useEffect(() => {
+    const watch = watchSentText(() => pushTextToVncRef.current(' '));
+    sentTextRef.current = watch;
+    return () => {
+      sentTextRef.current = null;
+      watch.stop();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!live || !rfbRef.current) return undefined;
+    return offerRemote(session.id, vncRemote({
+      canvas: () => surface.current?.querySelector('canvas'),
+      rfb: rfbRef.current,
+      RFB: rfbClassRef.current,
+    }));
+  }, [live, session.id]);
 
   const waitAndPasteVnc = React.useCallback((delayMs, withShift) => {
     const run = () => {
@@ -1438,6 +1490,7 @@ function VncSession({ session, visible, update, onZoomChange, onVncResolutionCha
             }
             lastRemoteClipboardTextRef.current = '';
             const pushed = await pushTextToVnc(data.text);
+            if (pushed.blocked) return;
             if (autoPaste) {
               waitAndPasteVnc(
                 pushed.readyImmediately ? VNC_SSH_PASTE_DELAY_MS : VNC_RFB_PASTE_DELAY_MS,
@@ -1456,6 +1509,7 @@ function VncSession({ session, visible, update, onZoomChange, onVncResolutionCha
           if (text) {
             lastRemoteClipboardTextRef.current = '';
             const pushed = await pushTextToVnc(text);
+            if (pushed.blocked) return;
             if (autoPaste) {
               waitAndPasteVnc(
                 pushed.readyImmediately ? VNC_SSH_PASTE_DELAY_MS : VNC_RFB_PASTE_DELAY_MS,
@@ -2672,6 +2726,7 @@ function App() {
   const orderedSessions = orderSessions(sessions, orderedIds);
   const update = React.useCallback((id, status) => setStatuses(previous => (previous[id] === status ? previous : { ...previous, [id]: status })), []);
   const toggleFocus = React.useCallback(() => setFocusMode(active => !active), []);
+  useMcpBridge({ url: mcpBridgeUrl, active: mcpAvailable, profiles, sessions, statuses });
   const modeProfiles = profiles.filter(profile => workspaceModeOf(profile) === workspaceMode);
   const filtered = modeProfiles.filter(profile => [
     profile.name,
@@ -3133,6 +3188,7 @@ function App() {
       </div>
       <div className="header-actions">
         <WebModeControl/>
+        {mcpAvailable && <McpButton sessions={sessions} onOpen={() => setDialog({ type: 'mcp' })}/>}
         <UpdateNotice/>
         <button type="button" className="sidebar-toggle" onClick={() => setDialog({ type: 'appearance' })} title={appearance.liteMode ? 'Ubah tema & performa (Mode Ringan aktif)' : 'Ubah tema & performa'}>
           <Palette size={15} aria-hidden="true"/>
@@ -3283,6 +3339,7 @@ function App() {
     </main>
     {dialog?.type === 'profile' && <ProfileForm profile={dialog.profile} mode={workspaceMode} close={() => setDialog(null)} remove={() => persist(profiles.filter(profile => profile.id !== dialog.profile.id))} save={profile => persist(dialog.profile ? profiles.map(previous => previous.id === profile.id ? profile : previous) : [...profiles, profile])}/>}
     {dialog?.type === 'connect' && <ConnectForm profile={dialog.profile} start={start} close={() => setDialog(null)}/>}
+    {dialog?.type === 'mcp' && <McpDialog Dialog={Dialog} endpoint={mcpEndpoint} close={() => setDialog(null)}/>}
     {dialog?.type === 'appearance' && <AppearanceDialog appearance={appearance} setAppearance={updateAppearance} close={() => setDialog(null)}/>}
   </div>;
 }

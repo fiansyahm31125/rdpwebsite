@@ -20,3 +20,17 @@ Pemasangan awal mengunduh dependensi. Setelah build, aset web dan WebAssembly di
 Profil tersimpan di penyimpanan browser untuk alamat dan port tersebut. Password hanya digunakan selama sesi di memori secara default, atau dapat disimpan secara opsional di perangkat melalui **Simpan password di perangkat ini**. Pengaturan mode warna (Sistem/Gelap/Terang) dan 11 gaya tema tampilan tersedia melalui tombol **Tema** di header. Sertifikat host divalidasi terhadap trust store sistem. Untuk sertifikat self-signed, minta fingerprint SHA-256 dari admin host lewat kanal tepercaya dan masukkan ke profil. Fingerprint harus dihitung dari sertifikat RDP yang digunakan host, sebagai SHA-256 atas DER sertifikat, sebanyak 64 digit heksadesimal. Tombol **Ambil fingerprint dari host** membaca sertifikat yang ditawarkan host tanpa menggunakan kredensial RDP. Cocokkan hasilnya dengan informasi dari host atau admin sebelum memilih **Gunakan fingerprint ini**, lalu simpan profil. Jika sertifikat berganti, verifikasi fingerprint baru sebelum memperbarui profil.
 
 Terminal Rust menampilkan detail jika DNS, koneksi langsung, negosiasi keamanan, atau validasi sertifikat gagal.
+
+## Kendalikan sesi lewat agen AI (MCP)
+
+ShellCrab punya server MCP agar agen AI dapat melihat dan mengendalikan sesi RDP atau VNC yang sedang terbuka. Bawaannya mati. Klik **MCP** di header, centang **Aktifkan MCP**, lalu salin perintah yang ditampilkan ke agen AI. Server hanya mendengarkan di `127.0.0.1` (port `4180`, atau port bebas berikutnya; ubah lewat `RDPWEBSITE_MCP_PORT`) dan membutuhkan token.
+
+Agen bekerja di latar belakang: mengambil screenshot, menentukan titik, lalu mengeklik, mengetik, atau menggulir. Alatnya: `list_sessions`, `screenshot`, `click`, `move_mouse`, `drag`, `scroll`, `type_text`, dan `press_key`. Jendela ShellCrab harus tetap berjalan.
+
+Batas keamanannya:
+
+- Tidak ada alat untuk membaca profil, host, username, atau password. Port MCP hanya melayani `/mcp`.
+- Selama MCP aktif, clipboard yang memuat password koneksi tidak dikirim ke remote, karena agen dapat menempelkannya lalu membacanya.
+- Sesi menuju komputer yang menjalankan ShellCrab, serta Browser, Aplikasi Lokal, SSH, file, dan database, tidak dapat dikendalikan lewat MCP.
+- Agen dapat membaca apa pun yang tampil di layar remote.
+- Password tersimpan berada di berkas lokal tanpa enkripsi. Agen yang juga punya akses terminal atau file di komputer ini dapat membacanya tanpa lewat MCP. Untuk agen seperti itu, jangan simpan password di perangkat, atau jalankan agennya dengan akun pengguna atau komputer lain.

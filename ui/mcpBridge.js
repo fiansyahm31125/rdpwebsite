@@ -1,0 +1,259 @@
+import { useEffect, useMemo, useSyncExternalStore } from 'react';
+import { MAX_CAPTURE_EDGE, captureSize, charKeysym, collectSecrets, holdsSecret, parseKeys, toRemotePoint } from './mcpInput';
+
+const RETRY_MS = 2000;
+const ACTIVITY_MS = 4000;
+
+// Until the gateway answers, assume MCP is on so that nothing slips through.
+let state = { enabled: true, known: false, activeSession: null };
+let secrets = new Set();
+let activityTimer = null;
+const link = { socket: null, report: '' };
+const listeners = new Set();
+const remotes = new Map();
+
+function setState(patch) {
+  state = { ...state, ...patch };
+  listeners.forEach(listener => listener());
+}
+
+function subscribe(listener) {
+  listeners.add(listener);
+  return () => listeners.delete(listener);
+}
+
+export function useMcpState() {
+  return useSyncExternalStore(subscribe, () => state);
+}
+
+/** While MCP is on, an agent could paste the clipboard on the remote and read it there. */
+export function isGuardedText(text) {
+  return state.enabled && holdsSecret(text, secrets);
+}
+
+export const GUARDED_CLIPBOARD_MESSAGE = 'Clipboard berisi password koneksi, jadi tidak dikirim ke remote selama MCP aktif.';
+
+/**
+ * Puts the guard in front of everything that sends a clipboard to an RDP session, including the
+ * library's own monitoring. Returns a function that stops watching.
+ */
+export function guardRdpClipboard(session, ClipboardData, onBlocked) {
+  const send = session.onClipboardPaste.bind(session);
+  let sentSecret = false;
+  const texts = data => data.items().map(item => item.value()).filter(value => typeof value === 'string');
+  session.onClipboardPaste = (data) => {
+    const secret = texts(data).some(text => holdsSecret(text, secrets));
+    if (secret && state.enabled) {
+      onBlocked();
+      return send(new ClipboardData());
+    }
+    sentSecret = secret;
+    return send(data);
+  };
+  return subscribe(() => {
+    if (!state.enabled || !sentSecret) return;
+    sentSecret = false;
+    send(new ClipboardData()).catch(() => {});
+  });
+}
+
+/** Calls back when MCP turns on after a password had already reached the remote clipboard. */
+export function watchSentText(clear) {
+  let sentSecret = false;
+  const stop = subscribe(() => {
+    if (!state.enabled || !sentSecret) return;
+    sentSecret = false;
+    clear();
+  });
+  return { stop, sent(text) { sentSecret = holdsSecret(text, secrets); } };
+}
+
+function capture(canvas, region) {
+  const seen = captureSize(canvas.width, canvas.height);
+  let [left, top, right, bottom] = region || [0, 0, seen.width, seen.height];
+  left = Math.max(0, left);
+  top = Math.max(0, top);
+  right = Math.min(seen.width, right);
+  bottom = Math.min(seen.height, bottom);
+  if (!(right - left >= 1 && bottom - top >= 1)) return null;
+  const ratio = canvas.width / seen.width;
+  const source = [left * ratio, top * ratio, (right - left) * ratio, (bottom - top) * ratio];
+  const scale = region
+    ? Math.min(3, MAX_CAPTURE_EDGE / Math.max(source[2], source[3]))
+    : seen.width / canvas.width;
+  const picture = document.createElement('canvas');
+  picture.width = Math.max(1, Math.round(source[2] * scale));
+  picture.height = Math.max(1, Math.round(source[3] * scale));
+  const context = picture.getContext('2d', { alpha: false });
+  context.imageSmoothingQuality = 'high';
+  context.drawImage(canvas, ...source, 0, 0, picture.width, picture.height);
+  return { image: picture.toDataURL('image/jpeg', 0.88).split(',')[1], ...seen };
+}
+
+/** Errors are fixed sentences: details of a failure could carry connection data. */
+function run(remote, op) {
+  const canvas = remote.canvas();
+  if (!canvas?.width || !canvas.height) return { error: 'Layar remote belum tampil.' };
+  if (op.kind === 'capture') {
+    const data = capture(canvas, op.region);
+    return data ? { data } : { error: 'region berada di luar layar.' };
+  }
+  if (op.kind === 'pointer' || op.kind === 'wheel') {
+    const point = toRemotePoint(op.x, op.y, canvas);
+    if (!point) return { error: 'Koordinat berada di luar layar. Ambil screenshot baru.' };
+    if (op.kind === 'wheel') remote.wheel(op.direction, point);
+    else remote.pointer(op.action, op.button, point);
+    return { data: null };
+  }
+  if (op.kind === 'text') {
+    remote.text([...op.text]);
+    return { data: null };
+  }
+  if (op.kind === 'keys') {
+    const keys = parseKeys(op.keys);
+    if (!keys) return { error: 'Nama tombol tidak dikenal. Contoh: enter, ctrl+c, win+r, f5.' };
+    remote.keys(keys);
+    return { data: null };
+  }
+  return { error: 'Perintah tidak dikenal.' };
+}
+
+const BUTTONS = { left: 0, middle: 1, right: 2 };
+
+/** Input goes straight to the RDP engine, so the tab may be hidden and the user's mouse stays free. */
+export function rdpRemote({ canvas, session, backend }) {
+  const { DeviceEvent, InputTransaction } = backend;
+  const send = (events) => {
+    const transaction = new InputTransaction();
+    events.forEach(event => transaction.addEvent(event));
+    session.applyInputs(transaction);
+  };
+  return {
+    canvas,
+    pointer(action, button, { x, y }) {
+      const events = [DeviceEvent.mouseMove(x, y)];
+      if (action === 'down') events.push(DeviceEvent.mouseButtonPressed(BUTTONS[button]));
+      if (action === 'up') events.push(DeviceEvent.mouseButtonReleased(BUTTONS[button]));
+      send(events);
+    },
+    wheel(direction, { x, y }) {
+      const vertical = direction === 'up' || direction === 'down';
+      const amount = direction === 'up' || direction === 'left' ? 120 : -120;
+      send([DeviceEvent.mouseMove(x, y), DeviceEvent.wheelRotations(vertical, amount, 0)]);
+    },
+    text(characters) {
+      send(characters.flatMap((character) => {
+        const scancode = { '\n': 0x1c, '\t': 0x0f }[character];
+        return scancode
+          ? [DeviceEvent.keyPressed(scancode), DeviceEvent.keyReleased(scancode)]
+          : [DeviceEvent.unicodePressed(character), DeviceEvent.unicodeReleased(character)];
+      }));
+    },
+    keys(keys) {
+      send([
+        ...keys.map(({ scancode }) => DeviceEvent.keyPressed(scancode)),
+        ...keys.toReversed().map(({ scancode }) => DeviceEvent.keyReleased(scancode)),
+      ]);
+    },
+  };
+}
+
+const VNC_BUTTONS = { left: 1, middle: 2, right: 4 };
+const VNC_WHEEL = { up: 8, down: 16, left: 32, right: 64 };
+
+export function vncRemote({ canvas, rfb, RFB }) {
+  let held = 0;
+  const pointer = ({ x, y }, mask) => RFB.messages.pointerEvent(rfb._sock, x, y, mask);
+  return {
+    canvas,
+    pointer(action, button, point) {
+      if (action === 'down') held |= VNC_BUTTONS[button];
+      if (action === 'up') held &= ~VNC_BUTTONS[button];
+      pointer(point, held);
+    },
+    wheel(direction, point) {
+      pointer(point, held | VNC_WHEEL[direction]);
+      pointer(point, held);
+    },
+    text(characters) {
+      characters.forEach(character => rfb.sendKey(charKeysym(character), null));
+    },
+    keys(keys) {
+      keys.forEach(({ keysym, code }) => rfb.sendKey(keysym, code, true));
+      keys.toReversed().forEach(({ keysym, code }) => rfb.sendKey(keysym, code, false));
+    },
+  };
+}
+
+/** Offers a live session to the bridge; returns a function that withdraws it. */
+export function offerRemote(sessionId, remote) {
+  remotes.set(sessionId, remote);
+  return () => {
+    if (remotes.get(sessionId) === remote) remotes.delete(sessionId);
+  };
+}
+
+/** The only description of the sessions that leaves the UI for MCP. */
+function describe(sessions, statuses) {
+  return sessions
+    .filter(({ profile }) => ['rdp', 'vnc'].includes(profile.protocol || 'rdp'))
+    .map(({ id, profile }) => ({
+      id,
+      name: holdsSecret(profile.name, secrets) ? 'Tanpa nama' : String(profile.name || ''),
+      protocol: profile.protocol || 'rdp',
+      connected: statuses[id] === 'Terhubung',
+      viewOnly: Boolean(profile.viewOnly),
+      host: String(profile.host || ''),
+    }));
+}
+
+export function useMcpBridge({ url, active, profiles, sessions, statuses }) {
+  useMemo(() => {
+    secrets = collectSecrets([...profiles, ...sessions, ...sessions.map(session => session.profile)]);
+  }, [profiles, sessions]);
+  const report = JSON.stringify({ type: 'sessions', sessions: describe(sessions, statuses) });
+
+  useEffect(() => {
+    link.report = report;
+    if (link.socket?.readyState === WebSocket.OPEN) link.socket.send(report);
+  }, [report]);
+
+  useEffect(() => {
+    if (!active) {
+      setState({ enabled: false, known: true });
+      return undefined;
+    }
+    let closed = false;
+    let retry = null;
+    const connect = () => {
+      const socket = new WebSocket(url);
+      link.socket = socket;
+      socket.onopen = () => socket.send(link.report);
+      socket.onmessage = ({ data }) => {
+        const message = JSON.parse(data);
+        if (message.type === 'state') {
+          setState({ enabled: Boolean(message.enabled), known: true });
+        } else if (message.type === 'command') {
+          let result = { error: 'Perintah gagal dijalankan pada sesi ini.' };
+          try {
+            const remote = remotes.get(message.session);
+            result = remote ? run(remote, message.op) : { error: 'Sesi belum terhubung.' };
+          } catch {}
+          socket.send(JSON.stringify({ type: 'result', id: message.id, ...result }));
+          clearTimeout(activityTimer);
+          activityTimer = setTimeout(() => setState({ activeSession: null }), ACTIVITY_MS);
+          if (state.activeSession !== message.session) setState({ activeSession: message.session });
+        }
+      };
+      socket.onclose = () => {
+        if (!closed) retry = setTimeout(connect, RETRY_MS);
+      };
+    };
+    connect();
+    return () => {
+      closed = true;
+      clearTimeout(retry);
+      link.socket?.close();
+    };
+  }, [url, active]);
+}
