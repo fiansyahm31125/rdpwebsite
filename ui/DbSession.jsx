@@ -20,6 +20,8 @@ import {
   Zap,
 } from 'lucide-react';
 import { protocolBadge, protocolOf } from './protocols';
+import { offerRemote } from './mcpBridge';
+import { looksReadOnlySql } from './mcpInput';
 
 function gatewayUrl(path) {
   return new URL(path, window.__RDP_GATEWAY__ || location.href);
@@ -488,6 +490,73 @@ export function DbSession({ session, visible, update, focusMode, onToggleFocus }
       setSqlRunning(false);
     }
   };
+
+  // MCP: functions run against this component's database session (keyed by session.id on the
+  // gateway). Connection settings live in connectDb above and are never part of a call; a
+  // read-only profile also refuses writing SQL here, on top of the gateway's own check.
+  useEffect(() => {
+    if (status !== 'Terhubung') return undefined;
+    const postDb = async (path, body) => {
+      const resp = await fetch(gatewayUrl(path), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sessionId: session.id, ...body }),
+      });
+      if (!resp.ok) throw new Error((await resp.text()).trim() || 'Permintaan database gagal.');
+      return resp.json();
+    };
+    const shapeResult = (data) => ({
+      columns: data.columns || [],
+      rows: (data.rows || []).slice(0, 100),
+      totalRows: data.totalRows ?? null,
+      truncated: Boolean(data.truncated) || (data.rows || []).length > 100,
+      message: data.message || null,
+      durationMs: data.durationMs ?? null,
+    });
+    return offerRemote(session.id, {
+      async call(fn, args) {
+        if (fn === 'db.tables') {
+          return refreshSchema();
+        }
+        if (fn === 'db.query') {
+          const sql = String(args.sql || '').trim();
+          if (!sql) throw new Error('sql wajib diisi.');
+          if (sql.length > 20000) throw new Error('sql terlalu panjang.');
+          if (readOnly && !looksReadOnlySql(sql)) {
+            throw new Error('Profil database ini read-only, jadi query yang mengubah data ditolak.');
+          }
+          const data = await postDb('/api/db/query', { sql });
+          setActiveResult(data);
+          setResultSource('sql');
+          pushLog(sql.split(/\s+/).slice(0, 6).join(' '), data.message || `${data.rows?.length ?? 0} row(s) returned`, data.durationMs);
+          if (data.message && data.columns?.length === 0) {
+            await refreshSchema().catch(() => {});
+          }
+          return shapeResult(data);
+        }
+        if (fn === 'db.page') {
+          const schema = String(args.schema || '');
+          const table = String(args.table || '');
+          if (!schema || !table) throw new Error('schema dan table wajib diisi.');
+          const offset = Math.max(0, Math.floor(Number(args.offset) || 0));
+          const limit = Math.min(1000, Math.max(1, Math.floor(Number(args.limit) || rowLimit)));
+          const data = await postDb('/api/db/page', { schema, table, offset, limit });
+          setActiveResult(data);
+          setResultSource('table');
+          setPageOffset(offset);
+          return shapeResult(data);
+        }
+        if (fn === 'db.use_schema') {
+          const schema = String(args.schema || '');
+          if (!schema) throw new Error('schema wajib diisi.');
+          await postDb('/api/db/use-schema', { schema });
+          setActiveSchema(schema);
+          return { activeSchema: schema };
+        }
+        throw new Error(`Fungsi "${fn}" tidak dikenal untuk sesi database.`);
+      },
+    });
+  }, [status, session.id, readOnly, refreshSchema, pushLog, rowLimit]);
 
   const pkColumn = useMemo(
     () => selectedTable?.columns?.find(c => c.pk)?.name || '',

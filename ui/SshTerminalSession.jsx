@@ -16,6 +16,7 @@ import {
   Terminal as TerminalIcon,
 } from 'lucide-react';
 import { destination } from './protocols';
+import { offerRemote } from './mcpBridge';
 
 const MOBILE_SHORTCUT_KEYS = [
   { label: 'Esc', seq: '\x1b', title: 'Escape' },
@@ -95,6 +96,61 @@ export function SshTerminalSession({ session, visible, update, focusMode, onTogg
     setBanner(text);
     bannerTimerRef.current = setTimeout(() => setBanner(''), 2400);
   }, []);
+
+  // MCP: the agent calls these functions on the already-connected terminal; the SSH settings
+  // (host, username, password) never leave this component.
+  const readTerminalText = React.useCallback((maxLines) => {
+    const term = termRef.current;
+    if (!term) return '';
+    const buffer = term.buffer.active;
+    const lines = [];
+    for (let index = 0; index < buffer.length; index += 1) {
+      lines.push(buffer.getLine(index)?.translateX(true) ?? '');
+    }
+    while (lines.length && !lines.at(-1)) lines.pop();
+    return lines.slice(-maxLines).join('\n');
+  }, []);
+
+  useEffect(() => {
+    if (!live) return undefined;
+    return offerRemote(session.id, {
+      async call(fn, args) {
+        const ws = wsRef.current;
+        const sendInput = (data) => {
+          if (!ws || ws.readyState !== WebSocket.OPEN) throw new Error('Terminal SSH belum terhubung.');
+          ws.send(JSON.stringify({ type: 'input', data }));
+        };
+        if (fn === 'ssh.write') {
+          const text = String(args.text || '');
+          if (!text) throw new Error('text wajib diisi.');
+          if (text.length > 5000) throw new Error('text melebihi 5000 karakter.');
+          sendInput(text + (args.enter === false ? '' : '\r'));
+          return { ok: true };
+        }
+        if (fn === 'ssh.read') {
+          const lines = Math.min(500, Math.max(1, Number(args.lines) || 100));
+          return { text: readTerminalText(lines) };
+        }
+        if (fn === 'ssh.exec') {
+          const command = String(args.command || '').trim();
+          if (!command) throw new Error('command wajib diisi.');
+          if (command.length > 1000) throw new Error('command terlalu panjang.');
+          const waitMs = Math.min(10000, Math.max(100, Number(args.waitMs) || 1500));
+          const before = readTerminalText(5000).split('\n').length;
+          sendInput(`${command}\r`);
+          await new Promise(resolve => setTimeout(resolve, waitMs));
+          const after = readTerminalText(5000).split('\n');
+          const delta = after.slice(before);
+          return { command, text: (delta.some(line => line.trim()) ? delta : after.slice(-100)).join('\n') };
+        }
+        if (fn === 'ssh.clear') {
+          termRef.current?.clear();
+          return { ok: true };
+        }
+        throw new Error(`Fungsi "${fn}" tidak dikenal untuk terminal SSH.`);
+      },
+    });
+  }, [live, session.id, readTerminalText]);
 
   const sendShortcutKey = React.useCallback((seq) => {
     const ws = wsRef.current;

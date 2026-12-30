@@ -3,6 +3,7 @@ import { Expand, LayoutGrid, RefreshCw, RotateCcw } from 'lucide-react';
 import { ChromeCdpSession } from './ChromeCdpSession';
 import { ZoomControl } from './ZoomControl';
 import { DEFAULT_ZOOM, computeZoomedSize, normalizeZoom } from './zoom';
+import { offerRemote } from './mcpBridge';
 
 function gatewayUrl(path) {
   return new URL(path, window.__RDP_GATEWAY__ || location.href);
@@ -296,6 +297,116 @@ export function AppWindowSession({
     if (!ws || ws.readyState !== WebSocket.OPEN) return;
     ws.send(JSON.stringify(payload));
   };
+
+  // MCP (non-CDP mode): the screen adapter reuses the same input messages as the user's own
+  // pointer/keyboard, and app.* functions act on the window list this component already loaded.
+  // In CDP mode the embedded browser session registers itself under this session id instead.
+  useEffect(() => {
+    if (isCdpMode || status !== 'Terhubung') return undefined;
+    const fraction = (point) => {
+      const canvas = canvasRef.current;
+      if (!canvas?.width || !canvas.height) return null;
+      return {
+        x: Math.min(1, Math.max(0, point.x / canvas.width)),
+        y: Math.min(1, Math.max(0, point.y / canvas.height)),
+      };
+    };
+    const keyNameOf = (code) => String(code || '')
+      .replace(/^Key/, '').replace(/^Digit/, '')
+      .replace(/^Arrow/, 'Arrow');
+    const remote = {
+      canvas: () => canvasRef.current,
+      pointer(action, button, point) {
+        const at = fraction(point);
+        if (!at) return;
+        if (action === 'down') sendInput({ type: 'mouseDown', ...at, button });
+        else if (action === 'up') sendInput({ type: 'mouseUp', ...at, button });
+        else sendInput({ type: 'mouseMove', ...at });
+      },
+      wheel(direction, point) {
+        const at = fraction(point);
+        if (!at) return;
+        const vertical = direction === 'up' || direction === 'down';
+        const amount = direction === 'up' || direction === 'left' ? -100 : 100;
+        sendInput({ type: 'wheel', ...at, deltaX: vertical ? 0 : amount, deltaY: vertical ? amount : 0 });
+      },
+      text(characters) {
+        let run = '';
+        const flush = () => {
+          if (run) sendInput({ type: 'text', text: run });
+          run = '';
+        };
+        for (const character of characters) {
+          if (character === '\n' || character === '\t') {
+            flush();
+            const key = character === '\n' ? 'Enter' : 'Tab';
+            sendInput({ type: 'keyDown', key, code: key });
+            sendInput({ type: 'keyUp', key, code: key });
+          } else {
+            run += character;
+          }
+        }
+        flush();
+      },
+      keys(keys) {
+        const flags = (item) => ({
+          ctrl: item.code === 'ControlLeft',
+          alt: item.code === 'AltLeft',
+          meta: item.code === 'MetaLeft',
+        });
+        for (const item of keys) {
+          const key = keyNameOf(item.code);
+          sendInput({ type: 'keyDown', key, code: item.code, ...flags(item) });
+        }
+        for (const item of [...keys].reverse()) {
+          const key = keyNameOf(item.code);
+          sendInput({ type: 'keyUp', key, code: item.code, ...flags(item) });
+        }
+      },
+      async call(fn, args) {
+        if (fn === 'app.windows') {
+          const resp = await fetch(gatewayUrl('/api/app/windows'));
+          if (!resp.ok) throw new Error((await resp.text()).trim() || 'Gagal membaca daftar aplikasi.');
+          const data = await resp.json();
+          return {
+            windows: (Array.isArray(data.windows) ? data.windows : []).map(w => ({
+              hwnd: w.hwnd,
+              title: w.title || '',
+              processName: w.processName || '',
+              isElectron: Boolean(w.isElectron),
+              minimized: Boolean(w.minimized),
+            })),
+          };
+        }
+        if (fn === 'app.select') {
+          const hwnd = String(args.hwnd || '');
+          if (!hwnd || !windows.some(w => String(w.hwnd) === hwnd)) {
+            throw new Error('Jendela tidak ada di daftar. Ambil daftarnya dengan app.windows.');
+          }
+          setSelectedHwnd(hwnd);
+          return { hwnd };
+        }
+        if (fn === 'app.restore') {
+          const hwnd = String(args.hwnd || selectedHwnd || '');
+          if (!hwnd) throw new Error('hwnd wajib diisi.');
+          const resp = await fetch(gatewayUrl('/api/app/restore'), {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ hwnd }),
+          });
+          if (!resp.ok) throw new Error((await resp.text()).trim() || 'Gagal memulihkan jendela.');
+          await loadWindows();
+          return { ok: true, hwnd };
+        }
+        if (fn === 'app.refresh') {
+          await loadWindows();
+          return { ok: true };
+        }
+        throw new Error(`Fungsi "${fn}" tidak dikenal untuk aplikasi lokal. Pakai mode CDP untuk fungsi browser.`);
+      },
+    };
+    return offerRemote(session.id, remote);
+  }, [isCdpMode, status, session.id, windows, selectedHwnd, loadWindows]);
 
   const normCoords = (event) => {
     const canvas = canvasRef.current;

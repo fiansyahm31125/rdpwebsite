@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { TILE, captureSize, changedAreas, changedTiles, charKeysym, collectSecrets, holdsSecret, parseKeys, toRemotePoint } from './mcpInput.js';
+import { TILE, captureSize, changedAreas, changedTiles, charKeysym, collectSecrets, holdsSecret, looksReadOnlySql, parseKeys, scrubSecrets, toRemotePoint } from './mcpInput.js';
 
 test('key combinations map to scancodes and keysyms', () => {
   assert.deepEqual(parseKeys('Ctrl+Shift+Esc').map(k => k.scancode), [0x1d, 0x2a, 0x01]);
@@ -37,6 +37,25 @@ test('credentials are recognised in clipboard text', () => {
   assert.ok(!holdsSecret('abcdef', secrets));
   assert.ok(!holdsSecret('PC Kantor', secrets));
   assert.ok(!holdsSecret('', secrets));
+});
+
+test('function results are scrubbed of credential values', () => {
+  const secrets = collectSecrets([{ password: 'Rahasia-1', savedSshPassword: 'abc' }]);
+  assert.deepEqual(
+    scrubSecrets({ text: 'login Rahasia-1 selesai', password: 'apapun', rows: [['abc'], ['biasa']] }, secrets),
+    { text: 'login ••• selesai', password: '•••', rows: [['•••'], ['biasa']] },
+  );
+  assert.equal(scrubSecrets('abcabc', secrets), 'abcabc');
+  assert.equal(scrubSecrets(42, secrets), 42);
+  assert.deepEqual(scrubSecrets({ a: 1 }, new Set()), { a: 1 });
+});
+
+test('read-only SQL is recognised by its first keyword', () => {
+  assert.ok(looksReadOnlySql('SELECT * FROM t'));
+  assert.ok(looksReadOnlySql(' -- catatan\n/* lagi */ with x as (select 1) select * from x'));
+  assert.ok(!looksReadOnlySql('UPDATE t SET a = 1'));
+  assert.ok(!looksReadOnlySql('-- catatan lalu berhenti'));
+  assert.ok(!looksReadOnlySql(''));
 });
 
 test('only changed parts of the screen are sent', () => {

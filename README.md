@@ -23,16 +23,16 @@ Terminal Rust menampilkan detail jika DNS, koneksi langsung, negosiasi keamanan,
 
 ## Kendalikan sesi lewat agen AI (MCP)
 
-ShellCrab punya server MCP agar agen AI dapat melihat dan mengendalikan sesi RDP atau VNC yang sedang terbuka. Bawaannya mati. Klik **MCP** di header, centang **Aktifkan MCP**, lalu salin perintah yang ditampilkan ke agen AI. Server hanya mendengarkan di `127.0.0.1` (port `4180`, atau port bebas berikutnya; ubah lewat `RDPWEBSITE_MCP_PORT`) dan membutuhkan token.
+ShellCrab punya server MCP agar agen AI dapat melihat dan mengendalikan semua sesi yang sedang terbuka (RDP, VNC, Browser, Aplikasi Lokal, SSH, file, dan database). Bawaannya mati. Klik **MCP** di header, centang **Aktifkan MCP**, lalu salin perintah yang ditampilkan ke agen AI. Server hanya mendengarkan di `127.0.0.1` (port `4180`, atau port bebas berikutnya; ubah lewat `RDPWEBSITE_MCP_PORT`) dan membutuhkan token.
 
-Agen bekerja di latar belakang: mengambil screenshot, menentukan titik, lalu mengeklik, mengetik, atau menggulir. Alatnya `list_sessions`, `screenshot`, dan `act`. Jendela ShellCrab harus tetap berjalan.
+Agen bekerja di latar belakang. Sesi berlayar (RDP, VNC, Browser, Aplikasi Lokal) dikendalikan lewat screenshot `list_sessions`, `screenshot`, dan `act`: mengambil screenshot, menentukan titik, lalu mengeklik, mengetik, atau menggulir. Sesi lain tidak punya layar dan dikendalikan dengan memanggil fungsi sesi itu lewat alat `call_function` — misalnya `ssh.exec`/`ssh.write`/`ssh.read` untuk terminal SSH, `files.list`/`files.read`/`files.write`/`files.mkdir`/`files.rename`/`files.delete` untuk file, `db.tables`/`db.query`/`db.page`/`db.use_schema` untuk database, serta `browser.navigate`/`browser.tabs`/`browser.evaluate` dan `app.windows`/`app.select` untuk Browser dan Aplikasi Lokal. Daftar fungsi tiap sesi ditampilkan `list_sessions`. Jendela ShellCrab harus tetap berjalan.
 
 Agar hemat token dan cepat, satu panggilan `act` dapat memuat banyak langkah, menunggu sampai layar tenang, lalu hanya mengirim bagian layar yang berubah. `screenshot` dengan `region` memperlihatkan satu area pada resolusi asli untuk membaca teks kecil.
 
 Batas keamanannya:
 
-- Tidak ada alat untuk membaca profil, host, username, atau password. Port MCP hanya melayani `/mcp`.
+- Tidak ada alat untuk membaca profil, host, username, password, token, atau kunci privat, dan tidak ada field untuk itu pada laporan sesi. `call_function` menolak argumen berbentuk kredensial atau alamat koneksi di tingkat mana pun. Fungsi selalu berjalan pada sesi yang sudah terhubung di dalam komponen UI, jadi password yang di-setting (mis. pada profil SSH) tidak pernah dikirim ke atau diminta dari agen. Nilai password yang terdeteksi juga disaring dari hasil fungsi. Port MCP hanya melayani `/mcp`.
 - Selama MCP aktif, clipboard yang memuat password koneksi tidak dikirim ke remote, karena agen dapat menempelkannya lalu membacanya.
-- Sesi menuju komputer yang menjalankan ShellCrab, serta Browser, Aplikasi Lokal, SSH, file, dan database, tidak dapat dikendalikan lewat MCP.
-- Agen dapat membaca apa pun yang tampil di layar remote.
+- Navigasi browser lewat MCP hanya mengizinkan `http://`/`https://` (bukan `file://` atau `chrome://`), dan query database pada profil read-only ditolak bila mengubah data (gateway juga menegakkannya).
+- Agen dapat membaca apa pun yang ada di dalam sesi yang terbuka: layar remote, isi terminal dan file, serta data database. Untuk Browser dan Aplikasi Lokal di komputer ini, agen hanya mengendalikan tab/jendela yang sedang terhubung, tetapi di dalamnya ia tetap dapat membuka halaman atau berkas lewat fungsi aplikasi itu sendiri. Aktifkan MCP hanya saat sesi yang memang ingin dikendalikan sedang terbuka.
 - Password tersimpan berada di berkas lokal tanpa enkripsi. Agen yang juga punya akses terminal atau file di komputer ini dapat membacanya tanpa lewat MCP. Untuk agen seperti itu, jangan simpan password di perangkat, atau jalankan agennya dengan akun pengguna atau komputer lain.

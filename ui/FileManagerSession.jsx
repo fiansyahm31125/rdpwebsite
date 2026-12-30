@@ -39,6 +39,7 @@ import {
   transferRetryDelayMs,
   validateRemoteEntryName,
 } from './protocols';
+import { offerRemote } from './mcpBridge';
 
 // Longer listings only mount the rows near the viewport.
 const WINDOW_MIN_ROWS = 150;
@@ -200,6 +201,8 @@ export function FileManagerSession({ session, visible, update, focusMode, onTogg
   pausedTransferRef.current = pausedTransfer;
 
   const live = status === 'Terhubung';
+  const currentPathRef = useRef(currentPath);
+  currentPathRef.current = currentPath;
 
   const buildConnectPayload = React.useCallback(() => ({
     protocol: proto,
@@ -328,6 +331,122 @@ export function FileManagerSession({ session, visible, update, focusMode, onTogg
       if (seq === listSeqRef.current) setLoading(false);
     }
   }, [proto, showBanner]);
+
+  // MCP: functions run on this component's own file session. The connection token stays in
+  // tokenRef and is never part of a call or a result.
+  useEffect(() => {
+    if (!live) return undefined;
+    const apiPost = async (path, body) => {
+      const token = tokenRef.current;
+      if (!token) throw new Error('Sesi file belum terhubung.');
+      const resp = await fetch(gatewayUrl(path), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token, ...body }),
+      });
+      if (!resp.ok) throw new Error((await resp.text()).trim() || 'Permintaan file gagal.');
+      return resp.json();
+    };
+    const listFolder = async (target) => {
+      const data = await apiPost('/api/files/list', { path: target });
+      return {
+        path: data.path ?? target,
+        truncated: Boolean(data.truncated),
+        entries: (Array.isArray(data.entries) ? data.entries : []).slice(0, 500)
+          .map(({ name, path: entryPath, isDir, size, modifiedMs }) => ({ name, path: entryPath, isDir, size, modifiedMs })),
+      };
+    };
+    const entryIsDir = async (entryPath, supplied) => {
+      if (typeof supplied === 'boolean') return supplied;
+      const parent = parentRemotePath(entryPath, proto);
+      const listing = await listFolder(parent);
+      const found = listing.entries.find(entry => entry.path === entryPath);
+      if (!found) throw new Error('Item tidak ditemukan di folder induknya.');
+      return found.isDir;
+    };
+    return offerRemote(session.id, {
+      async call(fn, args) {
+        if (fn === 'files.list') {
+          const target = args.path || currentPathRef.current;
+          const raw = await apiPost('/api/files/list', { path: target });
+          const resolved = raw.path ?? target;
+          // Keep the visible folder in step with what the agent is shown.
+          setCurrentPath(resolved);
+          setPathInput(proto === 's3' ? `/${resolved}` : resolved);
+          setEntries(Array.isArray(raw.entries) ? raw.entries : []);
+          setTruncated(Boolean(raw.truncated));
+          return {
+            path: resolved,
+            truncated: Boolean(raw.truncated),
+            entries: (Array.isArray(raw.entries) ? raw.entries : []).slice(0, 500)
+              .map(({ name, path: entryPath, isDir, size, modifiedMs }) => ({ name, path: entryPath, isDir, size, modifiedMs })),
+          };
+        }
+        if (fn === 'files.read') {
+          const entryPath = String(args.path || '');
+          if (!entryPath) throw new Error('path wajib diisi.');
+          const token = tokenRef.current;
+          if (!token) throw new Error('Sesi file belum terhubung.');
+          const resp = await fetch(gatewayUrl('/api/files/download'), {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ token, path: entryPath }),
+          });
+          if (!resp.ok) throw new Error((await resp.text()).trim() || 'Gagal membaca file.');
+          const blob = await resp.blob();
+          if (blob.size > 1024 * 1024) {
+            throw new Error(`File terlalu besar untuk dibaca lewat MCP (${blob.size} byte). Unduh lewat UI.`);
+          }
+          return { path: entryPath, size: blob.size, text: (await blob.text()).slice(0, 100000) };
+        }
+        if (fn === 'files.write') {
+          const fullPath = String(args.path || '');
+          const text = String(args.text ?? '');
+          if (!fullPath) throw new Error('path wajib diisi.');
+          if (text.length > 1024 * 1024) throw new Error('text melebihi 1 MB.');
+          const slash = fullPath.replace(/\\+/g, '/').lastIndexOf('/');
+          const name = validateRemoteEntryName(slash >= 0 ? fullPath.slice(slash + 1) : fullPath);
+          if (!name) throw new Error('Nama file dalam path tidak valid.');
+          const dir = slash > 0 ? fullPath.slice(0, slash) : (proto === 's3' ? '' : currentPathRef.current);
+          const token = tokenRef.current;
+          if (!token) throw new Error('Sesi file belum terhubung.');
+          await postFileUpload(token, dir, new File([text], name, { type: 'text/plain' }));
+          await loadDirectory(currentPathRef.current).catch(() => {});
+          return { path: joinRemotePath(dir, name, proto), size: text.length };
+        }
+        if (fn === 'files.mkdir') {
+          const name = validateRemoteEntryName(args.name || '');
+          if (!name) throw new Error('Nama folder tidak valid.');
+          const data = await apiPost('/api/files/mkdir', { path: args.path || currentPathRef.current, name });
+          await loadDirectory(currentPathRef.current).catch(() => {});
+          return data;
+        }
+        if (fn === 'files.rename') {
+          const entryPath = String(args.path || '');
+          const newName = validateRemoteEntryName(args.newName || '');
+          if (!entryPath || !newName) throw new Error('path dan newName wajib diisi dengan benar.');
+          const data = await apiPost('/api/files/rename', {
+            from: entryPath,
+            newName,
+            isDir: await entryIsDir(entryPath, args.isDir),
+          });
+          await loadDirectory(currentPathRef.current).catch(() => {});
+          return data;
+        }
+        if (fn === 'files.delete') {
+          const entryPath = String(args.path || '');
+          if (!entryPath) throw new Error('path wajib diisi.');
+          const data = await apiPost('/api/files/delete', {
+            path: entryPath,
+            isDir: await entryIsDir(entryPath, args.isDir),
+          });
+          await loadDirectory(currentPathRef.current).catch(() => {});
+          return data;
+        }
+        throw new Error(`Fungsi "${fn}" tidak dikenal untuk file manager.`);
+      },
+    });
+  }, [live, loadDirectory, proto, session.id]);
 
   useEffect(() => {
     let cancelled = false;

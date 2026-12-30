@@ -10,7 +10,7 @@ export function McpButton({ sessions, onOpen }) {
     type="button"
     className={'sidebar-toggle' + (on ? ' active' : '') + (name ? ' mcp-busy' : '')}
     onClick={onOpen}
-    title={on ? 'MCP aktif: agen AI dapat melihat dan mengendalikan sesi RDP/VNC yang terbuka' : 'Izinkan agen AI mengendalikan sesi RDP/VNC lewat MCP'}
+    title={on ? 'MCP aktif: agen AI dapat melihat dan mengendalikan semua sesi yang terbuka' : 'Izinkan agen AI mengendalikan semua sesi lewat MCP'}
   >
     <Bot size={15} aria-hidden="true"/>
     <span>{name ? `AI: ${name}` : 'MCP'}</span>
@@ -71,13 +71,13 @@ export function McpDialog({ Dialog, endpoint, close }) {
   };
 
   const enabled = Boolean(status?.enabled);
-  return <Dialog title="MCP" subtitle="Izinkan agen AI melihat dan mengendalikan sesi RDP/VNC yang terbuka." close={close}>
+  return <Dialog title="MCP" subtitle="Izinkan agen AI melihat dan mengendalikan semua sesi yang terbuka." close={close}>
     <div className="appearance-dialog">
       <label className="checkbox-field appearance-toggle">
         <input type="checkbox" checked={enabled} disabled={busy || !status} onChange={event => change({ enabled: event.target.checked })}/>
         <span>Aktifkan MCP</span>
       </label>
-      <p className="appearance-hint">AI bekerja lewat screenshot, klik, dan ketikan di latar belakang. Password koneksi tidak tersedia di MCP dan ditahan dari clipboard remote. AI tetap bisa membaca apa pun yang tampil di layar remote.</p>
+      <p className="appearance-hint">AI bekerja lewat screenshot, klik, dan ketikan di latar belakang untuk sesi berlayar, dan dengan memanggil fungsi sesi (terminal SSH, file, database, browser) untuk sesi lainnya. Pengaturan koneksi — host, username, password — tidak tersedia di MCP: fungsi berjalan pada sesi yang sudah terhubung dan argumen berisi kredensial ditolak. Password yang terdeteksi juga ditahan dari clipboard remote dan disaring dari hasil fungsi. AI tetap bisa membaca apa pun yang ada di dalam sesi yang terbuka (layar, isi terminal/file, data database), jadi aktifkan hanya saat sesi yang ingin dikendalikan sedang terbuka.</p>
       {enabled && <>
         <CopyField label="Perintah Claude Code" value={`claude mcp add --transport http shellcrab ${status.url} --header "Authorization: Bearer ${status.token}"`}/>
         <CopyField label="URL" value={status.url}/>

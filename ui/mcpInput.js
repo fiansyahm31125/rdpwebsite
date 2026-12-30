@@ -124,6 +124,57 @@ export function holdsSecret(text, secrets) {
   return false;
 }
 
+const SECRET_KEY_SET = new Set(SECRET_FIELDS.map(field => field.toLowerCase()));
+
+/**
+ * Replaces credential values anywhere in a function result before it leaves for the agent:
+ * a terminal echoing the password it was handed, a database row holding one, a download path.
+ * Values under credential-shaped keys are dropped wholesale; longer secrets are replaced inside
+ * longer texts, while a short secret only counts when it is the whole value.
+ */
+export function scrubSecrets(value, secrets) {
+  if (!secrets?.size) return value;
+  const long = [...secrets].filter(secret => secret.length >= 4).sort((a, b) => b.length - a.length);
+  const scrubText = (text) => {
+    let out = text;
+    for (const secret of long) out = out.split(secret).join('•••');
+    return secrets.has(normalize(out)) ? '•••' : out;
+  };
+  const walk = (item) => {
+    if (typeof item === 'string') return scrubText(item);
+    if (Array.isArray(item)) return item.map(walk);
+    if (item && typeof item === 'object') {
+      return Object.fromEntries(Object.entries(item).map(([key, entry]) => [
+        key,
+        SECRET_KEY_SET.has(key.toLowerCase()) ? '•••' : walk(entry),
+      ]));
+    }
+    return item;
+  };
+  return walk(value);
+}
+
+const READ_ONLY_SQL = new Set(['select', 'with', 'explain', 'pragma', 'show', 'describe', 'desc']);
+
+/** First keyword decides, skipping leading `--`/`/*` comments. The gateway enforces read-only too. */
+export function looksReadOnlySql(sql) {
+  let rest = String(sql || '').trim();
+  for (;;) {
+    rest = rest.trimStart();
+    if (rest.startsWith('--')) {
+      const at = rest.indexOf('\n');
+      if (at < 0) return false;
+      rest = rest.slice(at + 1);
+    } else if (rest.startsWith('/*')) {
+      const at = rest.indexOf('*/');
+      if (at < 0) return false;
+      rest = rest.slice(at + 2);
+    } else break;
+  }
+  const first = rest.split(/[^A-Za-z0-9_]/, 1)[0].toLowerCase();
+  return READ_ONLY_SQL.has(first);
+}
+
 /** Marks the tiles that differ between two RGBA pictures, ignoring faint compression noise. */
 export function changedTiles(before, after, width, height) {
   const columns = Math.ceil(width / TILE);

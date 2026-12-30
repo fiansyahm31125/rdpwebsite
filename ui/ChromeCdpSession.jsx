@@ -16,6 +16,7 @@ import {
 import { ZoomControl } from './ZoomControl';
 import { AFTER_INPUT_DELAYS_MS, IDLE_AFTER_INPUT_MS, fitWithin, needsSnapshot, reconnectDelayMs } from './cdpFrames';
 import { browserKindOf } from './protocols';
+import { offerRemote } from './mcpBridge';
 import { DEFAULT_ZOOM, normalizeZoom } from './zoom';
 
 function gatewayUrl(path) {
@@ -204,6 +205,10 @@ export function ChromeCdpSession({
   // Which tab to come back to: a failed attempt clears the active one.
   const lastTargetIdRef = useRef('');
   if (activeTargetId) lastTargetIdRef.current = activeTargetId;
+  const targetsRef = useRef(targets);
+  targetsRef.current = targets;
+  const activeTargetIdRef = useRef(activeTargetId);
+  activeTargetIdRef.current = activeTargetId;
   const [refreshingTabs, setRefreshingTabs] = useState(false);
   const [banner, setBanner] = useState(null);
 
@@ -1018,6 +1023,166 @@ export function ChromeCdpSession({
       }
     } catch {}
   };
+
+  // MCP: the screen adapter drives the page over CDP (canvas pixels scaled to device pixels),
+  // and browser.* functions run on the tab this component is already attached to. Navigating is
+  // limited to http(s): a file:// or chrome:// page could reach this computer's own files.
+  useEffect(() => {
+    if (!live) return undefined;
+    const toDevice = (point) => {
+      const canvas = canvasRef.current;
+      const meta = frameMetaRef.current;
+      if (!canvas?.width || !canvas.height) return null;
+      return {
+        x: Math.round(point.x * (meta.deviceWidth || canvas.width) / canvas.width),
+        y: Math.round(point.y * (meta.deviceHeight || canvas.height) / canvas.height),
+      };
+    };
+    const httpUrl = (raw) => {
+      const url = normalizeAddressInput(String(raw || ''));
+      if (!/^https?:\/\//i.test(url) && url !== 'about:blank') {
+        throw new Error('URL harus diawali http:// atau https://. file:// dan chrome:// tidak diizinkan lewat MCP.');
+      }
+      return url;
+    };
+    const historyStep = async (delta) => {
+      const history = await sendCdp('Page.getNavigationHistory');
+      const idx = Number(history?.currentIndex);
+      const entries = Array.isArray(history?.entries) ? history.entries : [];
+      const nextEntry = entries[idx + delta];
+      if (nextEntry?.id !== undefined) {
+        await sendCdp('Page.navigateToHistoryEntry', { entryId: nextEntry.id });
+        return { moved: true };
+      }
+      return { moved: false };
+    };
+    const remote = {
+      canvas: () => canvasRef.current,
+      pointer(action, button, point) {
+        const at = toDevice(point);
+        if (!at) return;
+        const type = action === 'down' ? 'mousePressed' : action === 'up' ? 'mouseReleased' : 'mouseMoved';
+        sendCdpFireAndForget('Input.dispatchMouseEvent', {
+          type,
+          ...at,
+          button: action === 'move' ? 'none' : button,
+          buttons: action === 'down' ? 1 : 0,
+          clickCount: action === 'move' ? 0 : 1,
+        });
+      },
+      wheel(direction, point) {
+        const at = toDevice(point);
+        if (!at) return;
+        const vertical = direction === 'up' || direction === 'down';
+        const amount = direction === 'up' || direction === 'left' ? -100 : 100;
+        sendCdpFireAndForget('Input.dispatchMouseEvent', {
+          type: 'mouseWheel',
+          ...at,
+          deltaX: vertical ? 0 : amount,
+          deltaY: vertical ? amount : 0,
+        });
+      },
+      text(characters) {
+        const text = characters.join('');
+        if (text) sendCdp('Input.insertText', { text }).catch(() => {});
+      },
+      keys(keys) {
+        const MODIFIERS = { ControlLeft: 2, AltLeft: 1, ShiftLeft: 8, MetaLeft: 4 };
+        const modifiers = keys.reduce((mask, item) => mask | (MODIFIERS[item.code] || 0), 0);
+        const nameOf = (code) => String(code || '')
+          .replace(/^Key/, '').replace(/^Digit/, '');
+        const main = [...keys].reverse().find(item => !MODIFIERS[item.code]) || keys.at(-1);
+        if (!main) return;
+        const keyName = nameOf(main.code);
+        const printable = keyName.length === 1 && !modifiers;
+        const params = {
+          key: keyName === 'Space' ? ' ' : keyName,
+          code: main.code,
+          modifiers,
+          windowsVirtualKeyCode: resolveVirtualKeyCode({ key: keyName, code: main.code }),
+          nativeVirtualKeyCode: resolveVirtualKeyCode({ key: keyName, code: main.code }),
+        };
+        sendCdpFireAndForget('Input.dispatchKeyEvent', {
+          ...params,
+          type: printable || keyName === 'Enter' ? 'keyDown' : 'rawKeyDown',
+          text: printable ? keyName : (keyName === 'Enter' ? '\r' : ''),
+          unmodifiedText: printable ? keyName : (keyName === 'Enter' ? '\r' : ''),
+        });
+        sendCdpFireAndForget('Input.dispatchKeyEvent', { ...params, type: 'keyUp' });
+      },
+      async call(fn, args) {
+        if (fn === 'browser.navigate') {
+          const url = httpUrl(args.url);
+          await sendCdp('Page.navigate', { url });
+          return { url };
+        }
+        if (fn === 'browser.tabs') {
+          return {
+            activeTargetId: activeTargetIdRef.current,
+            tabs: targetsRef.current.map(item => ({ id: item.id, title: item.title || '', url: item.url || '' })),
+          };
+        }
+        if (fn === 'browser.new_tab') {
+          const url = args.url ? httpUrl(args.url) : 'https://www.google.com';
+          const resp = await fetch(gatewayUrl('/api/chrome/tab/new'), {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ host, port, browser: selectedBrowser, url }),
+          });
+          if (!resp.ok) throw new Error((await resp.text()).trim() || 'Gagal membuka tab baru.');
+          const created = await resp.json();
+          await loadTargets({ preferredTargetId: created?.id || '' });
+          return { id: created?.id || null, url };
+        }
+        if (fn === 'browser.close_tab') {
+          const targetId = String(args.targetId || activeTargetIdRef.current || '');
+          if (!targetId) throw new Error('targetId wajib diisi.');
+          const resp = await fetch(gatewayUrl('/api/chrome/tab/close'), {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ host, port, browser: selectedBrowser, targetId }),
+          });
+          if (!resp.ok) throw new Error((await resp.text()).trim() || 'Gagal menutup tab.');
+          await loadTargets();
+          return { ok: true, closedTargetId: targetId };
+        }
+        if (fn === 'browser.activate_tab') {
+          const targetId = String(args.targetId || '');
+          if (!targetId || !targetsRef.current.some(item => item.id === targetId)) {
+            throw new Error('Tab tidak ditemukan. Ambil daftarnya dengan browser.tabs.');
+          }
+          setActiveTargetId(targetId);
+          if (electronMode) {
+            fetch(gatewayUrl('/api/chrome/tab/activate'), {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ host, port, browser: selectedBrowser, targetId }),
+            }).catch(() => {});
+          }
+          return { ok: true, activeTargetId: targetId };
+        }
+        if (fn === 'browser.reload') {
+          sendCdpFireAndForget('Page.reload');
+          return { ok: true };
+        }
+        if (fn === 'browser.back') return historyStep(-1);
+        if (fn === 'browser.forward') return historyStep(1);
+        if (fn === 'browser.evaluate') {
+          const expression = String(args.expression || '');
+          if (!expression) throw new Error('expression wajib diisi.');
+          if (expression.length > 10000) throw new Error('expression terlalu panjang.');
+          const res = await sendCdp('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true });
+          if (res?.exceptionDetails) {
+            const detail = res.exceptionDetails.exception?.description || res.exceptionDetails.text || 'Evaluasi gagal.';
+            throw new Error(String(detail).split('\n')[0].slice(0, 300));
+          }
+          return { type: res?.result?.type || null, value: res?.result?.value ?? null };
+        }
+        throw new Error(`Fungsi "${fn}" tidak dikenal untuk browser.`);
+      },
+    };
+    return offerRemote(session.id, remote);
+  }, [live, session.id, host, port, selectedBrowser, electronMode, sendCdp, sendCdpFireAndForget, loadTargets]);
 
   const handleNewTab = async () => {
     try {

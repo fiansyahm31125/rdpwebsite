@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useSyncExternalStore } from 'react';
-import { captureSize, changedAreas, changedTiles, charKeysym, collectSecrets, holdsSecret, parseKeys, toRemotePoint } from './mcpInput';
+import { captureSize, changedAreas, changedTiles, charKeysym, collectSecrets, holdsSecret, parseKeys, scrubSecrets, toRemotePoint } from './mcpInput';
+import { protocolOf } from './protocols';
 
 const RETRY_MS = 2000;
 const ACTIVITY_MS = 4000;
@@ -152,9 +153,24 @@ function captureScreen(canvas, key, onlyChanges) {
   };
 }
 
-/** Errors are fixed sentences: details of a failure could carry connection data. */
-function run(remote, op, session) {
-  const canvas = remote.canvas();
+/**
+ * Errors are fixed sentences: details of a failure could carry connection data. Function results
+ * are scrubbed of credential values before they leave, whatever the session put in them.
+ */
+async function run(remote, op, session) {
+  if (op.kind === 'call') {
+    if (typeof remote.call !== 'function') {
+      return { error: 'Sesi ini tidak punya fungsi yang bisa dipanggil. Gunakan screenshot dan act.' };
+    }
+    try {
+      const data = await remote.call(op.function, op.args || {});
+      return { data: scrubSecrets(data, secrets) };
+    } catch (error) {
+      const message = scrubSecrets(String(error?.message || error || 'Fungsi gagal dijalankan.'), secrets);
+      return { error: message.slice(0, 500) || 'Fungsi gagal dijalankan.' };
+    }
+  }
+  const canvas = remote.canvas?.();
   if (!canvas?.width || !canvas.height) return { error: 'Layar remote belum tampil.' };
   if (op.kind === 'capture') {
     const data = op.region
@@ -260,18 +276,26 @@ export function offerRemote(sessionId, remote) {
   };
 }
 
-/** The only description of the sessions that leaves the UI for MCP. */
+const VISUAL_PROTOCOLS = new Set(['rdp', 'vnc', 'chrome', 'app']);
+
+/**
+ * The only description of the sessions that leaves the UI for MCP: id, name, protocol, flags.
+ * Never a host, username or password — those stay inside the session components, which is also
+ * why the agent reaches those sessions only by calling their functions.
+ */
 function describe(sessions, statuses) {
-  return sessions
-    .filter(({ profile }) => ['rdp', 'vnc'].includes(profile.protocol || 'rdp'))
-    .map(({ id, profile }) => ({
+  return sessions.map(({ id, profile }) => {
+    const protocol = protocolOf(profile);
+    return {
       id,
       name: holdsSecret(profile.name, secrets) ? 'Tanpa nama' : String(profile.name || ''),
-      protocol: profile.protocol || 'rdp',
+      protocol,
       connected: statuses[id] === 'Terhubung',
       viewOnly: Boolean(profile.viewOnly),
-      host: String(profile.host || ''),
-    }));
+      readOnly: Boolean(profile.readOnly),
+      visual: VISUAL_PROTOCOLS.has(protocol),
+    };
+  });
 }
 
 export function useMcpBridge({ url, active, profiles, sessions, statuses }) {
@@ -296,7 +320,7 @@ export function useMcpBridge({ url, active, profiles, sessions, statuses }) {
       const socket = new WebSocket(url);
       link.socket = socket;
       socket.onopen = () => socket.send(link.report);
-      socket.onmessage = ({ data }) => {
+      socket.onmessage = async ({ data }) => {
         const message = JSON.parse(data);
         if (message.type === 'state') {
           setState({ enabled: Boolean(message.enabled), known: true });
@@ -304,7 +328,9 @@ export function useMcpBridge({ url, active, profiles, sessions, statuses }) {
           let result = { error: 'Perintah gagal dijalankan pada sesi ini.' };
           try {
             const remote = remotes.get(message.session);
-            result = remote ? run(remote, message.op, message.session) : { error: 'Sesi belum terhubung.' };
+            result = remote
+              ? await run(remote, message.op, message.session)
+              : { error: 'Sesi belum terhubung.' };
           } catch {}
           socket.send(JSON.stringify({ type: 'result', id: message.id, ...result }));
           clearTimeout(activityTimer);
