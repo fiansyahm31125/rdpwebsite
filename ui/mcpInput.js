@@ -1,7 +1,12 @@
 // Pure helpers behind the MCP bridge: key names, coordinates and the password guard.
 
-// Long edge of the pictures sent to the agent; larger ones are scaled down by AI models anyway.
-export const MAX_CAPTURE_EDGE = 1568;
+// AI models charge one token per 28×28 pixels of a picture, whatever its quality.
+export const TILE = 28;
+// Long edge of a full picture: clear enough to aim with, at 1,100 tokens for a 16:9 screen.
+export const MAX_CAPTURE_EDGE = 44 * TILE;
+// Pieces smaller than this are hard for a model to read.
+const MIN_PART_TILES = 8;
+const MAX_PARTS = 3;
 
 const key = (code, scancode, keysym) => ({ code, scancode, keysym });
 
@@ -117,4 +122,78 @@ export function holdsSecret(text, secrets) {
     if (value === secret || (secret.length >= 4 && value.includes(secret))) return true;
   }
   return false;
+}
+
+/** Marks the tiles that differ between two RGBA pictures, ignoring faint compression noise. */
+export function changedTiles(before, after, width, height) {
+  const columns = Math.ceil(width / TILE);
+  const rows = Math.ceil(height / TILE);
+  const tiles = new Uint8Array(columns * rows);
+  for (let y = 0; y < height; y += 1) {
+    const row = Math.floor(y / TILE) * columns;
+    for (let x = 0; x < width; x += 1) {
+      const tile = row + Math.floor(x / TILE);
+      if (tiles[tile]) {
+        x = (Math.floor(x / TILE) + 1) * TILE - 1;
+        continue;
+      }
+      const at = (y * width + x) * 4;
+      const difference = Math.abs(before[at] - after[at])
+        + Math.abs(before[at + 1] - after[at + 1])
+        + Math.abs(before[at + 2] - after[at + 2]);
+      if (difference > 36) tiles[tile] = 1;
+    }
+  }
+  return { tiles, columns, rows };
+}
+
+const union = (a, b) => [Math.min(a[0], b[0]), Math.min(a[1], b[1]), Math.max(a[2], b[2]), Math.max(a[3], b[3])];
+
+/** Joins boxes that lie within `gap` tiles of each other. */
+function joinBoxes(boxes, gap) {
+  const joined = [];
+  for (let box of boxes) {
+    for (let index = 0; index < joined.length; index += 1) {
+      const other = joined[index];
+      if (box[0] < other[2] + gap && other[0] < box[2] + gap && box[1] < other[3] + gap && other[1] < box[3] + gap) {
+        box = union(box, other);
+        joined.splice(index, 1);
+        index = -1;
+      }
+    }
+    joined.push(box);
+  }
+  return joined;
+}
+
+function widen(start, end, limit) {
+  const size = Math.min(limit, Math.max(end - start + 2, MIN_PART_TILES));
+  const first = Math.max(0, Math.min(limit - size, Math.round((start + end - size) / 2)));
+  return [first, first + size];
+}
+
+/**
+ * Pixel areas worth sending for a set of changed tiles: none when nothing changed, and the
+ * whole picture when pieces would hardly be cheaper.
+ */
+export function changedAreas({ tiles, columns, rows }, width, height) {
+  const changed = [];
+  tiles.forEach((value, index) => {
+    const x = index % columns;
+    const y = Math.floor(index / columns);
+    if (value) changed.push([x, y, x + 1, y + 1]);
+  });
+  if (changed.length === 0) return [];
+  let boxes = joinBoxes(changed, 2).map(([left, top, right, bottom]) => {
+    const [x1, x2] = widen(left, right, columns);
+    const [y1, y2] = widen(top, bottom, rows);
+    return [x1, y1, x2, y2];
+  });
+  boxes = joinBoxes(boxes, 0);
+  if (boxes.length > MAX_PARTS) boxes = [boxes.reduce(union)];
+  const cost = boxes.reduce((sum, [x1, y1, x2, y2]) => sum + (x2 - x1) * (y2 - y1), 0);
+  if (cost > columns * rows * 0.7) return [[0, 0, width, height]];
+  return boxes.map(([x1, y1, x2, y2]) => [
+    x1 * TILE, y1 * TILE, Math.min(width, x2 * TILE), Math.min(height, y2 * TILE),
+  ]);
 }

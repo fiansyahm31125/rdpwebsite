@@ -25,7 +25,9 @@ Terminal Rust menampilkan detail jika DNS, koneksi langsung, negosiasi keamanan,
 
 ShellCrab punya server MCP agar agen AI dapat melihat dan mengendalikan sesi RDP atau VNC yang sedang terbuka. Bawaannya mati. Klik **MCP** di header, centang **Aktifkan MCP**, lalu salin perintah yang ditampilkan ke agen AI. Server hanya mendengarkan di `127.0.0.1` (port `4180`, atau port bebas berikutnya; ubah lewat `RDPWEBSITE_MCP_PORT`) dan membutuhkan token.
 
-Agen bekerja di latar belakang: mengambil screenshot, menentukan titik, lalu mengeklik, mengetik, atau menggulir. Alatnya: `list_sessions`, `screenshot`, `click`, `move_mouse`, `drag`, `scroll`, `type_text`, dan `press_key`. Jendela ShellCrab harus tetap berjalan.
+Agen bekerja di latar belakang: mengambil screenshot, menentukan titik, lalu mengeklik, mengetik, atau menggulir. Alatnya `list_sessions`, `screenshot`, dan `act`. Jendela ShellCrab harus tetap berjalan.
+
+Agar hemat token dan cepat, satu panggilan `act` dapat memuat banyak langkah, menunggu sampai layar tenang, lalu hanya mengirim bagian layar yang berubah. `screenshot` dengan `region` memperlihatkan satu area pada resolusi asli untuk membaca teks kecil.
 
 Batas keamanannya:
 

@@ -1,8 +1,11 @@
 import { useEffect, useMemo, useSyncExternalStore } from 'react';
-import { MAX_CAPTURE_EDGE, captureSize, charKeysym, collectSecrets, holdsSecret, parseKeys, toRemotePoint } from './mcpInput';
+import { captureSize, changedAreas, changedTiles, charKeysym, collectSecrets, holdsSecret, parseKeys, toRemotePoint } from './mcpInput';
 
 const RETRY_MS = 2000;
 const ACTIVITY_MS = 4000;
+const MAX_REGION_EDGE = 1092;
+const MIN_REGION_EDGE = 224;
+const MAX_FRAMES = 12;
 
 // Until the gateway answers, assume MCP is on so that nothing slips through.
 let state = { enabled: true, known: false, activeSession: null };
@@ -11,6 +14,8 @@ let activityTimer = null;
 const link = { socket: null, report: '' };
 const listeners = new Set();
 const remotes = new Map();
+// Screens as last seen, by session and agent: "seen" is what it was sent, "moved" the last check.
+const frames = new Map();
 
 function setState(patch) {
   state = { ...state, ...patch };
@@ -68,36 +73,96 @@ export function watchSentText(clear) {
   return { stop, sent(text) { sentSecret = holdsSecret(text, secrets); } };
 }
 
-function capture(canvas, region) {
-  const seen = captureSize(canvas.width, canvas.height);
-  let [left, top, right, bottom] = region || [0, 0, seen.width, seen.height];
-  left = Math.max(0, left);
-  top = Math.max(0, top);
-  right = Math.min(seen.width, right);
-  bottom = Math.min(seen.height, bottom);
-  if (!(right - left >= 1 && bottom - top >= 1)) return null;
-  const ratio = canvas.width / seen.width;
-  const source = [left * ratio, top * ratio, (right - left) * ratio, (bottom - top) * ratio];
-  const scale = region
-    ? Math.min(3, MAX_CAPTURE_EDGE / Math.max(source[2], source[3]))
-    : seen.width / canvas.width;
-  const picture = document.createElement('canvas');
-  picture.width = Math.max(1, Math.round(source[2] * scale));
-  picture.height = Math.max(1, Math.round(source[3] * scale));
-  const context = picture.getContext('2d', { alpha: false });
+function remember(key, frame) {
+  frames.delete(key);
+  frames.set(key, frame);
+  if (frames.size > MAX_FRAMES) frames.delete(frames.keys().next().value);
+}
+
+const pictures = {};
+
+/** Draws part of the remote screen; a kept canvas is reused by the frequent checks. */
+function draw(canvas, source, width, height, kept) {
+  const picture = (kept && pictures[kept]) || document.createElement('canvas');
+  if (kept) pictures[kept] = picture;
+  if (picture.width !== width) picture.width = width;
+  if (picture.height !== height) picture.height = height;
+  const context = picture.getContext('2d', { alpha: false, willReadFrequently: true });
   context.imageSmoothingQuality = 'high';
-  context.drawImage(canvas, ...source, 0, 0, picture.width, picture.height);
-  return { image: picture.toDataURL('image/jpeg', 0.88).split(',')[1], ...seen };
+  context.drawImage(canvas, ...source, 0, 0, width, height);
+  return { picture, context };
+}
+
+const encode = picture => picture.toDataURL('image/jpeg', 0.88).split(',')[1];
+
+function screen(canvas) {
+  const size = captureSize(canvas.width, canvas.height);
+  const { picture, context } = draw(canvas, [0, 0, canvas.width, canvas.height], size.width, size.height, 'screen');
+  return { ...size, picture, pixels: context.getImageData(0, 0, size.width, size.height).data };
+}
+
+function difference(before, now) {
+  return before?.width === now.width && before.height === now.height
+    ? changedTiles(before.pixels, now.pixels, now.width, now.height)
+    : null;
+}
+
+const frameOf = ({ width, height, pixels }) => ({ width, height, pixels });
+
+/** How many tiles changed since the last check. */
+function moved(canvas, key) {
+  const now = screen(canvas);
+  const change = difference(frames.get(key), now);
+  remember(key, frameOf(now));
+  return change ? change.tiles.reduce((sum, tile) => sum + tile, 0) : now.width * now.height;
+}
+
+/** A region at the remote's own resolution, as that is all the detail there is. */
+function captureRegion(canvas, region) {
+  const seen = captureSize(canvas.width, canvas.height);
+  const area = [
+    Math.max(0, Math.floor(region[0])), Math.max(0, Math.floor(region[1])),
+    Math.min(seen.width, Math.ceil(region[2])), Math.min(seen.height, Math.ceil(region[3])),
+  ];
+  const [left, top, right, bottom] = area;
+  if (!(right > left && bottom > top)) return null;
+  const ratio = canvas.width / seen.width;
+  const source = [left, top, right - left, bottom - top].map(value => value * ratio);
+  const edge = Math.max(source[2], source[3]);
+  const scale = Math.min(Math.max(1, MIN_REGION_EDGE / edge), MAX_REGION_EDGE / edge);
+  const { picture } = draw(canvas, source, Math.max(1, Math.round(source[2] * scale)), Math.max(1, Math.round(source[3] * scale)));
+  return { ...seen, parts: [{ image: encode(picture), area }] };
+}
+
+function captureScreen(canvas, key, onlyChanges) {
+  const now = screen(canvas);
+  const change = onlyChanges ? difference(frames.get(key), now) : null;
+  const areas = change
+    ? changedAreas(change, now.width, now.height)
+    : [[0, 0, now.width, now.height]];
+  remember(key, frameOf(now));
+  return {
+    width: now.width,
+    height: now.height,
+    parts: areas.map((area) => {
+      const [left, top, right, bottom] = area;
+      const size = [right - left, bottom - top];
+      return { image: encode(draw(now.picture, [left, top, ...size], ...size).picture), area };
+    }),
+  };
 }
 
 /** Errors are fixed sentences: details of a failure could carry connection data. */
-function run(remote, op) {
+function run(remote, op, session) {
   const canvas = remote.canvas();
   if (!canvas?.width || !canvas.height) return { error: 'Layar remote belum tampil.' };
   if (op.kind === 'capture') {
-    const data = capture(canvas, op.region);
+    const data = op.region
+      ? captureRegion(canvas, op.region)
+      : captureScreen(canvas, `seen ${session} ${op.viewer}`, op.changes);
     return data ? { data } : { error: 'region berada di luar layar.' };
   }
+  if (op.kind === 'moved') return { data: moved(canvas, `moved ${session} ${op.viewer}`) };
   if (op.kind === 'pointer' || op.kind === 'wheel') {
     const point = toRemotePoint(op.x, op.y, canvas);
     if (!point) return { error: 'Koordinat berada di luar layar. Ambil screenshot baru.' };
@@ -189,7 +254,9 @@ export function vncRemote({ canvas, rfb, RFB }) {
 export function offerRemote(sessionId, remote) {
   remotes.set(sessionId, remote);
   return () => {
-    if (remotes.get(sessionId) === remote) remotes.delete(sessionId);
+    if (remotes.get(sessionId) !== remote) return;
+    remotes.delete(sessionId);
+    [...frames.keys()].filter(key => key.includes(sessionId)).forEach(key => frames.delete(key));
   };
 }
 
@@ -237,7 +304,7 @@ export function useMcpBridge({ url, active, profiles, sessions, statuses }) {
           let result = { error: 'Perintah gagal dijalankan pada sesi ini.' };
           try {
             const remote = remotes.get(message.session);
-            result = remote ? run(remote, message.op) : { error: 'Sesi belum terhubung.' };
+            result = remote ? run(remote, message.op, message.session) : { error: 'Sesi belum terhubung.' };
           } catch {}
           socket.send(JSON.stringify({ type: 'result', id: message.id, ...result }));
           clearTimeout(activityTimer);
