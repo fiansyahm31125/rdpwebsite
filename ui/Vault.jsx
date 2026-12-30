@@ -8,6 +8,7 @@ const DEFAULT_MASTER = 'shellcrab123';
 const REVEAL_MS = 30_000;
 const LOCK_CHOICES = [[1, '1 menit'], [5, '5 menit'], [15, '15 menit'], [60, '1 jam'], [240, '4 jam'], [0, 'Tidak pernah']];
 const LOG_LABELS = { reset: 'Reset', fail: 'Gagal', master: 'Sandi utama', unlock: 'Dibuka', lock: 'Dikunci', ai: 'AI', use: 'Dipakai', entry: 'Isi' };
+const PASSWORD_COPIED = 'Sandi disalin. Clipboard dikosongkan dalam 30 detik.';
 const EMPTY = { id: '', name: '', username: '', password: '', uri: '', notes: '', folder: '', favorite: false, aiAllowed: true };
 
 // Kept in memory only: a window has to supply the master password again after a reload.
@@ -94,6 +95,52 @@ function CopyButton({ label, copy }) {
   }, () => {})}>{copied ? <Check size={15}/> : <Copy size={15}/>}</button>;
 }
 
+// A popover sits in the top layer, so the scrolling list does not clip it and Escape closes it before the dialog.
+function CopyMenu({ entry, act }) {
+  const [copied, setCopied] = useState(false);
+  const button = useRef(null);
+  const menu = useRef(null);
+  const menuId = `vault-copy-${entry.id}`;
+  useEffect(() => {
+    const popover = menu.current;
+    const hide = () => popover.hidePopover();
+    const place = (event) => {
+      if (event.newState !== 'open') {
+        window.removeEventListener('scroll', hide, true);
+        window.removeEventListener('resize', hide);
+        return;
+      }
+      const box = button.current.getBoundingClientRect();
+      const above = window.innerHeight - box.bottom < 110;
+      popover.style.right = `${Math.max(8, document.documentElement.clientWidth - box.right)}px`;
+      popover.style.top = above ? 'auto' : `${box.bottom + 4}px`;
+      popover.style.bottom = above ? `${window.innerHeight - box.top + 4}px` : 'auto';
+      window.addEventListener('scroll', hide, true);
+      window.addEventListener('resize', hide);
+    };
+    popover.addEventListener('beforetoggle', place);
+    return () => {
+      popover.removeEventListener('beforetoggle', place);
+      window.removeEventListener('scroll', hide, true);
+      window.removeEventListener('resize', hide);
+    };
+  }, []);
+  const copy = (field, notice) => {
+    menu.current.hidePopover();
+    act('copy', { id: entry.id, field }, notice).then(() => {
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1500);
+    }, () => {});
+  };
+  return <>
+    <button ref={button} type="button" className="icon-btn" popovertarget={menuId} aria-label={`Salin dari ${entry.name}`} title="Salin">{copied ? <Check size={15}/> : <Copy size={15}/>}</button>
+    <div ref={menu} id={menuId} popover="auto" className="vault-copy-menu">
+      <button type="button" disabled={!entry.username} onClick={() => copy('username', 'Username disalin.')}>Salin username</button>
+      <button type="button" onClick={() => copy('password', PASSWORD_COPIED)}>Salin sandi</button>
+    </div>
+  </>;
+}
+
 function Detail({ entry, isProtected, act, edit, remove, back }) {
   const [password, setPassword] = useState('');
   const [asking, setAsking] = useState(false);
@@ -131,7 +178,7 @@ function Detail({ entry, isProtected, act, edit, remove, back }) {
       {entry.username && <div><dt>Username</dt><dd>{entry.username}</dd><CopyButton label="Salin username" copy={() => act('copy', { id: entry.id, field: 'username' })}/></div>}
       <div><dt>Sandi</dt><dd className="vault-mono">{password || '••••••••••••'}</dd>
         <button type="button" className="icon-btn" onClick={toggle} aria-label={password ? 'Sembunyikan sandi' : 'Tampilkan sandi'} title={password ? 'Sembunyikan' : 'Tampilkan'}>{password ? <EyeOff size={15}/> : <Eye size={15}/>}</button>
-        <CopyButton label="Salin sandi" copy={() => act('copy', { id: entry.id, field: 'password' }, 'Sandi disalin. Clipboard dikosongkan dalam 30 detik.')}/></div>
+        <CopyButton label="Salin sandi" copy={() => act('copy', { id: entry.id, field: 'password' }, PASSWORD_COPIED)}/></div>
       {asking && <form className="vault-ask" onSubmit={(event) => { event.preventDefault(); reveal(); }}>
         <PasswordInput label="Masukkan sandi utama untuk menampilkan" value={master} onChange={setMaster} autoFocus required/>
         <button className="primary">Tampilkan</button>
@@ -331,7 +378,7 @@ export function VaultDialog({ endpoint, close }) {
               <i aria-hidden="true">{[...item.name][0]?.toUpperCase()}</i>
               <span><b>{item.name}</b><small>{item.username || item.uri || 'Tanpa username'}</small></span>
             </button>
-            <CopyButton label={`Salin sandi ${item.name}`} copy={() => act('copy', { id: item.id, field: 'password' }, 'Sandi disalin. Clipboard dikosongkan dalam 30 detik.')}/>
+            <CopyMenu entry={item} act={act}/>
           </div>)}
           {!shown.length && <p className="appearance-hint">{entries.length ? 'Tidak ada yang cocok.' : 'Belum ada sandi. Klik Tambah untuk menyimpan yang pertama.'}</p>}
         </div>

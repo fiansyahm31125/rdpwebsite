@@ -1850,6 +1850,10 @@ dialog.vault[open] { display: flex; flex-direction: column; height: min(640px, c
 .vault-item b, .vault-item small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .vault-item b { font-weight: 600; font-size: 13px; }
 .vault-item small { color: var(--ui-muted); font-size: 11.5px; font-weight: 400; }
+.vault-copy-menu { position: fixed; inset: auto; margin: 0; padding: 5px; min-width: 160px; border: 1px solid var(--ui-border-strong); border-radius: 10px; background: var(--ui-elevated); color: var(--ui-ink); box-shadow: 0 10px 30px rgb(0 0 0 / 30%); }
+.vault-copy-menu:popover-open { display: grid; }
+.vault-copy-menu button { justify-content: flex-start; min-block-size: 36px; padding: 6px 12px; background: transparent; border-color: transparent; font-size: 13px; }
+.vault-copy-menu button:hover:not(:disabled) { background: var(--ui-hover); }
 .vault-detail, .vault-settings { padding: 16px 18px; display: grid; align-content: start; gap: 12px; }
 .vault-detail header { display: flex; align-items: center; gap: 4px; }
 .vault-detail h3, .vault-settings h3 { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
