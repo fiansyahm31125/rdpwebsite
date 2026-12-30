@@ -1277,6 +1277,33 @@ function RdpSession({ session, visible, update, onZoomChange, onRdpResolutionCha
   </section>;
 }
 
+/**
+ * On devices with a touch screen noVNC draws the pointer on a canvas in <body>, which the browser
+ * does not show while only `container` is full screen. Keep the canvas inside it meanwhile.
+ */
+function keepVncCursorVisible(rfb, container) {
+  const cursor = rfb._cursor;
+  const canvas = cursor?._canvas;
+  if (!canvas || !container) return undefined;
+  const place = (parent) => {
+    // Without a parent, noVNC is using a normal CSS cursor or has already let go of the canvas.
+    if (canvas.parentNode && canvas.parentNode !== parent) parent.append(canvas);
+  };
+  const follow = () => place(document.fullscreenElement === container ? container : document.body);
+  const detach = cursor.detach;
+  cursor.detach = () => {
+    // noVNC removes the canvas from <body> and fails if it is elsewhere.
+    place(document.body);
+    detach.call(cursor);
+  };
+  follow();
+  document.addEventListener('fullscreenchange', follow);
+  return () => {
+    document.removeEventListener('fullscreenchange', follow);
+    place(document.body);
+  };
+}
+
 function VncSession({ session, visible, update, onZoomChange, onVncResolutionChange, focusMode, onToggleFocus, liteMode = false }) {
   const liteModeRef = useRef(liteMode);
   liteModeRef.current = liteMode;
@@ -1374,6 +1401,11 @@ function VncSession({ session, visible, update, onZoomChange, onVncResolutionCha
     lastRfbPushAtRef.current = Date.now();
     return { ok: true, via: 'rfb', readyImmediately: false };
   }, [canSshUpload, live, session.profile.port, session.profile.viewOnly, showBanner]);
+
+  useEffect(() => {
+    if (!live || !rfbRef.current) return undefined;
+    return keepVncCursorVisible(rfbRef.current, surfaceWrap.current);
+  }, [live]);
 
   const pushTextToVncRef = useRef(pushTextToVnc);
   pushTextToVncRef.current = pushTextToVnc;
