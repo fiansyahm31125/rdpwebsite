@@ -8,6 +8,7 @@ mod s3_client;
 mod sftp_client;
 mod ssh_terminal;
 mod tls_util;
+mod vault;
 mod virtual_clipboard;
 mod webdav_client;
 mod win_folder_picker;
@@ -130,6 +131,7 @@ pub struct WorkspaceStore {
     data: Mutex<WorkspaceData>,
     /// Shared by every gateway of this process, since a session can be open in any of them.
     mcp: Arc<mcp::McpHub>,
+    vault: Arc<vault::Vault>,
 }
 
 impl WorkspaceStore {
@@ -148,10 +150,12 @@ impl WorkspaceStore {
             }),
             Err(_) => WorkspaceData::default(),
         };
+        let vault = Arc::new(vault::Vault::new(path.with_file_name("vault.json")));
         Arc::new(Self {
             path,
             data: Mutex::new(initial),
-            mcp: Arc::default(),
+            mcp: Arc::new(mcp::McpHub::new(Arc::clone(&vault))),
+            vault,
         })
     }
 
@@ -215,6 +219,11 @@ impl WorkspaceStore {
 }
 
 fn write_workspace_file(path: &Path, data: &WorkspaceData) -> Result<()> {
+    write_private_file(path, &serde_json::to_vec_pretty(data)?)
+}
+
+/// Replaces a file as a whole, readable only by the user where the system supports that.
+fn write_private_file(path: &Path, payload: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("Failed to create directory {}", parent.display()))?;
@@ -224,9 +233,8 @@ fn write_workspace_file(path: &Path, data: &WorkspaceData) -> Result<()> {
             let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
         }
     }
-    let payload = serde_json::to_vec_pretty(data)?;
     let tmp_path = path.with_extension("json.tmp");
-    std::fs::write(&tmp_path, &payload)
+    std::fs::write(&tmp_path, payload)
         .with_context(|| format!("Failed to write temporary store {}", tmp_path.display()))?;
     #[cfg(unix)]
     {
@@ -650,6 +658,53 @@ mod os_clipboard {
         }
 
         Ok(unsafe { GetClipboardSequenceNumber() }.to_string())
+    }
+
+    /// Replaces the clipboard with text that Windows keeps out of its history and cloud sync.
+    pub fn write_os_clipboard_secret(text: &str) -> Result<()> {
+        let mut opened = false;
+        for _ in 0..20 {
+            if unsafe { OpenClipboard(null_mut()) } != 0 {
+                opened = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        ensure!(opened, "Gagal membuka clipboard Windows.");
+        let _guard = ClipboardGuard;
+        ensure!(
+            unsafe { EmptyClipboard() } != 0,
+            "Gagal mengosongkan clipboard Windows."
+        );
+        if text.is_empty() {
+            return Ok(());
+        }
+        let set = |format: u32, bytes: &[u8]| -> Result<()> {
+            ensure!(format != 0, "Gagal mendaftarkan format clipboard Windows.");
+            let memory = unsafe { alloc_clipboard_mem(bytes) }?;
+            if unsafe { SetClipboardData(format, memory) }.is_null() {
+                unsafe {
+                    GlobalFree(memory);
+                }
+                anyhow::bail!("Gagal menulis clipboard Windows.");
+            }
+            Ok(())
+        };
+        // The markers go first, so that the text is never there without them.
+        for name in [
+            "ExcludeClipboardContentFromMonitorProcessing\0",
+            "CanIncludeInClipboardHistory\0",
+            "CanUploadToCloudClipboard\0",
+        ] {
+            let name: Vec<u16> = name.encode_utf16().collect();
+            set(unsafe { RegisterClipboardFormatW(name.as_ptr()) }, &[0; 4])?;
+        }
+        let units: Vec<u8> = text
+            .encode_utf16()
+            .chain([0])
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        set(CF_UNICODETEXT, &units)
     }
 
     #[link(name = "shell32")]
@@ -1343,6 +1398,10 @@ pub fn gateway_router_with_store(
             get(get_mcp).post(post_mcp).options(api_preflight),
         )
         .route("/api/mcp/bridge", get(mcp_bridge_upgrade))
+        .route(
+            "/api/vault",
+            get(get_vault).post(post_vault).options(api_preflight),
+        )
         .route("/vnc", get(vnc_upgrade))
         .route(
             "/api/ssh/terminal/connect",
@@ -1715,6 +1774,113 @@ async fn post_mcp(
         }
     };
     with_cors(response, origin)
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "camelCase")]
+enum VaultAction {
+    Create { master: String },
+    Unlock { master: String },
+    Lock,
+    List,
+    Save { entry: vault::Entry },
+    Delete { id: String },
+    Copy { id: String, field: vault::Field },
+    Reveal { id: String, master: String },
+    /// Without `next` the master password is turned off.
+    SetMaster { current: String, next: Option<String> },
+    ResetMaster,
+    Log,
+    SetLock { minutes: u32 },
+}
+
+#[derive(Deserialize)]
+struct VaultRequest {
+    /// Given to a window in return for the master password.
+    #[serde(default)]
+    token: String,
+    #[serde(flatten)]
+    action: VaultAction,
+}
+
+async fn run_vault_action(
+    vault: &vault::Vault,
+    VaultRequest { token, action }: VaultRequest,
+) -> Result<serde_json::Value> {
+    let done = serde_json::json!({});
+    Ok(match action {
+        VaultAction::Create { master } => serde_json::json!({ "token": vault.create(&master).await? }),
+        VaultAction::Unlock { master } => serde_json::json!({ "token": vault.unlock(&master).await? }),
+        VaultAction::Lock => {
+            vault.lock().await;
+            done
+        }
+        VaultAction::List => serde_json::to_value(vault.list(&token).await?)?,
+        VaultAction::Save { entry } => serde_json::json!({ "id": vault.save(&token, entry).await? }),
+        VaultAction::Delete { id } => {
+            vault.delete(&token, &id).await?;
+            done
+        }
+        VaultAction::Copy { id, field } => {
+            vault.copy(&token, &id, field).await?;
+            done
+        }
+        VaultAction::Reveal { id, master } => {
+            serde_json::json!({ "password": vault.reveal(&token, &id, &master).await? })
+        }
+        VaultAction::SetMaster { current, next } => {
+            vault.set_master(&token, &current, next.as_deref()).await?;
+            done
+        }
+        VaultAction::ResetMaster => {
+            vault.reset_master().await?;
+            serde_json::json!({ "master": vault::DEFAULT_MASTER })
+        }
+        VaultAction::Log => serde_json::to_value(vault.log().await?)?,
+        VaultAction::SetLock { minutes } => {
+            vault.set_lock_minutes(&token, minutes).await?;
+            done
+        }
+    })
+}
+
+fn vault_response(result: Result<serde_json::Value>) -> Response {
+    with_no_store(match result {
+        Ok(value) => Json(value).into_response(),
+        Err(error) if error.is::<vault::Locked>() => {
+            (StatusCode::LOCKED, "Brankas terkunci.").into_response()
+        }
+        // The vault's own messages are written for the user and never quote a password.
+        Err(error) => (StatusCode::BAD_REQUEST, error.to_string()).into_response(),
+    })
+}
+
+async fn get_vault(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let origin = match validated_read_origin(&state, &headers) {
+        Ok(origin) => origin.map(str::to_owned),
+        Err(status) => return status.into_response(),
+    };
+    let status = state.store.vault.status().await;
+    let response =
+        vault_response(status.and_then(|status| Ok(serde_json::to_value(status)?)));
+    match origin {
+        Some(origin) => with_cors(response, &origin),
+        None => response,
+    }
+}
+
+async fn post_vault(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<VaultRequest>,
+) -> Response {
+    let Some(origin) = validated_origin(&state, &headers) else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    with_cors(
+        vault_response(run_vault_action(&state.store.vault, request).await),
+        origin,
+    )
 }
 
 async fn mcp_bridge_upgrade(

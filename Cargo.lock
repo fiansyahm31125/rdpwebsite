@@ -2030,7 +2030,7 @@ checksum = "63b8176103e19a2643978565ca18b50549f6101881c443590420e4dc998a3c69"
 
 [[package]]
 name = "rdpwebsite"
-version = "0.1.49"
+version = "0.1.50"
 dependencies = [
  "anyhow",
  "axum",
@@ -2042,6 +2042,7 @@ dependencies = [
  "mysql_async",
  "rand 0.10.4",
  "reqwest",
+ "ring",
  "rusqlite",
  "russh",
  "rustls",

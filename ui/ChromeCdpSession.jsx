@@ -17,6 +17,7 @@ import { ZoomControl } from './ZoomControl';
 import { AFTER_INPUT_DELAYS_MS, IDLE_AFTER_INPUT_MS, fitWithin, needsSnapshot, reconnectDelayMs } from './cdpFrames';
 import { browserKindOf } from './protocols';
 import { offerRemote } from './mcpBridge';
+import { FOCUSED_FIELD, isHostOf } from './mcpInput';
 import { DEFAULT_ZOOM, normalizeZoom } from './zoom';
 
 function gatewayUrl(path) {
@@ -1024,6 +1025,9 @@ export function ChromeCdpSession({
     } catch {}
   };
 
+  // Pages into which MCP typed a saved password, by when they were loaded.
+  const secretPagesRef = useRef(new Set());
+
   // MCP: the screen adapter drives the page over CDP (canvas pixels scaled to device pixels),
   // and browser.* functions run on the tab this component is already attached to. Navigating is
   // limited to http(s): a file:// or chrome:// page could reach this computer's own files.
@@ -1085,6 +1089,19 @@ export function ChromeCdpSession({
       text(characters) {
         const text = characters.join('');
         if (text) sendCdp('Input.insertText', { text }).catch(() => {});
+      },
+      async secret(text, { host: savedHost }) {
+        const probe = await sendCdp('Runtime.evaluate', { expression: FOCUSED_FIELD, returnByValue: true });
+        const field = probe?.result?.value;
+        if (field?.kind === 'frame') {
+          throw new Error('Kolom ini berada di bingkai situs lain, jadi tidak dapat diperiksa. Minta pengguna mengisinya.');
+        }
+        if (field?.kind !== 'password') throw new Error('Yang aktif bukan kolom password. Klik kolom password dulu.');
+        if (savedHost && !isHostOf(field.host, savedHost)) {
+          throw new Error(`Sandi ini hanya untuk ${savedHost}, sedangkan halaman ini milik ${field.host}.`);
+        }
+        secretPagesRef.current.add(field.page);
+        await sendCdp('Input.insertText', { text });
       },
       keys(keys) {
         const MODIFIERS = { ControlLeft: 2, AltLeft: 1, ShiftLeft: 8, MetaLeft: 4 };
@@ -1171,6 +1188,12 @@ export function ChromeCdpSession({
           const expression = String(args.expression || '');
           if (!expression) throw new Error('expression wajib diisi.');
           if (expression.length > 10000) throw new Error('expression terlalu panjang.');
+          if (secretPagesRef.current.size) {
+            const page = await sendCdp('Runtime.evaluate', { expression: 'performance.timeOrigin', returnByValue: true });
+            if (secretPagesRef.current.has(page?.result?.value)) {
+              throw new Error('Halaman ini berisi sandi tersimpan, jadi evaluate ditolak sampai halaman dimuat ulang.');
+            }
+          }
           const res = await sendCdp('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true });
           if (res?.exceptionDetails) {
             const detail = res.exceptionDetails.exception?.description || res.exceptionDetails.text || 'Evaluasi gagal.';

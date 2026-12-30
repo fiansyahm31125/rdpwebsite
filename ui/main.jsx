@@ -13,6 +13,7 @@ import { ChromeCdpSession } from './ChromeCdpSession';
 import { AppWindowSession } from './AppWindowSession';
 import { DbSession } from './DbSession';
 import { McpButton, McpDialog } from './McpControl';
+import { VaultButton, VaultDialog } from './Vault';
 import { GUARDED_CLIPBOARD_MESSAGE, guardRdpClipboard, isGuardedText, offerRemote, rdpRemote, useMcpBridge, vncRemote, watchSentText } from './mcpBridge';
 import { DB_PROTOCOLS, PROTOCOLS, defaultPortForProtocol, destination, formatBytes, isDatabaseProtocol, isFileProtocol, protocolBadge, protocolOf, workspaceModeOf } from './protocols';
 import { DEFAULT_ZOOM, RDP_RESOLUTIONS, VNC_RESOLUTIONS, ZOOM_LEVELS, computeRdpTargetResolution, computeVncTargetResolution, computeZoomedSize, normalizeZoom } from './zoom';
@@ -115,6 +116,7 @@ function gatewayUrl(path) {
 const mcpAvailable = !window.__RDP_MOBILE__;
 const mcpBridgeUrl = gatewayUrl('/api/mcp/bridge').href.replace(/^http/, 'ws');
 const mcpEndpoint = gatewayUrl('/api/mcp').href;
+const vaultEndpoint = gatewayUrl('/api/vault').href;
 
 function normalizeProfiles(list) {
   if (!Array.isArray(list)) return [];
@@ -3220,6 +3222,7 @@ function App() {
       </div>
       <div className="header-actions">
         <WebModeControl/>
+        {!window.__RDP_MOBILE__ && <VaultButton onOpen={() => setDialog({ type: 'vault' })}/>}
         {mcpAvailable && <McpButton sessions={sessions} onOpen={() => setDialog({ type: 'mcp' })}/>}
         <UpdateNotice/>
         <button type="button" className="sidebar-toggle" onClick={() => setDialog({ type: 'appearance' })} title={appearance.liteMode ? 'Ubah tema & performa (Mode Ringan aktif)' : 'Ubah tema & performa'}>
@@ -3372,6 +3375,7 @@ function App() {
     {dialog?.type === 'profile' && <ProfileForm profile={dialog.profile} mode={workspaceMode} close={() => setDialog(null)} remove={() => persist(profiles.filter(profile => profile.id !== dialog.profile.id))} save={profile => persist(dialog.profile ? profiles.map(previous => previous.id === profile.id ? profile : previous) : [...profiles, profile])}/>}
     {dialog?.type === 'connect' && <ConnectForm profile={dialog.profile} start={start} close={() => setDialog(null)}/>}
     {dialog?.type === 'mcp' && <McpDialog Dialog={Dialog} endpoint={mcpEndpoint} close={() => setDialog(null)}/>}
+    {dialog?.type === 'vault' && <VaultDialog endpoint={vaultEndpoint} close={() => setDialog(null)}/>}
     {dialog?.type === 'appearance' && <AppearanceDialog appearance={appearance} setAppearance={updateAppearance} close={() => setDialog(null)}/>}
   </div>;
 }

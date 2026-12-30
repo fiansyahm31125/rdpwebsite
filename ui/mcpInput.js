@@ -248,3 +248,38 @@ export function changedAreas({ tiles, columns, rows }, width, height) {
     x1 * TILE, y1 * TILE, Math.min(width, x2 * TILE), Math.min(height, y2 * TILE),
   ]);
 }
+
+/** Whether a terminal's last line asks for a password, which it then does not show. */
+export function isPasswordPrompt(text) {
+  const last = String(text ?? '').trimEnd().split('\n').at(-1) || '';
+  return /(password|passphrase|passcode|kata sandi|sandi|\bpin)\b[^:]*:$/i.test(last.trim());
+}
+
+/**
+ * Runs in the page: where typed text would go, looking through frames and shadow roots. A frame of
+ * another site cannot be looked into.
+ */
+export const FOCUSED_FIELD = `(() => {
+  let field = document.activeElement;
+  for (;;) {
+    if (field?.shadowRoot?.activeElement) field = field.shadowRoot.activeElement;
+    else if (field?.tagName === 'IFRAME' || field?.tagName === 'FRAME') {
+      let inner = null;
+      try { inner = field.contentDocument; } catch {}
+      if (!inner) return { kind: 'frame' };
+      field = inner.activeElement;
+    } else break;
+  }
+  return {
+    kind: field?.tagName === 'INPUT' && field.type === 'password' ? 'password' : 'other',
+    host: field?.ownerDocument.location.hostname || location.hostname,
+    page: performance.timeOrigin,
+  };
+})()`;
+
+/** Whether a page belongs to the site a password was saved for: the same host or one below it. */
+export function isHostOf(pageHost, savedHost) {
+  const page = String(pageHost || '').toLowerCase();
+  const saved = String(savedHost || '').toLowerCase().replace(/^www\./, '');
+  return Boolean(saved) && (page === saved || page.endsWith(`.${saved}`));
+}

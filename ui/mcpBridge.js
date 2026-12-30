@@ -170,6 +170,19 @@ async function run(remote, op, session) {
       return { error: message.slice(0, 500) || 'Fungsi gagal dijalankan.' };
     }
   }
+  if (op.kind === 'secret') {
+    // Sessions that can tell where the text would land refuse anything but a password field.
+    if (remote.secret) {
+      try {
+        await remote.secret(op.text, op);
+      } catch (error) {
+        return { error: scrubSecrets(String(error?.message || 'Sandi gagal diketik.'), new Set([op.text])) };
+      }
+    } else {
+      remote.text([...op.text]);
+    }
+    return { data: null };
+  }
   const canvas = remote.canvas?.();
   if (!canvas?.width || !canvas.height) return { error: 'Layar remote belum tampil.' };
   if (op.kind === 'capture') {

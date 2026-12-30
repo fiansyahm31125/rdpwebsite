@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { TILE, captureSize, changedAreas, changedTiles, charKeysym, collectSecrets, holdsSecret, looksReadOnlySql, parseKeys, scrubSecrets, toRemotePoint } from './mcpInput.js';
+import { TILE, captureSize, changedAreas, changedTiles, charKeysym, collectSecrets, holdsSecret, isHostOf, isPasswordPrompt, looksReadOnlySql, parseKeys, scrubSecrets, toRemotePoint } from './mcpInput.js';
 
 test('key combinations map to scancodes and keysyms', () => {
   assert.deepEqual(parseKeys('Ctrl+Shift+Esc').map(k => k.scancode), [0x1d, 0x2a, 0x01]);
@@ -84,4 +84,18 @@ test('only changed parts of the screen are sent', () => {
   assert.ok(parts.every(([left, top, right, bottom]) => left >= 0 && top >= 0 && right <= width && bottom <= height));
 
   assert.equal(areas(...[50, 400, 750, 1100].map(x => [x, 50, x + 5, 60])).length, 1);
+});
+
+test('saved passwords go only to a password prompt or the site they belong to', () => {
+  for (const text of ['[sudo] password for budi: ', 'ls\nPassword:', "root@pc's password:\n", 'Enter passphrase for key /a/b:', 'Kata sandi:']) {
+    assert.ok(isPasswordPrompt(text), text);
+  }
+  for (const text of ['', 'budi@pc:~$ ', 'Password: \nbudi@pc:~$', 'cat password.txt', 'New user:']) {
+    assert.ok(!isPasswordPrompt(text), text);
+  }
+  assert.ok(isHostOf('contoh.com', 'www.contoh.com'));
+  assert.ok(isHostOf('login.contoh.com', 'contoh.com'));
+  assert.ok(!isHostOf('contoh.com.jahat.id', 'contoh.com'));
+  assert.ok(!isHostOf('jahatcontoh.com', 'contoh.com'));
+  assert.ok(!isHostOf('contoh.com', ''));
 });

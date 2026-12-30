@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import { destination } from './protocols';
 import { offerRemote } from './mcpBridge';
+import { isPasswordPrompt } from './mcpInput';
 
 const MOBILE_SHORTCUT_KEYS = [
   { label: 'Esc', seq: '\x1b', title: 'Escape' },
@@ -114,6 +115,15 @@ export function SshTerminalSession({ session, visible, update, focusMode, onTogg
   useEffect(() => {
     if (!live) return undefined;
     return offerRemote(session.id, {
+      async secret(text, { enter }) {
+        const ws = wsRef.current;
+        if (!ws || ws.readyState !== WebSocket.OPEN) throw new Error('Terminal SSH belum terhubung.');
+        // Anywhere but at a password prompt the terminal would show it.
+        if (!isPasswordPrompt(readTerminalText(20))) {
+          throw new Error('Terminal tidak sedang meminta sandi. Jalankan dulu perintah yang memintanya, misalnya sudo.');
+        }
+        ws.send(JSON.stringify({ type: 'input', data: text + (enter ? '\r' : '') }));
+      },
       async call(fn, args) {
         const ws = wsRef.current;
         const sendInput = (data) => {
