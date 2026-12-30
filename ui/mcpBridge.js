@@ -4,6 +4,8 @@ import { protocolOf } from './protocols';
 
 const RETRY_MS = 2000;
 const ACTIVITY_MS = 4000;
+// A little longer than a copied password stays on the clipboard (CLIPBOARD_LIFETIME in src/vault.rs).
+const COPIED_MS = 40_000;
 const MAX_REGION_EDGE = 1092;
 const MIN_REGION_EDGE = 224;
 const MAX_FRAMES = 12;
@@ -11,6 +13,8 @@ const MAX_FRAMES = 12;
 // Until the gateway answers, assume MCP is on so that nothing slips through.
 let state = { enabled: true, known: false, activeSession: null };
 let secrets = new Set();
+// Saved passwords an agent has put on the clipboard.
+const copied = new Map();
 let activityTimer = null;
 const link = { socket: null, report: '' };
 const listeners = new Set();
@@ -32,12 +36,19 @@ export function useMcpState() {
   return useSyncExternalStore(subscribe, () => state);
 }
 
-/** While MCP is on, an agent could paste the clipboard on the remote and read it there. */
-export function isGuardedText(text) {
-  return state.enabled && holdsSecret(text, secrets);
+const isSecret = text => holdsSecret(text, secrets) || holdsSecret(text, copied.keys());
+
+function guardCopied(text) {
+  clearTimeout(copied.get(text));
+  copied.set(text, setTimeout(() => copied.delete(text), COPIED_MS));
 }
 
-export const GUARDED_CLIPBOARD_MESSAGE = 'Clipboard berisi password koneksi, jadi tidak dikirim ke remote selama MCP aktif.';
+/** While MCP is on, an agent could paste the clipboard on the remote and read it there. */
+export function isGuardedText(text) {
+  return state.enabled && isSecret(text);
+}
+
+export const GUARDED_CLIPBOARD_MESSAGE = 'Clipboard berisi password, jadi tidak dikirim ke remote selama MCP aktif.';
 
 /**
  * Puts the guard in front of everything that sends a clipboard to an RDP session, including the
@@ -48,7 +59,7 @@ export function guardRdpClipboard(session, ClipboardData, onBlocked) {
   let sentSecret = false;
   const texts = data => data.items().map(item => item.value()).filter(value => typeof value === 'string');
   session.onClipboardPaste = (data) => {
-    const secret = texts(data).some(text => holdsSecret(text, secrets));
+    const secret = texts(data).some(isSecret);
     if (secret && state.enabled) {
       onBlocked();
       return send(new ClipboardData());
@@ -71,7 +82,7 @@ export function watchSentText(clear) {
     sentSecret = false;
     clear();
   });
-  return { stop, sent(text) { sentSecret = holdsSecret(text, secrets); } };
+  return { stop, sent(text) { sentSecret = isSecret(text); } };
 }
 
 function remember(key, frame) {
@@ -337,6 +348,8 @@ export function useMcpBridge({ url, active, profiles, sessions, statuses }) {
         const message = JSON.parse(data);
         if (message.type === 'state') {
           setState({ enabled: Boolean(message.enabled), known: true });
+        } else if (message.type === 'guard') {
+          guardCopied(message.text.trim());
         } else if (message.type === 'command') {
           let result = { error: 'Perintah gagal dijalankan pada sesi ini.' };
           try {

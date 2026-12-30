@@ -29,7 +29,7 @@ Agen bekerja di latar belakang. Sesi berlayar (RDP, VNC, Browser, Aplikasi Lokal
 
 Agar hemat token dan cepat, satu panggilan `act` dapat memuat banyak langkah, menunggu sampai layar tenang, lalu hanya mengirim bagian layar yang berubah. `screenshot` dengan `region` memperlihatkan satu area pada resolusi asli untuk membaca teks kecil.
 
-Agen juga dapat memakai sandi dari [brankas sandi](#brankas-sandi) tanpa melihatnya: `list_sessions` menampilkan nama sandi yang diizinkan, lalu langkah `secret` pada `act` (atau `ssh.secret` di terminal) mengetiknya langsung ke sesi.
+Agen juga dapat memakai sandi dari [brankas sandi](#brankas-sandi) tanpa melihatnya: `list_sessions` menampilkan nama sandi yang diizinkan, lalu langkah `secret` pada `act` (atau `ssh.secret` di terminal) mengetiknya langsung ke sesi. Untuk aplikasi di luar sesi, alat `copy_secret` menaruh sandi di clipboard komputer ini selama 30 detik tanpa memperlihatkannya.
 
 Batas keamanannya:
 
@@ -47,6 +47,6 @@ Klik **Sandi** di header untuk menyimpan sandi: nama, username, sandi, situs, fo
 - **Reset ke default** untuk sandi utama yang lupa: menjadi `shellcrab123`, isi brankas tetap ada. Segera ganti sesudahnya.
 - **Log** mencatat reset, percobaan sandi yang salah, penggantian sandi utama, dan setiap pemakaian sandi oleh Anda atau AI. Log dapat dibaca saat brankas terkunci dan tidak memuat sandi, tetapi memuat nama entri.
 
-Untuk AI: izin diatur per sandi. AI melihat nama, username, dan situs, bukan sandinya. Sandi yang muncul di jawaban MCP berupa teks disamarkan. Di sesi Browser sandi hanya diketik ke kolom password, dan hanya di situs yang diisikan pada entri; di terminal SSH hanya saat ada permintaan sandi. Di RDP, VNC, dan jendela aplikasi biasa ShellCrab tidak dapat mengetahui kolom mana yang aktif, jadi AI yang mengetik ke kolom teks biasa dapat melihatnya di screenshot.
+Untuk AI: izin diatur per sandi. AI melihat nama, username, dan situs, bukan sandinya. Sandi yang muncul di jawaban MCP berupa teks disamarkan. Di sesi Browser sandi hanya diketik ke kolom password, dan hanya di situs yang diisikan pada entri; di terminal SSH hanya saat ada permintaan sandi. Sandi yang disalin AI tidak dikirim ke clipboard sesi RDP dan VNC, tetapi agen yang dapat menjalankan perintah di komputer ini dapat membaca clipboard-nya. Di RDP, VNC, dan jendela aplikasi biasa ShellCrab tidak dapat mengetahui kolom mana yang aktif, jadi AI yang mengetik ke kolom teks biasa dapat melihatnya di screenshot.
 
 Isi brankas (`vault.json`) dienkripsi dengan AES-256-GCM. Karena sandi utama dapat direset, kuncinya juga disimpan dengan perlindungan akun Windows Anda. Artinya sandi utama melindungi dari orang atau AI yang memakai ShellCrab, bukan dari program yang berjalan dengan akun Windows yang sama. Di macOS dan Linux salinan kunci itu tidak dienkripsi, hanya dibatasi untuk akun Anda.

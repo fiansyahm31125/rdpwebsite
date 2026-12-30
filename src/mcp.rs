@@ -651,6 +651,11 @@ impl McpHub {
                     .await?;
                 Ok(vec![text(format_call_result(&data))])
             }
+            "copy_secret" => {
+                let args: CopySecretArgs = parse(args)?;
+                self.copy_secret(&args.name).await?;
+                Ok(vec![text("Disalin. Clipboard dikosongkan dalam 30 detik.".into())])
+            }
             _ => Err(format!("Alat \"{name}\" tidak dikenal.")),
         }
     }
@@ -740,9 +745,32 @@ impl McpHub {
         });
         let result = self.command(session, op).await.map(|_| ());
         self.vault
-            .record_agent(&entry.name, &session_name, result.is_ok())
+            .record_agent(&entry.name, Some(&session_name), result.is_ok())
             .await;
         result
+    }
+
+    /// Puts a saved password on this computer's clipboard for a while, without answering it.
+    async fn copy_secret(&self, name: &str) -> std::result::Result<(), String> {
+        if !self.enabled().await {
+            return Err("MCP dimatikan oleh pengguna.".into());
+        }
+        let entry = self
+            .vault
+            .for_agent(name)
+            .await
+            .map_err(|error| error.to_string())?;
+        // First the windows, which keep it off the remote clipboards: pasted there into an ordinary
+        // text field, the agent could read it.
+        let guard = json!({ "type": "guard", "text": entry.password }).to_string();
+        for bridge in self.bridges.lock().await.values() {
+            let _ = bridge.tx.send(guard.clone());
+        }
+        let result = self.vault.lend_clipboard(entry.password).await;
+        self.vault
+            .record_agent(&entry.name, None, result.is_ok())
+            .await;
+        result.map_err(|error| error.to_string())
     }
 
     async fn act(
@@ -983,6 +1011,11 @@ struct ScreenshotArgs {
     region: Option<[f64; 4]>,
 }
 
+#[derive(Deserialize)]
+struct CopySecretArgs {
+    name: String,
+}
+
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct CallArgs {
@@ -1108,6 +1141,15 @@ hosts and credentials are refused. The function runs on the already-connected se
                 "args": { "type": "object", "description": "Function arguments; see list_sessions per session" }
             }, "required": ["function"] },
             "annotations": { "readOnlyHint": false, "openWorldHint": true }
+        },
+        {
+            "name": "copy_secret",
+            "description": "Put a saved password on the user's clipboard for 30 seconds, unseen, to paste into a \
+password field outside these sessions. Never read the clipboard. In a session use secret instead.",
+            "inputSchema": { "type": "object", "properties": {
+                "name": { "type": "string", "description": "Name from list_sessions" }
+            }, "required": ["name"] },
+            "annotations": { "readOnlyHint": false }
         }
     ])
 }
@@ -1349,6 +1391,10 @@ mod tests {
             tokio::spawn(async move { hub.call_tool("", "call_function", args).await })
         };
         assert!(call("Bank", "ssh.secret").await.unwrap().is_err());
+        // Only refusals are tried here: a copy would replace the clipboard of whoever runs the tests.
+        for args in [json!({ "name": "Bank" }), json!({ "name": "" }), json!({})] {
+            assert!(hub.call_tool("", "copy_secret", args).await.is_err());
+        }
         assert!(rx.try_recv().is_err());
 
         // Whatever the session answers, the password does not reach the agent.

@@ -662,6 +662,14 @@ mod os_clipboard {
 
     /// Replaces the clipboard with text that Windows keeps out of its history and cloud sync.
     pub fn write_os_clipboard_secret(text: &str) -> Result<()> {
+        // Emptying waits for the program that filled the clipboard. When that one hangs, Windows
+        // gives up after some seconds and refuses what follows; the next attempt goes through.
+        try_write_os_clipboard_secret(text)
+            .or_else(|_| try_write_os_clipboard_secret(text))
+            .or_else(|_| try_write_os_clipboard_secret(text))
+    }
+
+    fn try_write_os_clipboard_secret(text: &str) -> Result<()> {
         let mut opened = false;
         for _ in 0..20 {
             if unsafe { OpenClipboard(null_mut()) } != 0 {

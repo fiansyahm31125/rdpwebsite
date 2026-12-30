@@ -632,15 +632,18 @@ impl Vault {
             }
             entry
         };
-        let text = match field {
-            Field::Username => entry.username,
-            Field::Password => entry.password,
-        };
+        match field {
+            Field::Username => {
+                tokio::task::spawn_blocking(move || write_clipboard(&entry.username)).await?
+            }
+            Field::Password => self.lend_clipboard(entry.password).await,
+        }
+    }
+
+    /// Puts a password on the clipboard and takes it off again after a while.
+    pub async fn lend_clipboard(&self, text: String) -> Result<()> {
         let copied = text.clone();
         tokio::task::spawn_blocking(move || write_clipboard(&copied)).await??;
-        if matches!(field, Field::Username) {
-            return Ok(());
-        }
         tokio::spawn(async move {
             tokio::time::sleep(CLIPBOARD_LIFETIME).await;
             let cleared = tokio::task::spawn_blocking(move || {
@@ -689,7 +692,7 @@ impl Vault {
         }
     }
 
-    /// The entry behind a name, if the user lets agents use it. Only for typing into a session.
+    /// The entry behind a name, if the user lets agents use it. Never for an answer.
     pub async fn for_agent(&self, name: &str) -> Result<Entry> {
         let mut state = self.state.lock().await;
         let entry = self
@@ -707,15 +710,18 @@ impl Vault {
         Ok(entry)
     }
 
-    /// Logs what became of a password an agent asked to type.
-    pub async fn record_agent(&self, name: &str, session: &str, typed: bool) {
+    /// Logs what became of a password an agent asked to type, or to copy when there is no session.
+    pub async fn record_agent(&self, name: &str, session: Option<&str>, done: bool) {
         let _state = self.state.lock().await;
         self.record(
             "ai",
-            if typed {
-                format!("AI memakai sandi \"{name}\" di sesi \"{session}\".")
-            } else {
-                format!("AI mencoba memakai sandi \"{name}\" di sesi \"{session}\", tetapi ditolak.")
+            match (session, done) {
+                (Some(session), true) => format!("AI memakai sandi \"{name}\" di sesi \"{session}\"."),
+                (Some(session), false) => {
+                    format!("AI mencoba memakai sandi \"{name}\" di sesi \"{session}\", tetapi ditolak.")
+                }
+                (None, true) => format!("AI menyalin sandi \"{name}\" ke clipboard."),
+                (None, false) => format!("AI mencoba menyalin sandi \"{name}\", tetapi gagal."),
             },
         );
     }
