@@ -1,8 +1,10 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { Channel, invoke, isTauri } from '@tauri-apps/api/core';
 import { getVersion } from '@tauri-apps/api/app';
 import { Download, ExternalLink, RefreshCw, X } from 'lucide-react';
 import pkg from '../package.json';
+import { GRACE_MS, RECHECK_MS, updateGate } from './updateGate';
 
 const GITHUB_RELEASES_URL = 'https://github.com/fiansyahm31125/rdpwebsite-releases/releases';
 const GITHUB_RELEASES_API = 'https://api.github.com/repos/fiansyahm31125/rdpwebsite-releases/releases/latest';
@@ -33,7 +35,33 @@ async function fetchLatestGitHubRelease() {
   };
 }
 
-export function UpdateNotice() {
+/** Covers the whole app until the update is installed. Open sessions keep running behind it. */
+function RequiredUpdate({ version, current, status, busy, failed, onInstall, onReleases }) {
+  const modal = useRef(null);
+  useEffect(() => { modal.current.showModal(); }, []);
+  return createPortal(
+    <dialog
+      ref={modal}
+      className="update-lock"
+      aria-labelledby="update-lock-title"
+      onCancel={event => event.preventDefault()}
+      onClose={() => modal.current?.showModal()} // a second Escape closes a dialog regardless
+    >
+      <Download size={30} aria-hidden="true" />
+      <h2 id="update-lock-title">Pembaruan wajib</h2>
+      <p>ShellCrab v{version} sudah tersedia, sedangkan yang terpasang v{current}. Perbarui dulu untuk melanjutkan.</p>
+      {status && <p role="status" className={'update-status' + (failed ? ' failed' : '')}>{status}</p>}
+      <button type="button" className="primary" disabled={busy} onClick={onInstall} autoFocus>
+        {busy ? <RefreshCw size={15} className="spin" /> : <Download size={15} />}
+        <span>{busy ? 'Memperbarui…' : failed ? 'Coba lagi' : 'Update & restart'}</span>
+      </button>
+      {failed && <button type="button" onClick={onReleases}><ExternalLink size={15} /><span>Unduh dan pasang manual</span></button>}
+    </dialog>,
+    document.body,
+  );
+}
+
+export function UpdateNotice({ sessionCount = 0 }) {
   const desktop = isTauri();
   const mobile = Boolean(window.__RDP_MOBILE__) || /Android/i.test(navigator.userAgent);
   const desktopUpdater = desktop && !mobile;
@@ -44,6 +72,13 @@ export function UpdateNotice() {
   const [status, setStatus] = useState('');
   const [busy, setBusy] = useState(false);
   const [open, setOpen] = useState(false);
+  // Only the desktop app can install an update itself, so only there it is required.
+  const [foundAt, setFoundAt] = useState(null);
+  const [now, setNow] = useState(() => Date.now());
+  const [locked, setLocked] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const [graceHidden, setGraceHidden] = useState(false);
+  const gate = updateGate({ foundAt, sessionCount, locked, now });
 
   const checkUpdate = useCallback(async (showResult) => {
     setBusy(true);
@@ -82,20 +117,23 @@ export function UpdateNotice() {
         });
         setCheckState('available');
         setStatus(`ShellCrab v${normalizeVersion(result.version)} tersedia.`);
-        setOpen(true);
+        setNow(Date.now());
+        setFoundAt(previous => previous ?? Date.now());
+        if (showResult) setOpen(true);
       } else if (result?.status === 'error' || result?.status === 'auth_error') {
-        setAvailable(null);
+        // A check that fails later says nothing about an update that was already found.
         setCheckState('error');
         setStatus(result.message || 'Gagal memeriksa pembaruan.');
         if (showResult) setOpen(true);
       } else {
         setAvailable(null);
+        setFoundAt(null);
+        setLocked(false);
         setCheckState('up_to_date');
         setStatus(result?.message || 'ShellCrab sudah versi terbaru.');
         if (showResult) setOpen(true);
       }
     } catch (error) {
-      setAvailable(null);
       setCheckState('error');
       setStatus(`Gagal memeriksa pembaruan: ${String(error?.message || error)}`);
       if (showResult) setOpen(true);
@@ -116,8 +154,16 @@ export function UpdateNotice() {
   const install = useCallback(async () => {
     if (!desktopUpdater || !available?.canInstall) return;
     setBusy(true);
+    setFailed(false);
     setStatus('Mengunduh pembaruan…');
     try {
+      // A failed attempt uses up the update that was found, so look it up again.
+      const latest = await invoke('check_app_update');
+      if (latest?.status === 'up_to_date') {
+        await checkUpdate(false);
+        return;
+      }
+      if (latest?.status !== 'available') throw new Error(latest?.message || 'server pembaruan tidak dapat dihubungi.');
       let downloaded = 0;
       let total = 0;
       const onEvent = new Channel();
@@ -137,9 +183,24 @@ export function UpdateNotice() {
       await invoke('install_app_update', { onEvent });
     } catch (error) {
       setStatus(`Pembaruan gagal: ${String(error?.message || error)}`);
+      setFailed(true);
       setBusy(false);
     }
-  }, [desktopUpdater, available]);
+  }, [desktopUpdater, available, checkUpdate]);
+
+  // The app can stay open for days. Not while installing: a check would replace its progress.
+  useEffect(() => {
+    if (!desktopUpdater || busy || foundAt !== null) return undefined;
+    const timer = setTimeout(() => checkUpdate(false), RECHECK_MS);
+    return () => clearTimeout(timer);
+  }, [desktopUpdater, busy, foundAt, checkUpdate]);
+
+  useEffect(() => {
+    if (gate === 'locked') setLocked(true);
+    if (gate !== 'grace') return undefined;
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [gate]);
 
   const openReleases = useCallback(() => {
     if (desktopUpdater) {
@@ -160,6 +221,29 @@ export function UpdateNotice() {
 
   return (
     <div className="update-anchor">
+      {gate === 'locked' && (
+        <RequiredUpdate
+          version={availableVersion}
+          current={version || pkg.version}
+          status={busy || failed ? status : ''}
+          busy={busy}
+          failed={failed}
+          onInstall={install}
+          onReleases={openReleases}
+        />
+      )}
+      {gate === 'grace' && !graceHidden && createPortal(
+        <div role="status" className="update-grace">
+          <span>
+            Pembaruan wajib v{availableVersion}. Selesaikan pekerjaan Anda: ShellCrab terkunci pukul{' '}
+            {new Date(foundAt + GRACE_MS).toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' })}.
+            {failed && ` ${status}`}
+          </span>
+          <button type="button" className="primary" disabled={busy} onClick={install}>{busy ? 'Memperbarui…' : 'Update & restart'}</button>
+          <button type="button" className="icon-btn" aria-label="Sembunyikan" onClick={() => setGraceHidden(true)}><X size={15} /></button>
+        </div>,
+        document.body,
+      )}
       <button
         type="button"
         className={'sidebar-toggle update-pill' + (available ? ' has-update' : '')}

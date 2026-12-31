@@ -3230,7 +3230,7 @@ function App() {
         <WebModeControl/>
         {!window.__RDP_MOBILE__ && <VaultButton onOpen={() => setDialog({ type: 'vault' })}/>}
         {mcpAvailable && <McpButton sessions={sessions} onOpen={() => setDialog({ type: 'mcp' })}/>}
-        <UpdateNotice/>
+        <UpdateNotice sessionCount={sessions.length}/>
         <button type="button" className="sidebar-toggle" onClick={() => setDialog({ type: 'appearance' })} title={appearance.liteMode ? 'Ubah tema & performa (Mode Ringan aktif)' : 'Ubah tema & performa'}>
           <Palette size={15} aria-hidden="true"/>
           <span>Tema</span>

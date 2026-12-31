@@ -681,6 +681,15 @@ footer { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; ma
 .update-actions button, .update-link { padding: 6px 10px; font-size: 12px; border-radius: 7px; }
 .update-actions-left, .update-actions-right { display: flex; align-items: center; gap: 6px; }
 .update-link { display: inline-flex; align-items: center; gap: 6px; text-decoration: none; }
+.update-lock { max-width: min(420px, calc(100vw - 28px)); padding: 30px 26px; text-align: center; }
+.update-lock[open] { display: grid; justify-items: center; gap: 12px; }
+.update-lock h2, .update-lock p { margin: 0; }
+.update-lock > svg { color: var(--ui-accent); }
+.update-lock > button { display: inline-flex; align-items: center; justify-content: center; gap: 8px; min-width: 200px; }
+.update-lock::backdrop { background: var(--ui-canvas); backdrop-filter: none; }
+.update-status.failed { color: var(--ui-danger); }
+.update-grace { position: fixed; z-index: 200; bottom: 18px; left: 50%; transform: translateX(-50%); width: max-content; max-width: calc(100vw - 28px); display: flex; align-items: center; gap: 10px; padding: 10px 12px; font-size: 12.5px; background: var(--ui-surface); color: var(--ui-ink); border: 1px solid var(--ui-accent); border-radius: 12px; box-shadow: var(--ui-shadow-pop); }
+.update-grace button { flex: none; }
 .spin { animation: update-spin 1s linear infinite; }
 @keyframes update-spin { to { transform: rotate(360deg); } }
 
