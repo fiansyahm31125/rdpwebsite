@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -132,6 +133,8 @@ pub struct DbTestResult {
 #[serde(rename_all = "camelCase")]
 pub struct QueryResult {
     pub columns: Vec<String>,
+    /// Database type per column, empty when the engine does not tell.
+    pub column_types: Vec<String>,
     pub rows: Vec<Vec<serde_json::Value>>,
     pub total_rows: Option<i64>,
     pub duration_ms: u64,
@@ -146,17 +149,12 @@ pub enum StagedEdit {
         values: HashMap<String, serde_json::Value>,
     },
     Update {
-        #[serde(rename = "pkCol")]
-        pk_col: String,
-        #[serde(rename = "pkVal")]
-        pk_val: serde_json::Value,
+        /// Every primary key column of the row with its value.
+        key: HashMap<String, serde_json::Value>,
         changes: HashMap<String, serde_json::Value>,
     },
     Delete {
-        #[serde(rename = "pkCol")]
-        pk_col: String,
-        #[serde(rename = "pkVal")]
-        pk_val: serde_json::Value,
+        key: HashMap<String, serde_json::Value>,
     },
 }
 
@@ -184,6 +182,16 @@ pub fn quote_mysql_ident(name: &str) -> Result<String> {
 /// combination of those rules and is flagged if any of them finds a mutating keyword. This only
 /// errs towards blocking; MySQL/PostgreSQL sessions are additionally opened read-only server-side.
 pub fn is_mutating_sql(sql: &str) -> bool {
+    // `SHOW CREATE TABLE` only reads, although it names a mutating keyword.
+    let single = sql.trim().trim_end_matches(';');
+    if !single.contains(';')
+        && single
+            .split_whitespace()
+            .next()
+            .is_some_and(|word| word.eq_ignore_ascii_case("SHOW"))
+    {
+        return false;
+    }
     [(false, false), (false, true), (true, false), (true, true)]
         .into_iter()
         .any(|(backslash_escapes, strict_dash_comment)| {
@@ -324,9 +332,38 @@ enum ActiveSession {
     },
 }
 
+/// How to stop a running statement, without waiting for the connection it occupies.
+enum Canceler {
+    Mysql { opts: mysql_async::Opts, id: u32 },
+    Postgres {
+        token: tokio_postgres::CancelToken,
+        host: String,
+        port: u16,
+        ssh: Option<Arc<russh::client::Handle<crate::SshClientHandler>>>,
+    },
+    Sqlite(rusqlite::InterruptHandle),
+}
+
+struct SessionControl {
+    canceler: Canceler,
+    /// Set while changes wait for the user's COMMIT or ROLLBACK.
+    manual_commit: AtomicBool,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum TransactionAction {
+    /// Every statement is saved at once; also saves what was still pending.
+    Auto,
+    Manual,
+    Commit,
+    Rollback,
+}
+
 #[derive(Default)]
 pub struct DbSessions {
     sessions: Arc<tokio::sync::Mutex<HashMap<String, ActiveSession>>>,
+    controls: tokio::sync::Mutex<HashMap<String, Arc<SessionControl>>>,
 }
 
 impl DbSessions {
@@ -397,13 +434,14 @@ impl DbSessions {
 
     pub async fn connect(&self, req: &DbConnectRequest) -> Result<DbSchemaSnapshot> {
         req.validate(true)?;
-        let (session, snapshot) = match req.engine {
+        let (session, snapshot, canceler) = match req.engine {
             DbEngine::Sqlite => {
                 let db_path = req.database.clone();
                 let read_only = req.read_only;
                 let conn = tokio::task::spawn_blocking(move || open_sqlite(&db_path, read_only))
                     .await
                     .map_err(|e| anyhow!(e.to_string()))??;
+                let canceler = Canceler::Sqlite(conn.get_interrupt_handle());
                 let conn = Arc::new(Mutex::new(conn));
                 let tables = {
                     let conn_c = conn.clone();
@@ -419,6 +457,7 @@ impl DbSessions {
                 (
                     ActiveSession::Sqlite { conn, read_only },
                     snap,
+                    canceler,
                 )
             }
             DbEngine::Postgres => {
@@ -430,6 +469,12 @@ impl DbSessions {
                         .context("Gagal mengaktifkan sesi read-only PostgreSQL")?;
                 }
                 let snap = pg_list_schema_snapshot(&client, req.database.trim()).await?;
+                let canceler = Canceler::Postgres {
+                    token: client.cancel_token(),
+                    host: req.host.clone(),
+                    port: req.port,
+                    ssh: ssh_handle.clone(),
+                };
                 (
                     ActiveSession::Postgres {
                         client: Arc::new(client),
@@ -438,6 +483,7 @@ impl DbSessions {
                         active_schema: Arc::new(tokio::sync::Mutex::new(snap.active_schema.clone())),
                     },
                     snap,
+                    canceler,
                 )
             }
             DbEngine::Mysql => {
@@ -448,6 +494,10 @@ impl DbSessions {
                         .context("Gagal mengaktifkan sesi read-only MySQL")?;
                 }
                 let snap = mysql_list_schema_snapshot(&mut conn, req.database.trim()).await?;
+                let canceler = Canceler::Mysql {
+                    opts: conn.opts().clone(),
+                    id: conn.id(),
+                };
                 (
                     ActiveSession::Mysql {
                         conn: Arc::new(tokio::sync::Mutex::new(conn)),
@@ -456,10 +506,18 @@ impl DbSessions {
                         active_schema: Arc::new(tokio::sync::Mutex::new(snap.active_schema.clone())),
                     },
                     snap,
+                    canceler,
                 )
             }
         };
 
+        self.controls.lock().await.insert(
+            req.session_id.clone(),
+            Arc::new(SessionControl {
+                canceler,
+                manual_commit: AtomicBool::new(false),
+            }),
+        );
         let old = self
             .sessions
             .lock()
@@ -471,7 +529,107 @@ impl DbSessions {
         Ok(snapshot)
     }
 
+    async fn control(&self, session_id: &str) -> Result<Arc<SessionControl>> {
+        self.controls
+            .lock()
+            .await
+            .get(session_id)
+            .cloned()
+            .ok_or_else(|| anyhow!("Database belum terhubung."))
+    }
+
+    /// Stops the statement that is running, if any.
+    pub async fn cancel(&self, session_id: &str) -> Result<()> {
+        let control = self.control(session_id).await?;
+        let stop = async {
+            match &control.canceler {
+                Canceler::Mysql { opts, id } => {
+                    let mut conn = mysql_async::Conn::new(opts.clone()).await?;
+                    // The statement may have ended by itself in the meantime.
+                    let _ = conn.query_drop(format!("KILL QUERY {id}")).await;
+                    let _ = conn.disconnect().await;
+                }
+                Canceler::Postgres { token, host, port, ssh } => match ssh {
+                    Some(ssh) => {
+                        let channel = ssh
+                            .channel_open_direct_tcpip(host, u32::from(*port), "127.0.0.1", 0)
+                            .await?;
+                        token
+                            .cancel_query_raw(channel.into_stream(), tokio_postgres::NoTls)
+                            .await?;
+                    }
+                    None => {
+                        let stream = TcpStream::connect((host.as_str(), *port)).await?;
+                        token.cancel_query_raw(stream, tokio_postgres::NoTls).await?;
+                    }
+                },
+                Canceler::Sqlite(handle) => handle.interrupt(),
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        timeout(DB_CONNECT_TIMEOUT, stop)
+            .await
+            .map_err(|_| anyhow!("Timeout menghentikan query."))?
+            .context("Gagal menghentikan query")
+    }
+
+    /// Switches between saving every statement at once and waiting for COMMIT or ROLLBACK.
+    pub async fn transaction(&self, session_id: &str, action: TransactionAction) -> Result<bool> {
+        let control = self.control(session_id).await?;
+        let was_manual = control.manual_commit.load(Ordering::SeqCst);
+        let stays_manual = match action {
+            TransactionAction::Auto => false,
+            TransactionAction::Manual => true,
+            _ => was_manual,
+        };
+        let end = match action {
+            TransactionAction::Rollback => Some("ROLLBACK"),
+            TransactionAction::Manual if was_manual => None,
+            TransactionAction::Manual => None,
+            _ => Some("COMMIT"),
+        };
+        if was_manual && let Some(end) = end {
+            self.execute(session_id, end).await?;
+        }
+        if stays_manual && (end.is_some() || !was_manual) {
+            self.execute(session_id, "BEGIN").await?;
+        }
+        control.manual_commit.store(stays_manual, Ordering::SeqCst);
+        Ok(stays_manual)
+    }
+
+    /// Runs a statement of ours, which a read-only session does not have to allow.
+    async fn execute(&self, session_id: &str, sql: &str) -> Result<()> {
+        let guard = self.sessions.lock().await;
+        let session = guard
+            .get(session_id)
+            .ok_or_else(|| anyhow!("Database belum terhubung."))?;
+        match session {
+            ActiveSession::Sqlite { conn, .. } => {
+                let conn = conn.clone();
+                drop(guard);
+                let c = conn.lock().unwrap_or_else(|e| e.into_inner());
+                // SQLite refuses to end a transaction that a failed statement already ended.
+                if (sql == "BEGIN") == c.is_autocommit() {
+                    c.execute_batch(sql)?;
+                }
+            }
+            ActiveSession::Postgres { client, .. } => {
+                let client = client.clone();
+                drop(guard);
+                client.batch_execute(sql).await?;
+            }
+            ActiveSession::Mysql { conn, .. } => {
+                let conn = conn.clone();
+                drop(guard);
+                conn.lock().await.query_drop(sql).await?;
+            }
+        }
+        Ok(())
+    }
+
     pub async fn disconnect(&self, session_id: &str) {
+        self.controls.lock().await.remove(session_id);
         if let Some(removed) = self.sessions.lock().await.remove(session_id) {
             close_active_session(removed).await;
         }
@@ -607,6 +765,33 @@ impl DbSessions {
     }
 
     pub async fn run_query(&self, session_id: &str, sql: &str) -> Result<QueryResult> {
+        let result = self.run_statement(session_id, sql).await?;
+        // Typing COMMIT or ROLLBACK ends the transaction like the buttons do. MySQL also ends it
+        // by itself on statements such as CREATE TABLE.
+        let ended = match first_word(sql).as_str() {
+            "COMMIT" | "END" | "ABORT" => true,
+            "ROLLBACK" => !sql.to_ascii_uppercase().contains(" TO "),
+            "CREATE" | "ALTER" | "DROP" | "TRUNCATE" | "RENAME" => {
+                matches!(
+                    self.control(session_id).await?.canceler,
+                    Canceler::Mysql { .. }
+                )
+            }
+            _ => false,
+        };
+        if ended
+            && self
+                .control(session_id)
+                .await?
+                .manual_commit
+                .load(Ordering::SeqCst)
+        {
+            self.execute(session_id, "BEGIN").await?;
+        }
+        Ok(result)
+    }
+
+    async fn run_statement(&self, session_id: &str, sql: &str) -> Result<QueryResult> {
         let sql_trimmed = sql.trim();
         if sql_trimmed.is_empty() {
             bail!("Masukkan query SQL untuk dijalankan.");
@@ -636,7 +821,7 @@ impl DbSessions {
                 let client = client.clone();
                 let sql = sql_trimmed.to_string();
                 drop(guard);
-                pg_run_query(&client, &sql).await
+                pg_text_query(&client, &sql).await
             }
             ActiveSession::Mysql {
                 conn, read_only, ..
@@ -663,6 +848,18 @@ impl DbSessions {
         if edits.is_empty() {
             return Ok(0);
         }
+        // An edit without a key would change every row of the table.
+        if edits.iter().any(|edit| match edit {
+            StagedEdit::Insert { .. } => false,
+            StagedEdit::Update { key, .. } | StagedEdit::Delete { key } => key.is_empty(),
+        }) {
+            bail!("Tabel tanpa primary key tidak dapat diubah lewat grid.");
+        }
+        let nested = self
+            .control(session_id)
+            .await?
+            .manual_commit
+            .load(Ordering::SeqCst);
         let guard = self.sessions.lock().await;
         let session = guard
             .get(session_id)
@@ -689,7 +886,7 @@ impl DbSessions {
                 let schema = schema.to_string();
                 let table = table.to_string();
                 drop(guard);
-                pg_apply_edits(&client, &schema, &table, edits).await
+                pg_apply_edits(&client, &schema, &table, edits, nested).await
             }
             ActiveSession::Mysql {
                 conn, read_only, ..
@@ -702,10 +899,18 @@ impl DbSessions {
                 let table = table.to_string();
                 drop(guard);
                 let mut c = conn.lock().await;
-                mysql_apply_edits(&mut c, &schema, &table, edits).await
+                mysql_apply_edits(&mut c, &schema, &table, edits, nested).await
             }
         }
     }
+}
+
+fn first_word(sql: &str) -> String {
+    sql.trim_start()
+        .chars()
+        .take_while(char::is_ascii_alphabetic)
+        .collect::<String>()
+        .to_ascii_uppercase()
 }
 
 async fn close_active_session(session: ActiveSession) {
@@ -755,10 +960,20 @@ fn open_sqlite(db_path: &str, read_only: bool) -> Result<rusqlite::Connection> {
     Ok(conn)
 }
 
+/// JavaScript rounds whole numbers beyond 2^53, which would make a row's key name another row.
+fn int_to_json(value: i64) -> serde_json::Value {
+    const EXACT: u64 = 1 << 53;
+    if value.unsigned_abs() > EXACT {
+        serde_json::Value::String(value.to_string())
+    } else {
+        serde_json::json!(value)
+    }
+}
+
 fn sqlite_val_to_json(val: ValueRef<'_>) -> serde_json::Value {
     match val {
         ValueRef::Null => serde_json::Value::Null,
-        ValueRef::Integer(i) => serde_json::json!(i),
+        ValueRef::Integer(i) => int_to_json(i),
         ValueRef::Real(f) => serde_json::json!(f),
         ValueRef::Text(bytes) => {
             serde_json::Value::String(String::from_utf8_lossy(bytes).into_owned())
@@ -883,6 +1098,7 @@ fn sqlite_fetch_page(
     }
     Ok(QueryResult {
         columns,
+        column_types: Vec::new(),
         rows,
         total_rows: Some(total_rows),
         duration_ms: t0.elapsed().as_millis() as u64,
@@ -901,6 +1117,7 @@ fn sqlite_run_query(conn: &Mutex<rusqlite::Connection>, sql: &str) -> Result<Que
         let affected = c.execute(sql, []).context("Gagal eksekusi query SQLite")?;
         return Ok(QueryResult {
             columns: Vec::new(),
+            column_types: Vec::new(),
             rows: Vec::new(),
             total_rows: Some(affected as i64),
             duration_ms: t0.elapsed().as_millis() as u64,
@@ -927,6 +1144,7 @@ fn sqlite_run_query(conn: &Mutex<rusqlite::Connection>, sql: &str) -> Result<Que
     let count = rows.len() as i64;
     Ok(QueryResult {
         columns,
+        column_types: Vec::new(),
         rows,
         total_rows: Some(count),
         duration_ms: t0.elapsed().as_millis() as u64,
@@ -939,6 +1157,18 @@ fn sqlite_run_query(conn: &Mutex<rusqlite::Connection>, sql: &str) -> Result<Que
     })
 }
 
+fn sqlite_key_filter(
+    key: &HashMap<String, serde_json::Value>,
+    params: &mut Vec<rusqlite::types::Value>,
+) -> Result<String> {
+    let mut parts = Vec::with_capacity(key.len());
+    for (column, value) in key {
+        params.push(json_to_sqlite_val(value));
+        parts.push(format!("{} IS ?{}", quote_ident(column)?, params.len()));
+    }
+    Ok(parts.join(" AND "))
+}
+
 fn sqlite_apply_edits(
     conn: &Mutex<rusqlite::Connection>,
     table: &str,
@@ -946,7 +1176,8 @@ fn sqlite_apply_edits(
 ) -> Result<usize> {
     let mut c = conn.lock().unwrap_or_else(|e| e.into_inner());
     let qtable = quote_ident(table)?;
-    let tx = c.transaction().context("Gagal memulai transaksi SQLite")?;
+    // Unlike a transaction, a savepoint may also be opened inside the user's own.
+    let tx = c.savepoint().context("Gagal memulai transaksi SQLite")?;
     let mut affected = 0usize;
 
     for edit in edits {
@@ -973,37 +1204,30 @@ fn sqlite_apply_edits(
                     .context("Insert SQLite gagal")?;
                 affected += n;
             }
-            StagedEdit::Update {
-                pk_col,
-                pk_val,
-                changes,
-            } => {
+            StagedEdit::Update { key, changes } => {
                 if changes.is_empty() {
                     continue;
                 }
-                let qpk = quote_ident(&pk_col)?;
                 let mut sets = Vec::with_capacity(changes.len());
-                let mut params: Vec<rusqlite::types::Value> = Vec::with_capacity(changes.len() + 1);
+                let mut params: Vec<rusqlite::types::Value> =
+                    Vec::with_capacity(changes.len() + key.len());
                 for (idx, (k, v)) in changes.iter().enumerate() {
                     sets.push(format!("{} = ?{}", quote_ident(k)?, idx + 1));
                     params.push(json_to_sqlite_val(v));
                 }
-                params.push(json_to_sqlite_val(&pk_val));
-                let sql = format!(
-                    "UPDATE {qtable} SET {} WHERE {qpk} = ?{}",
-                    sets.join(", "),
-                    params.len()
-                );
+                let filter = sqlite_key_filter(&key, &mut params)?;
+                let sql = format!("UPDATE {qtable} SET {} WHERE {filter}", sets.join(", "));
                 let n = tx
                     .execute(&sql, rusqlite::params_from_iter(params))
                     .context("Update SQLite gagal")?;
                 affected += n;
             }
-            StagedEdit::Delete { pk_col, pk_val } => {
-                let qpk = quote_ident(&pk_col)?;
-                let sql = format!("DELETE FROM {qtable} WHERE {qpk} = ?1");
+            StagedEdit::Delete { key } => {
+                let mut params = Vec::with_capacity(key.len());
+                let filter = sqlite_key_filter(&key, &mut params)?;
+                let sql = format!("DELETE FROM {qtable} WHERE {filter}");
                 let n = tx
-                    .execute(&sql, [json_to_sqlite_val(&pk_val)])
+                    .execute(&sql, rusqlite::params_from_iter(params))
                     .context("Delete SQLite gagal")?;
                 affected += n;
             }
@@ -1117,52 +1341,104 @@ async fn connect_postgres(
     }
 }
 
-fn pg_cell_to_json(row: &tokio_postgres::Row, idx: usize) -> serde_json::Value {
+/// Runs one statement in the text protocol, where every type can be shown the way psql does. The
+/// binary one would need a decoder per type.
+async fn pg_text_query(client: &tokio_postgres::Client, sql: &str) -> Result<QueryResult> {
+    use tokio_postgres::SimpleQueryMessage;
     use tokio_postgres::types::Type;
-    let ty = row.columns()[idx].type_();
-    match *ty {
-        Type::BOOL => row
-            .try_get::<_, Option<bool>>(idx)
+    let t0 = Instant::now();
+    // Only the types come from here; statements that cannot be prepared go without.
+    let types: Vec<Type> = match first_word(sql).as_str() {
+        "SELECT" | "WITH" | "VALUES" | "TABLE" => client
+            .prepare(sql)
+            .await
+            .map(|statement| statement.columns().iter().map(|c| c.type_().clone()).collect())
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    let messages = client.simple_query(sql).await.map_err(pg_error)?;
+    let mut columns: Vec<String> = Vec::new();
+    let mut rows: Vec<Vec<serde_json::Value>> = Vec::new();
+    let mut count = 0usize;
+    let mut affected = 0u64;
+    for message in messages {
+        match message {
+            SimpleQueryMessage::RowDescription(description) => {
+                columns = description.iter().map(|c| c.name().to_string()).collect();
+                rows.clear();
+                count = 0;
+            }
+            SimpleQueryMessage::Row(row) => {
+                count += 1;
+                if rows.len() < MAX_QUERY_ROWS {
+                    rows.push(
+                        (0..row.len())
+                            .map(|index| pg_text_to_json(row.get(index), types.get(index)))
+                            .collect(),
+                    );
+                }
+            }
+            SimpleQueryMessage::CommandComplete(done) => affected = done,
+            _ => {}
+        }
+    }
+    let truncated = count > rows.len();
+    Ok(QueryResult {
+        column_types: if types.len() == columns.len() {
+            types.iter().map(|ty| ty.name().to_string()).collect()
+        } else {
+            Vec::new()
+        },
+        total_rows: Some(if columns.is_empty() { affected as i64 } else { count as i64 }),
+        duration_ms: t0.elapsed().as_millis() as u64,
+        truncated,
+        message: if columns.is_empty() {
+            Some(format!("{affected} baris terpengaruh."))
+        } else if truncated {
+            Some(format!("Menampilkan {MAX_QUERY_ROWS} baris pertama."))
+        } else {
+            None
+        },
+        columns,
+        rows,
+    })
+}
+
+fn pg_text_to_json(
+    text: Option<&str>,
+    ty: Option<&tokio_postgres::types::Type>,
+) -> serde_json::Value {
+    use tokio_postgres::types::Type;
+    let Some(text) = text else {
+        return serde_json::Value::Null;
+    };
+    let typed = match ty {
+        Some(&Type::BOOL) => Some(serde_json::Value::Bool(text == "t")),
+        Some(&(Type::INT2 | Type::INT4 | Type::INT8 | Type::OID)) => {
+            text.parse::<i64>().ok().map(int_to_json)
+        }
+        // NaN and Infinity have no JSON number and stay text.
+        Some(&(Type::FLOAT4 | Type::FLOAT8)) => text
+            .parse::<f64>()
             .ok()
-            .flatten()
-            .map(serde_json::Value::Bool)
-            .unwrap_or(serde_json::Value::Null),
-        Type::INT2 => row
-            .try_get::<_, Option<i16>>(idx)
-            .ok()
-            .flatten()
-            .map(|v| serde_json::json!(v))
-            .unwrap_or(serde_json::Value::Null),
-        Type::INT4 => row
-            .try_get::<_, Option<i32>>(idx)
-            .ok()
-            .flatten()
-            .map(|v| serde_json::json!(v))
-            .unwrap_or(serde_json::Value::Null),
-        Type::INT8 => row
-            .try_get::<_, Option<i64>>(idx)
-            .ok()
-            .flatten()
-            .map(|v| serde_json::json!(v))
-            .unwrap_or(serde_json::Value::Null),
-        Type::FLOAT4 => row
-            .try_get::<_, Option<f32>>(idx)
-            .ok()
-            .flatten()
-            .map(|v| serde_json::json!(v))
-            .unwrap_or(serde_json::Value::Null),
-        Type::FLOAT8 => row
-            .try_get::<_, Option<f64>>(idx)
-            .ok()
-            .flatten()
-            .map(|v| serde_json::json!(v))
-            .unwrap_or(serde_json::Value::Null),
-        _ => row
-            .try_get::<_, Option<String>>(idx)
-            .ok()
-            .flatten()
-            .map(serde_json::Value::String)
-            .unwrap_or(serde_json::Value::Null),
+            .and_then(serde_json::Number::from_f64)
+            .map(serde_json::Value::Number),
+        _ => None,
+    };
+    typed.unwrap_or_else(|| serde_json::Value::String(text.to_string()))
+}
+
+/// The server's own explanation, which the library's short text leaves out.
+fn pg_error(error: tokio_postgres::Error) -> anyhow::Error {
+    match error.as_db_error() {
+        Some(db) => {
+            let mut text = format!("Query PostgreSQL gagal: {}", db.message());
+            for more in [db.detail(), db.hint()].into_iter().flatten() {
+                text.push_str(&format!(" ({more})"));
+            }
+            anyhow!(text)
+        }
+        None => anyhow!("Query PostgreSQL gagal: {error}"),
     }
 }
 
@@ -1300,86 +1576,39 @@ async fn pg_fetch_page(
         .await
         .map(|r| r.get(0))
         .unwrap_or(0);
-    let rows_raw = client
-        .query(
-            &format!("SELECT * FROM {qname} LIMIT $1 OFFSET $2"),
-            &[&limit, &offset],
-        )
-        .await
-        .context("Gagal membaca data tabel PostgreSQL")?;
-
-    let columns: Vec<String> = rows_raw
-        .first()
-        .map(|r| r.columns().iter().map(|c| c.name().to_string()).collect())
-        .unwrap_or_default();
-    let mut rows = Vec::with_capacity(rows_raw.len());
-    for r in &rows_raw {
-        let mut vals = Vec::with_capacity(columns.len());
-        for idx in 0..columns.len() {
-            vals.push(pg_cell_to_json(r, idx));
-        }
-        rows.push(vals);
-    }
+    let page = pg_text_query(
+        client,
+        &format!("SELECT * FROM {qname} LIMIT {limit} OFFSET {offset}"),
+    )
+    .await?;
     Ok(QueryResult {
-        columns,
-        rows,
         total_rows: Some(total_rows),
         duration_ms: t0.elapsed().as_millis() as u64,
-        truncated: false,
-        message: None,
+        ..page
     })
 }
 
-async fn pg_run_query(client: &tokio_postgres::Client, sql: &str) -> Result<QueryResult> {
-    let t0 = Instant::now();
-    let rows_raw = client.query(sql, &[]).await.context("Query PostgreSQL gagal")?;
-    if rows_raw.is_empty() {
-        return Ok(QueryResult {
-            columns: Vec::new(),
-            rows: Vec::new(),
-            total_rows: Some(0),
-            duration_ms: t0.elapsed().as_millis() as u64,
-            truncated: false,
-            message: Some("Query berhasil dijalankan (0 baris).".into()),
-        });
+/// A value as an untyped literal, which PostgreSQL converts to the type of its column.
+fn pg_literal(v: &serde_json::Value) -> String {
+    let text = match v {
+        serde_json::Value::Null => return "NULL".into(),
+        serde_json::Value::String(s) => s.clone(),
+        other => other.to_string(),
+    };
+    let quoted = text.replace('\'', "''");
+    if quoted.contains('\\') {
+        format!("E'{}'", quoted.replace('\\', "\\\\"))
+    } else {
+        format!("'{quoted}'")
     }
-    let columns: Vec<String> = rows_raw[0]
-        .columns()
+}
+
+fn pg_key_filter(key: &HashMap<String, serde_json::Value>) -> Result<String> {
+    let parts = key
         .iter()
-        .map(|c| c.name().to_string())
-        .collect();
-    let truncated = rows_raw.len() > MAX_QUERY_ROWS;
-    let take_n = rows_raw.len().min(MAX_QUERY_ROWS);
-    let mut rows = Vec::with_capacity(take_n);
-    for r in &rows_raw[..take_n] {
-        let mut vals = Vec::with_capacity(columns.len());
-        for idx in 0..columns.len() {
-            vals.push(pg_cell_to_json(r, idx));
-        }
-        rows.push(vals);
-    }
-    Ok(QueryResult {
-        columns,
-        rows,
-        total_rows: Some(rows_raw.len() as i64),
-        duration_ms: t0.elapsed().as_millis() as u64,
-        truncated,
-        message: if truncated {
-            Some(format!("Menampilkan {MAX_QUERY_ROWS} baris pertama."))
-        } else {
-            None
-        },
-    })
-}
-
-fn pg_text_literal(v: &serde_json::Value) -> Option<String> {
-    match v {
-        serde_json::Value::Null => None,
-        serde_json::Value::Bool(b) => Some(b.to_string()),
-        serde_json::Value::Number(n) => Some(n.to_string()),
-        serde_json::Value::String(s) => Some(s.clone()),
-        other => Some(other.to_string()),
-    }
+        .map(|(column, value)| Ok(format!("{} = {}", quote_ident(column)?, pg_literal(value))))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(parts.join(" AND "))
 }
 
 async fn pg_apply_edits(
@@ -1387,94 +1616,72 @@ async fn pg_apply_edits(
     schema: &str,
     table: &str,
     edits: Vec<StagedEdit>,
+    nested: bool,
 ) -> Result<usize> {
     let qname = format!("{}.{}", quote_ident(schema)?, quote_ident(table)?);
-    client
-        .batch_execute("BEGIN")
-        .await
-        .context("Gagal memulai transaksi PostgreSQL")?;
-    let mut affected = 0usize;
-
+    let (begin, commit, rollback) = edit_transaction(nested);
+    let mut statements = Vec::with_capacity(edits.len());
     for edit in edits {
-        let res: Result<u64> = async {
-            match edit {
-                StagedEdit::Insert { values } => {
-                    if values.is_empty() {
-                        return Ok(0);
-                    }
-                    let mut cols = Vec::with_capacity(values.len());
-                    let mut placeholders = Vec::with_capacity(values.len());
-                    let mut owned: Vec<Option<String>> = Vec::with_capacity(values.len());
-                    for (idx, (k, v)) in values.iter().enumerate() {
-                        cols.push(quote_ident(k)?);
-                        placeholders.push(format!("${}", idx + 1));
-                        owned.push(pg_text_literal(v));
-                    }
-                    let sql = format!(
-                        "INSERT INTO {qname} ({}) VALUES ({})",
-                        cols.join(", "),
-                        placeholders.join(", ")
-                    );
-                    let refs: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = owned
-                        .iter()
-                        .map(|o| o as &(dyn tokio_postgres::types::ToSql + Sync))
-                        .collect();
-                    client.execute(&sql, &refs).await.context("Insert PostgreSQL gagal")
+        match edit {
+            StagedEdit::Insert { values } if values.is_empty() => {}
+            StagedEdit::Insert { values } => {
+                let mut cols = Vec::with_capacity(values.len());
+                let mut literals = Vec::with_capacity(values.len());
+                for (k, v) in &values {
+                    cols.push(quote_ident(k)?);
+                    literals.push(pg_literal(v));
                 }
-                StagedEdit::Update {
-                    pk_col,
-                    pk_val,
-                    changes,
-                } => {
-                    if changes.is_empty() {
-                        return Ok(0);
-                    }
-                    let qpk = quote_ident(&pk_col)?;
-                    let mut sets = Vec::with_capacity(changes.len());
-                    let mut owned: Vec<Option<String>> = Vec::with_capacity(changes.len() + 1);
-                    for (idx, (k, v)) in changes.iter().enumerate() {
-                        sets.push(format!("{} = ${}", quote_ident(k)?, idx + 1));
-                        owned.push(pg_text_literal(v));
-                    }
-                    owned.push(pg_text_literal(&pk_val));
-                    let sql = format!(
-                        "UPDATE {qname} SET {} WHERE {qpk}::text = ${}",
-                        sets.join(", "),
-                        owned.len()
-                    );
-                    let refs: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = owned
-                        .iter()
-                        .map(|o| o as &(dyn tokio_postgres::types::ToSql + Sync))
-                        .collect();
-                    client.execute(&sql, &refs).await.context("Update PostgreSQL gagal")
-                }
-                StagedEdit::Delete { pk_col, pk_val } => {
-                    let qpk = quote_ident(&pk_col)?;
-                    let pk = pg_text_literal(&pk_val);
-                    let sql = format!("DELETE FROM {qname} WHERE {qpk}::text = $1");
-                    client
-                        .execute(&sql, &[&pk])
-                        .await
-                        .context("Delete PostgreSQL gagal")
-                }
+                statements.push(format!(
+                    "INSERT INTO {qname} ({}) VALUES ({})",
+                    cols.join(", "),
+                    literals.join(", ")
+                ));
             }
-        }
-        .await;
-
-        match res {
-            Ok(n) => affected += n as usize,
-            Err(err) => {
-                let _ = client.batch_execute("ROLLBACK").await;
-                return Err(err);
+            StagedEdit::Update { changes, .. } if changes.is_empty() => {}
+            StagedEdit::Update { key, changes } => {
+                let sets = changes
+                    .iter()
+                    .map(|(k, v)| Ok(format!("{} = {}", quote_ident(k)?, pg_literal(v))))
+                    .collect::<Result<Vec<_>>>()?;
+                statements.push(format!(
+                    "UPDATE {qname} SET {} WHERE {}",
+                    sets.join(", "),
+                    pg_key_filter(&key)?
+                ));
+            }
+            StagedEdit::Delete { key } => {
+                statements.push(format!("DELETE FROM {qname} WHERE {}", pg_key_filter(&key)?));
             }
         }
     }
 
-    client
-        .batch_execute("COMMIT")
-        .await
-        .context("Commit transaksi PostgreSQL gagal")?;
+    client.batch_execute(begin).await.map_err(pg_error)?;
+    let mut affected = 0usize;
+    for statement in statements {
+        match client.execute(&statement, &[]).await {
+            Ok(count) => affected += count as usize,
+            Err(error) => {
+                let _ = client.batch_execute(rollback).await;
+                return Err(pg_error(error));
+            }
+        }
+    }
+    client.batch_execute(commit).await.map_err(pg_error)?;
     Ok(affected)
+}
+
+/// How grid edits begin, are kept and are undone: together, and within the user's own
+/// transaction if there is one.
+fn edit_transaction(nested: bool) -> (&'static str, &'static str, &'static str) {
+    if nested {
+        (
+            "SAVEPOINT shellcrab_edit",
+            "RELEASE SAVEPOINT shellcrab_edit",
+            "ROLLBACK TO SAVEPOINT shellcrab_edit",
+        )
+    } else {
+        ("BEGIN", "COMMIT", "ROLLBACK")
+    }
 }
 
 // ---------- MySQL / MariaDB implementation (direct TCP or via SSH tunnel) ----------
@@ -1565,8 +1772,10 @@ async fn connect_mysql(
 fn mysql_val_to_json(val: mysql_async::Value) -> serde_json::Value {
     match val {
         mysql_async::Value::NULL => serde_json::Value::Null,
-        mysql_async::Value::Int(i) => serde_json::json!(i),
-        mysql_async::Value::UInt(u) => serde_json::json!(u),
+        mysql_async::Value::Int(i) => int_to_json(i),
+        mysql_async::Value::UInt(u) => i64::try_from(u)
+            .map(int_to_json)
+            .unwrap_or_else(|_| serde_json::Value::String(u.to_string())),
         mysql_async::Value::Float(f) => serde_json::json!(f),
         mysql_async::Value::Double(d) => serde_json::json!(d),
         mysql_async::Value::Bytes(bytes) => match String::from_utf8(bytes) {
@@ -1706,6 +1915,43 @@ async fn mysql_list_schema_snapshot(
     })
 }
 
+fn mysql_type_name(column: &mysql_async::Column) -> String {
+    let name = format!("{:?}", column.column_type());
+    let name = name.trim_start_matches("MYSQL_TYPE_").to_ascii_lowercase();
+    // The protocol calls text a blob too; only the binary character set tells them apart.
+    const BINARY: u16 = 63;
+    match name.as_str() {
+        "tiny" => "tinyint".into(),
+        "short" => "smallint".into(),
+        "long" => "int".into(),
+        "longlong" => "bigint".into(),
+        "int24" => "mediumint".into(),
+        "newdecimal" => "decimal".into(),
+        "blob" | "tiny_blob" | "medium_blob" | "long_blob" if column.character_set() != BINARY => "text".into(),
+        "var_string" | "string" if column.character_set() == BINARY => "binary".into(),
+        "var_string" => "varchar".into(),
+        "string" => "char".into(),
+        _ => name,
+    }
+}
+
+/// A row as JSON. BIT columns arrive as raw bytes and are shown as the number they hold.
+fn mysql_row_to_json(row: mysql_async::Row) -> Vec<serde_json::Value> {
+    use mysql_async::consts::ColumnType::MYSQL_TYPE_BIT;
+    let columns = row.columns();
+    row.unwrap()
+        .into_iter()
+        .zip(columns.iter())
+        .map(|(value, column)| match value {
+            mysql_async::Value::Bytes(bytes) if column.column_type() == MYSQL_TYPE_BIT => {
+                let number = bytes.iter().fold(0u64, |sum, byte| (sum << 8) | u64::from(*byte));
+                mysql_val_to_json(mysql_async::Value::UInt(number))
+            }
+            value => mysql_val_to_json(value),
+        })
+        .collect()
+}
+
 async fn mysql_fetch_page(
     conn: &mut mysql_async::Conn,
     schema: &str,
@@ -1734,17 +1980,18 @@ async fn mysql_fetch_page(
         .iter()
         .map(|c| c.name_str().into_owned())
         .collect();
+    let column_types = result.columns_ref().iter().map(mysql_type_name).collect();
     let raw_rows: Vec<mysql_async::Row> = result
         .collect()
         .await
         .context("Gagal mengambil baris MySQL")?;
     let mut rows = Vec::with_capacity(raw_rows.len());
     for r in raw_rows {
-        let vals: Vec<mysql_async::Value> = r.unwrap();
-        rows.push(vals.into_iter().map(mysql_val_to_json).collect());
+        rows.push(mysql_row_to_json(r));
     }
     Ok(QueryResult {
         columns,
+        column_types,
         rows,
         total_rows: Some(total_rows),
         duration_ms: t0.elapsed().as_millis() as u64,
@@ -1755,17 +2002,22 @@ async fn mysql_fetch_page(
 
 async fn mysql_run_query(conn: &mut mysql_async::Conn, sql: &str) -> Result<QueryResult> {
     let t0 = Instant::now();
-    let mut result = conn.query_iter(sql).await.context("Query MySQL gagal")?;
+    let mut result = conn
+        .query_iter(sql)
+        .await
+        .map_err(|error| anyhow!("Query MySQL gagal: {error}"))?;
     let columns: Vec<String> = result
         .columns_ref()
         .iter()
         .map(|c| c.name_str().into_owned())
         .collect();
+    let column_types = result.columns_ref().iter().map(mysql_type_name).collect();
     if columns.is_empty() {
         let affected = result.affected_rows();
         let _ = result.drop_result().await;
         return Ok(QueryResult {
             columns: Vec::new(),
+            column_types: Vec::new(),
             rows: Vec::new(),
             total_rows: Some(affected as i64),
             duration_ms: t0.elapsed().as_millis() as u64,
@@ -1781,12 +2033,12 @@ async fn mysql_run_query(conn: &mut mysql_async::Conn, sql: &str) -> Result<Quer
     let take_n = raw_rows.len().min(MAX_QUERY_ROWS);
     let mut rows = Vec::with_capacity(take_n);
     for r in raw_rows.into_iter().take(take_n) {
-        let vals: Vec<mysql_async::Value> = r.unwrap();
-        rows.push(vals.into_iter().map(mysql_val_to_json).collect());
+        rows.push(mysql_row_to_json(r));
     }
     let total_rows = Some(rows.len() as i64);
     Ok(QueryResult {
         columns,
+        column_types,
         rows,
         total_rows,
         duration_ms: t0.elapsed().as_millis() as u64,
@@ -1799,81 +2051,84 @@ async fn mysql_run_query(conn: &mut mysql_async::Conn, sql: &str) -> Result<Quer
     })
 }
 
+fn mysql_key_filter(
+    key: &HashMap<String, serde_json::Value>,
+    params: &mut Vec<mysql_async::Value>,
+) -> Result<String> {
+    let mut parts = Vec::with_capacity(key.len());
+    for (column, value) in key {
+        parts.push(format!("{} = ?", quote_mysql_ident(column)?));
+        params.push(json_to_mysql_val(value));
+    }
+    Ok(parts.join(" AND "))
+}
+
 async fn mysql_apply_edits(
     conn: &mut mysql_async::Conn,
     schema: &str,
     table: &str,
     edits: Vec<StagedEdit>,
+    nested: bool,
 ) -> Result<usize> {
     let qname = if schema.is_empty() {
         quote_mysql_ident(table)?
     } else {
         format!("{}.{}", quote_mysql_ident(schema)?, quote_mysql_ident(table)?)
     };
-    let mut tx = conn
-        .start_transaction(mysql_async::TxOpts::default())
-        .await
-        .context("Gagal memulai transaksi MySQL")?;
-    let mut affected = 0usize;
-
+    let mut statements = Vec::with_capacity(edits.len());
     for edit in edits {
-        match edit {
+        let mut params = Vec::new();
+        let sql = match edit {
             StagedEdit::Insert { values } => {
                 if values.is_empty() {
                     continue;
                 }
                 let mut cols = Vec::with_capacity(values.len());
-                let mut placeholders = Vec::with_capacity(values.len());
-                let mut params = Vec::with_capacity(values.len());
                 for (k, v) in &values {
                     cols.push(quote_mysql_ident(k)?);
-                    placeholders.push("?");
                     params.push(json_to_mysql_val(v));
                 }
-                let sql = format!(
+                format!(
                     "INSERT INTO {qname} ({}) VALUES ({})",
                     cols.join(", "),
-                    placeholders.join(", ")
-                );
-                tx.exec_drop(sql, params)
-                    .await
-                    .context("Insert MySQL gagal")?;
-                affected += tx.affected_rows() as usize;
+                    vec!["?"; cols.len()].join(", ")
+                )
             }
-            StagedEdit::Update {
-                pk_col,
-                pk_val,
-                changes,
-            } => {
+            StagedEdit::Update { key, changes } => {
                 if changes.is_empty() {
                     continue;
                 }
-                let qpk = quote_mysql_ident(&pk_col)?;
                 let mut sets = Vec::with_capacity(changes.len());
-                let mut params = Vec::with_capacity(changes.len() + 1);
                 for (k, v) in &changes {
                     sets.push(format!("{} = ?", quote_mysql_ident(k)?));
                     params.push(json_to_mysql_val(v));
                 }
-                params.push(json_to_mysql_val(&pk_val));
-                let sql = format!("UPDATE {qname} SET {} WHERE {qpk} = ?", sets.join(", "));
-                tx.exec_drop(sql, params)
-                    .await
-                    .context("Update MySQL gagal")?;
-                affected += tx.affected_rows() as usize;
+                let filter = mysql_key_filter(&key, &mut params)?;
+                format!("UPDATE {qname} SET {} WHERE {filter}", sets.join(", "))
             }
-            StagedEdit::Delete { pk_col, pk_val } => {
-                let qpk = quote_mysql_ident(&pk_col)?;
-                let sql = format!("DELETE FROM {qname} WHERE {qpk} = ?");
-                tx.exec_drop(sql, (json_to_mysql_val(&pk_val),))
-                    .await
-                    .context("Delete MySQL gagal")?;
-                affected += tx.affected_rows() as usize;
+            StagedEdit::Delete { key } => {
+                let filter = mysql_key_filter(&key, &mut params)?;
+                format!("DELETE FROM {qname} WHERE {filter}")
             }
-        }
+        };
+        statements.push((sql, params));
     }
 
-    tx.commit().await.context("Commit transaksi MySQL gagal")?;
+    let (begin, commit, rollback) = edit_transaction(nested);
+    conn.query_drop(begin)
+        .await
+        .context("Gagal memulai transaksi MySQL")?;
+    let mut affected = 0usize;
+    for (sql, params) in statements {
+        if let Err(error) = conn.exec_drop(sql, params).await {
+            let _ = conn.query_drop(rollback).await;
+            return Err(anyhow!("Perubahan MySQL gagal: {error}"));
+        }
+        affected += conn.affected_rows() as usize;
+    }
+    conn.query_drop(commit)
+        .await
+        .context("Commit transaksi MySQL gagal")?;
     Ok(affected)
 }
 
@@ -1982,8 +2237,7 @@ mod tests {
                 "main",
                 "items",
                 vec![StagedEdit::Update {
-                    pk_col: "id".into(),
-                    pk_val: serde_json::json!(1),
+                    key: HashMap::from([("id".into(), serde_json::json!(1))]),
                     changes: HashMap::from([("name".into(), serde_json::json!("beta"))]),
                 }],
             )
@@ -1997,14 +2251,82 @@ mod tests {
                 "main",
                 "items",
                 vec![StagedEdit::Delete {
-                    pk_col: "id".into(),
-                    pk_val: serde_json::json!(1),
+                    key: HashMap::from([("id".into(), serde_json::json!(1))]),
                 }],
             )
             .await
             .unwrap();
         assert_eq!(deleted, 1);
 
+        // Manual commit: grid edits and statements wait for the user.
+        let count = |snap: DbSchemaSnapshot| snap.tables[0].rows;
+        assert!(sessions.transaction("test-sqlite", TransactionAction::Manual).await.unwrap());
+        let row = |id: i64| StagedEdit::Insert {
+            values: HashMap::from([
+                ("id".into(), serde_json::json!(id)),
+                ("name".into(), serde_json::json!("x")),
+            ]),
+        };
+        sessions.apply_edits("test-sqlite", "main", "items", vec![row(1)]).await.unwrap();
+        sessions.transaction("test-sqlite", TransactionAction::Rollback).await.unwrap();
+        assert_eq!(count(sessions.list_tables("test-sqlite").await.unwrap()), 0);
+        sessions.run_query("test-sqlite", "INSERT INTO items VALUES (2, 'y')").await.unwrap();
+        sessions.run_query("test-sqlite", "COMMIT").await.unwrap();
+        sessions.run_query("test-sqlite", "INSERT INTO items VALUES (3, 'z')").await.unwrap();
+        sessions.transaction("test-sqlite", TransactionAction::Rollback).await.unwrap();
+        assert_eq!(count(sessions.list_tables("test-sqlite").await.unwrap()), 1);
+        assert!(!sessions.transaction("test-sqlite", TransactionAction::Auto).await.unwrap());
+
+        // Every key column counts, and an edit without one is refused.
+        sessions
+            .run_query("test-sqlite", "CREATE TABLE pair (a INT, b INT, v TEXT, PRIMARY KEY (a, b))")
+            .await
+            .unwrap();
+        sessions
+            .run_query("test-sqlite", "INSERT INTO pair VALUES (1, 1, 'p'), (1, 2, 'q')")
+            .await
+            .unwrap();
+        let change = |key: &[(&str, i64)]| StagedEdit::Update {
+            key: key.iter().map(|(k, v)| (k.to_string(), serde_json::json!(v))).collect(),
+            changes: HashMap::from([("v".into(), serde_json::json!("baru"))]),
+        };
+        let edit = vec![change(&[("a", 1), ("b", 2)])];
+        assert_eq!(sessions.apply_edits("test-sqlite", "main", "pair", edit).await.unwrap(), 1);
+        assert!(sessions.apply_edits("test-sqlite", "main", "pair", vec![change(&[])]).await.is_err());
+
+        // A running statement can be stopped.
+        let sessions = Arc::new(sessions);
+        let running = tokio::spawn({
+            let sessions = Arc::clone(&sessions);
+            async move {
+                sessions
+                    .run_query(
+                        "test-sqlite",
+                        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n) SELECT COUNT(*) FROM n",
+                    )
+                    .await
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        sessions.cancel("test-sqlite").await.unwrap();
+        assert!(timeout(Duration::from_secs(5), running).await.unwrap().unwrap().is_err());
+
         sessions.disconnect("test-sqlite").await;
+        assert!(sessions.cancel("test-sqlite").await.is_err());
+    }
+
+    #[test]
+    fn show_statements_only_read() {
+        assert!(!is_mutating_sql("SHOW CREATE TABLE `a`.`b`;"));
+        assert!(is_mutating_sql("SHOW TABLES; DROP TABLE x"));
+        assert!(is_mutating_sql("CREATE TABLE x (a int)"));
+    }
+
+    #[test]
+    fn postgres_values_are_quoted() {
+        assert_eq!(pg_literal(&serde_json::json!("O'Brien")), "'O''Brien'");
+        assert_eq!(pg_literal(&serde_json::json!("a\\' b")), "E'a\\\\'' b'");
+        assert_eq!(pg_literal(&serde_json::json!(5)), "'5'");
+        assert_eq!(pg_literal(&serde_json::Value::Null), "NULL");
     }
 }

@@ -1317,59 +1317,6 @@ html[data-style="manga"] .header {
   color: var(--ui-ink);
   box-shadow: 0 1px 2px #0000002e, inset 0 -2px 0 var(--ui-accent);
 }
-.db-body {
-  flex: 1;
-  min-height: 0;
-  display: flex;
-  overflow: hidden;
-}
-.db-schema-side {
-  width: 240px;
-  flex: none;
-  border-right: 1px solid var(--ui-border);
-  background: var(--ui-surface);
-  display: flex;
-  flex-direction: column;
-  min-height: 0;
-}
-.db-schema-head { padding: 8px; border-bottom: 1px solid var(--ui-border); }
-.db-schema-head input { width: 100%; font-size: 12px; padding: 6px 8px; }
-.db-table-list { flex: 1; overflow-y: auto; padding: 6px; display: flex; flex-direction: column; gap: 2px; }
-.db-table-item {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  width: 100%;
-  text-align: left;
-  padding: 6px 8px;
-  border-radius: 7px;
-  border: 1px solid transparent;
-  background: transparent;
-  color: var(--ui-secondary);
-  font-size: 12.5px;
-}
-.db-table-item:hover { background: var(--ui-elevated); color: var(--ui-ink); }
-.db-table-item.active {
-  background: color-mix(in srgb, var(--ui-accent) 16%, transparent);
-  border-color: color-mix(in srgb, var(--ui-accent) 40%, transparent);
-  color: var(--ui-ink);
-}
-.db-table-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.db-table-item small { color: var(--ui-muted); font-family: var(--font-mono); font-size: 11px; }
-.db-empty-hint { padding: 12px; font-size: 12px; color: var(--ui-muted); text-align: center; }
-.db-col-list {
-  max-height: 200px;
-  overflow-y: auto;
-  border-top: 1px solid var(--ui-border);
-  padding: 8px;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-.db-col-title { font-size: 11px; font-weight: 700; color: var(--ui-muted); text-transform: uppercase; letter-spacing: .04em; margin-bottom: 2px; }
-.db-col-item { display: flex; justify-content: space-between; align-items: center; gap: 6px; font-size: 11.5px; color: var(--ui-secondary); }
-.db-col-name { display: flex; align-items: center; gap: 4px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.db-col-item small { color: var(--ui-muted); font-family: var(--font-mono); font-size: 10.5px; }
 .db-pk, .db-fk {
   font-style: normal;
   font-size: 9.5px;
@@ -1379,32 +1326,9 @@ html[data-style="manga"] .header {
 }
 .db-pk { background: color-mix(in srgb, var(--ui-warn) 18%, transparent); color: var(--ui-warn); }
 .db-fk { background: color-mix(in srgb, var(--ui-key) 18%, transparent); color: var(--ui-key); }
-.db-main { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
 .db-banner { padding: 7px 12px; font-size: 12px; border-bottom: 1px solid var(--ui-border); }
 .db-banner.error { background: color-mix(in srgb, var(--ui-danger) 12%, var(--ui-surface)); color: var(--ui-danger); }
 .db-banner.ok { background: color-mix(in srgb, var(--ui-green) 12%, var(--ui-surface)); color: var(--ui-green); }
-.db-grid-wrap, .db-sql-wrap, .db-ddl-wrap { flex: 1; min-height: 0; display: flex; flex-direction: column; }
-.db-grid-toolbar, .db-sql-bar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 8px 12px;
-  border-bottom: 1px solid var(--ui-border);
-  background: var(--ui-surface);
-  font-size: 12.5px;
-}
-.db-sql-bar { justify-content: flex-start; }
-.db-grid-actions { display: flex; align-items: center; gap: 6px; }
-.db-insert-bar {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  padding: 8px 12px;
-  border-bottom: 1px solid var(--ui-border);
-  background: var(--ui-canvas);
-}
-.db-insert-bar input { width: 150px; font-size: 12px; padding: 5px 8px; }
 .db-table-scroll { flex: 1; overflow: auto; }
 .db-grid-table { table-layout: fixed; border-collapse: separate; border-spacing: 0; font-size: 12.5px; }
 .db-grid-table th, .db-grid-table td {
@@ -1437,19 +1361,6 @@ html[data-style="manga"] .header {
 .db-grid-table td.is-dirty { background: color-mix(in srgb, var(--ui-warn) 18%, transparent); }
 .db-grid-table tr.deleted-row { opacity: .45; text-decoration: line-through; }
 .db-grid-table td input { width: 100%; padding: 2px 4px; font-size: 12px; }
-.db-sql-editor {
-  min-height: 140px;
-  max-height: 240px;
-  resize: vertical;
-  border: none;
-  border-bottom: 1px solid var(--ui-border);
-  border-radius: 0;
-  padding: 12px;
-  font-family: var(--font-mono);
-  font-size: 13px;
-  background: var(--ui-canvas);
-  color: var(--ui-ink);
-}
 .db-ddl-code {
   flex: 1;
   overflow: auto;
@@ -1549,7 +1460,7 @@ html[data-style="manga"] .header {
 /* Workbench Session Layout (Navigator + Editor + Result Grid + Action Output) */
 .wb-body { flex: 1; min-height: 0; display: flex; overflow: hidden; }
 .wb-navigator {
-  width: 255px;
+  width: var(--nav-width, 255px);
   flex: none;
   border-right: 1px solid var(--ui-border);
   background: var(--ui-surface);
@@ -1580,14 +1491,14 @@ html[data-style="manga"] .header {
 }
 .wb-nav-filter { padding: 4px 8px 8px; border-bottom: 1px solid var(--ui-border); }
 /* Inputs/selects that live outside a <form> need the same look as form fields. */
-.wb-nav-filter input, .db-schema-head input, .db-insert-bar input, .wb-sql-toolbar select, .db-sql-bar select {
+.wb-nav-filter input, .wb-sql-toolbar select, .db-result-bar input, .db-panel-bar input[type=search], .db-panel-bar select, .sql-find input:not([type]), .db-form textarea, .db-dialog input, .db-value, .wb-output-head select {
   color: var(--ui-ink);
   background: var(--ui-canvas);
   border: 1px solid var(--ui-border-strong);
   border-radius: 7px;
   transition: border-color 120ms ease, box-shadow 120ms ease;
 }
-.wb-nav-filter input:focus-visible, .db-schema-head input:focus-visible, .db-insert-bar input:focus-visible, .wb-sql-toolbar select:focus-visible {
+.wb-nav-filter input:focus-visible, .wb-sql-toolbar select:focus-visible, .db-result-bar input:focus-visible, .db-panel-bar input[type=search]:focus-visible, .db-form textarea:focus-visible, .db-value:focus-visible {
   outline: none;
   border-color: var(--ui-accent);
   box-shadow: var(--ui-ring);
@@ -1662,44 +1573,6 @@ html[data-style="manga"] .header {
   flex-wrap: wrap;
 }
 .wb-sql-toolbar select { font-size: 12px; padding: 4px 8px; min-block-size: 28px; }
-.wb-editor-wrap {
-  display: flex;
-  min-height: 120px;
-  max-height: 240px;
-  height: 170px;
-  border-bottom: 1px solid var(--ui-border);
-  background: var(--ui-canvas);
-  overflow: auto;
-}
-.wb-gutter {
-  width: 38px;
-  flex: none;
-  padding: 10px 6px;
-  text-align: right;
-  font-family: var(--font-mono);
-  font-size: 12px;
-  line-height: 20px;
-  color: var(--ui-muted);
-  background: var(--ui-surface);
-  border-right: 1px solid var(--ui-border);
-  user-select: none;
-}
-.wb-sql-textarea:focus-visible { outline: none; box-shadow: none; }
-.wb-sql-textarea {
-  flex: 1;
-  border: none;
-  border-radius: 0;
-  resize: none;
-  overflow-y: hidden;
-  padding: 10px 12px;
-  font-family: var(--font-mono);
-  font-size: 13px;
-  line-height: 20px;
-  min-width: 0;
-  background: var(--ui-canvas);
-  color: var(--ui-ink);
-  outline: none;
-}
 .wb-result-pane {
   flex: 1;
   min-height: 140px;
@@ -1707,18 +1580,9 @@ html[data-style="manga"] .header {
   flex-direction: column;
   border-bottom: 1px solid var(--ui-border);
 }
-.wb-result-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 5px 10px;
-  background: var(--ui-surface);
-  border-bottom: 1px solid var(--ui-border);
-  font-size: 12px;
-}
 .wb-output-pane {
-  height: 130px;
-  min-height: 90px;
+  height: var(--output-height, 130px);
+  min-height: 60px;
   flex: none;
   display: flex;
   flex-direction: column;
@@ -1746,10 +1610,138 @@ html[data-style="manga"] .header {
   max-width: 380px;
 }
 .wb-output-table th { position: sticky; top: 0; background: var(--ui-surface); color: var(--ui-muted); font-weight: 600; }
+.wb-output-pane .wb-output-table { table-layout: fixed; min-width: 520px; }
 .wb-output-table tr.err td { color: var(--ui-danger); }
 
 .session-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
-.wb-output-pane { margin-top: auto; }
+
+/* Database session, laid out like MySQL Workbench. */
+.db-empty-hint { padding: 12px; margin: 0; font-size: 12px; color: var(--ui-muted); text-align: center; }
+.db-session .icon-btn.active { background: color-mix(in srgb, var(--ui-accent) 18%, transparent); color: var(--ui-accent); }
+.db-splitter { flex: none; background: var(--ui-border); touch-action: none; }
+.db-splitter.x { width: 4px; margin-left: -1px; cursor: col-resize; }
+.db-splitter.y { height: 4px; cursor: row-resize; }
+.db-splitter:hover, .db-splitter:focus-visible { background: var(--ui-accent); outline: none; }
+.wb-side-tabs { display: flex; border-bottom: 1px solid var(--ui-border); }
+.wb-side-tabs button { flex: 1; border: 0; border-bottom: 2px solid transparent; border-radius: 0; background: transparent; font-size: 11.5px; min-block-size: 28px; padding: 3px 6px; color: var(--ui-muted); }
+.wb-side-tabs button[aria-selected=true] { color: var(--ui-ink); border-bottom-color: var(--ui-accent); }
+.wb-navigator .wb-nav-filter { padding-top: 8px; }
+.wb-navigator .wb-nav-subhead { margin: 0; }
+.wb-tree button.wb-tree-row { min-block-size: 26px; justify-content: flex-start; }
+.wb-tree button.wb-group-label { padding: 2px 4px; font-size: 11.5px; }
+.wb-tree .wb-table-row { position: relative; min-block-size: 26px; }
+.wb-tree .active-schema .wb-tree-label { font-weight: 700; color: var(--ui-ink); }
+.wb-tree .wb-table-select { justify-content: flex-start; }
+.wb-tree .wb-col-tree { padding-left: 14px; }
+.wb-tree-note { margin: 0; padding: 2px 6px; font-size: 11px; color: var(--ui-muted); }
+.wb-col-row small { max-width: 50%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wb-row-tools { display: none; position: absolute; right: 2px; background: var(--ui-elevated); border-radius: 5px; }
+.wb-table-row:hover .wb-row-tools, .wb-table-row.selected .wb-row-tools, .wb-table-row:focus-within .wb-row-tools { display: flex; }
+.wb-row-tools .icon-btn { padding: 4px; }
+.wb-info-body { max-height: 150px; overflow: auto; padding-top: 8px; }
+.wb-info-body dl, .wb-additions dl { display: grid; grid-template-columns: auto 1fr; gap: 2px 10px; margin: 0; font-size: 11.5px; }
+.wb-info-body dd, .wb-additions dd { margin: 0; color: var(--ui-muted); overflow-wrap: anywhere; }
+.wb-tabs { display: flex; align-items: center; gap: 1px; overflow-x: auto; flex: none; background: var(--ui-elevated); border-bottom: 1px solid var(--ui-border); }
+.wb-tab { display: flex; align-items: center; flex: none; padding-right: 4px; border-right: 1px solid var(--ui-border); border-bottom: 2px solid transparent; }
+.wb-tab > button:first-child { border: 0; background: transparent; border-radius: 0; font-size: 12px; min-block-size: 28px; padding: 3px 6px 3px 10px; color: var(--ui-secondary); max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: block; }
+.wb-tab.active { background: var(--ui-surface); border-bottom-color: var(--ui-accent); }
+.wb-tab.active > button:first-child { color: var(--ui-ink); }
+.wb-tab .icon-btn { padding: 3px; }
+.wb-query { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.wb-sql-toolbar { gap: 3px; padding: 5px 8px; }
+.wb-sql-toolbar i { width: 1px; height: 18px; background: var(--ui-border-strong); margin: 0 4px; }
+.wb-sql-toolbar .primary { min-block-size: 28px; padding: 3px 10px; font-size: 12.5px; }
+.db-session .primary:not(:disabled) { color: var(--ui-on-accent); background: var(--ui-accent); border-color: var(--ui-accent); }
+.wb-check { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; padding: 0 4px; }
+
+.sql-editor { height: var(--editor-height, 190px); min-height: 60px; flex: none; display: flex; flex-direction: column; background: var(--ui-canvas); }
+.sql-find { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; padding: 5px 8px; border-bottom: 1px solid var(--ui-border); background: var(--ui-surface); font-size: 12px; }
+.sql-find input:not([type]) { width: 150px; font-size: 12px; padding: 3px 8px; }
+.sql-find button:not(.icon-btn) { min-block-size: 26px; padding: 2px 8px; font-size: 12px; }
+.sql-find label { display: inline-flex; align-items: center; gap: 4px; }
+.sql-scroll { flex: 1; min-height: 0; overflow: auto; }
+/* The coloured layer and the textarea on top of it must place every character alike. */
+.sql-stack { --sql-pad: 52px; position: relative; min-height: 100%; min-width: 100%; width: max-content; font: 13px/20px var(--font-mono); tab-size: 4; background: linear-gradient(90deg, var(--ui-surface) 42px, transparent 42px); }
+.sql-stack.wrap { width: auto; }
+.sql-stack.plain { --sql-pad: 12px; background: none; }
+.sql-layer, .sql-area { margin: 0; border: 0; padding: 6px 24px 6px var(--sql-pad); font: inherit; letter-spacing: normal; white-space: pre; tab-size: inherit; }
+.sql-stack.wrap .sql-layer, .sql-stack.wrap .sql-area { white-space: pre-wrap; overflow-wrap: anywhere; word-break: normal; }
+.sql-layer { color: var(--ui-ink); font-variant-ligatures: none; }
+.sql-area { position: absolute; inset: 0; width: 100%; height: 100%; resize: none; overflow: hidden; background: transparent; color: transparent; caret-color: var(--ui-ink); border-radius: 0; font-variant-ligatures: none; }
+.sql-area:focus-visible { outline: none; }
+.sql-area::placeholder { color: var(--ui-muted); }
+.sql-line { position: relative; }
+.sql-line::before { content: attr(data-n); position: absolute; left: calc(-1 * var(--sql-pad)); width: 27px; text-align: right; font-size: 11.5px; color: var(--ui-muted); white-space: nowrap; }
+.sql-line.starts::after { content: ''; position: absolute; left: calc(33px - var(--sql-pad)); top: 8px; width: 5px; height: 5px; border-radius: 50%; background: var(--ui-accent); }
+.sql-keyword { color: var(--ui-key); }
+.sql-type, .sql-function { color: var(--ui-accent); }
+.sql-string { color: var(--ui-string); }
+.sql-number { color: var(--ui-warn); }
+.sql-comment { color: var(--ui-muted); }
+.sql-marks { position: absolute; inset: 0; color: transparent; }
+.sql-marks mark { color: transparent; background: color-mix(in srgb, var(--ui-warn) 30%, transparent); border-radius: 2px; }
+.sql-marks mark.current { background: color-mix(in srgb, var(--ui-warn) 65%, transparent); }
+.sql-suggest { position: absolute; z-index: 5; margin: 0; padding: 4px; list-style: none; min-width: 200px; max-height: 130px; overflow: auto; border: 1px solid var(--ui-border-strong); border-radius: 8px; background: var(--ui-elevated); box-shadow: var(--ui-shadow-pop); font-size: 12px; }
+.sql-suggest li { display: flex; justify-content: space-between; gap: 18px; padding: 1px 7px; border-radius: 5px; cursor: pointer; }
+.sql-suggest li[aria-selected=true] { background: color-mix(in srgb, var(--ui-accent) 24%, transparent); }
+.sql-suggest b { font-weight: 500; }
+.sql-suggest small { color: var(--ui-muted); }
+.sql-suggest .kind-keyword { color: var(--ui-key); }
+
+.db-result, .db-panel, .wb-panel-host { flex: 1; min-height: 0; min-width: 0; display: flex; flex-direction: column; }
+.db-result-bar, .db-panel-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 4px 8px; border-bottom: 1px solid var(--ui-border); background: var(--ui-surface); font-size: 12px; }
+.db-result-bar input { width: 130px; font-size: 12px; padding: 3px 8px; }
+.db-result-count { margin-left: auto; color: var(--ui-muted); font-size: 11.5px; }
+.db-result-foot { display: flex; align-items: center; gap: 6px; padding: 4px 8px; min-height: 34px; border-top: 1px solid var(--ui-border); background: var(--ui-surface); font-size: 11.5px; color: var(--ui-muted); }
+.db-result-foot span { margin-right: auto; }
+.db-result-foot button { min-block-size: 26px; padding: 2px 10px; font-size: 12px; }
+.db-grid-table th button { all: unset; box-sizing: border-box; display: flex; align-items: center; gap: 4px; width: 100%; cursor: pointer; }
+.db-grid-table th button span { overflow: hidden; text-overflow: ellipsis; }
+.db-grid-table th button:focus-visible { outline: 2px solid var(--ui-accent); }
+.db-grid-table .db-row-head { left: 0; text-align: right; font-family: var(--font-mono); font-size: 11px; color: var(--ui-muted); background: var(--ui-surface); cursor: pointer; padding-block: 0; }
+.db-grid-table thead .db-row-head { z-index: 2; }
+.db-grid-table tbody tr.is-selected td:not(.is-dirty) { background: color-mix(in srgb, var(--ui-accent) 20%, transparent); }
+.db-grid-table tbody tr.new-row td { background: color-mix(in srgb, var(--ui-green) 12%, transparent); }
+.wb-result-tabs { display: flex; overflow-x: auto; flex: none; background: var(--ui-elevated); border-top: 1px solid var(--ui-border); }
+.wb-result-tabs button { flex: none; border: 0; border-top: 2px solid transparent; border-radius: 0; background: transparent; min-block-size: 26px; padding: 2px 12px; font-size: 12px; color: var(--ui-secondary); }
+.wb-result-tabs button[aria-selected=true] { border-top-color: var(--ui-accent); color: var(--ui-ink); background: var(--ui-surface); }
+.db-form { flex: 1; overflow: auto; padding: 10px; display: grid; gap: 7px; align-content: start; }
+.db-form-nav { display: flex; align-items: center; gap: 10px; font-size: 12px; }
+.db-form label { display: grid; grid-template-columns: minmax(90px, 180px) minmax(0, 560px); gap: 10px; align-items: start; font-size: 12px; }
+.db-form label span { overflow-wrap: anywhere; padding-top: 5px; color: var(--ui-secondary); }
+.db-form textarea { font: 12px/18px var(--font-mono); padding: 5px 8px; resize: vertical; }
+.db-panel-bar h3 { margin: 0 6px 0 0; font-size: 13px; }
+.db-panel-bar button { min-block-size: 28px; padding: 3px 10px; font-size: 12px; }
+.db-panel-bar input[type=search], .db-panel-bar select, .wb-output-head select { font-size: 12px; padding: 4px 8px; min-block-size: 28px; }
+.wb-output-head select { min-block-size: 24px; padding: 1px 6px; }
+.db-panel-bar label { display: inline-flex; align-items: center; gap: 5px; }
+.db-panel-bar small { color: var(--ui-muted); }
+.db-rows td.is-null { color: var(--ui-muted); font-style: italic; }
+.db-small { min-block-size: 22px; padding: 0 8px; font-size: 11.5px; }
+.db-found h4 { margin: 10px 10px 4px; font-size: 12.5px; }
+.db-found h4 small { color: var(--ui-muted); font-weight: 400; }
+.db-checks { padding: 10px 14px; display: grid; gap: 5px; align-content: start; font-size: 12.5px; }
+.db-checks label { display: flex; align-items: center; gap: 7px; }
+.db-checks small { color: var(--ui-muted); }
+.db-import { padding: 10px 14px; font-size: 12.5px; }
+.db-import progress { width: 100%; }
+.wb-additions { width: 240px; flex: none; display: flex; flex-direction: column; min-height: 0; border-left: 1px solid var(--ui-border); background: var(--ui-surface); }
+.wb-additions-body { flex: 1; overflow: auto; padding: 8px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; align-content: start; font-size: 12px; }
+.wb-additions pre { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font: 11.5px/1.5 var(--font-mono); }
+.wb-snippet { display: flex; align-items: center; }
+.wb-snippet > button:first-child { flex: 1; min-width: 0; display: grid; justify-items: start; gap: 1px; padding: 5px 8px; text-align: left; }
+.wb-snippet b { font-weight: 600; font-size: 12px; }
+.wb-snippet small { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ui-muted); font: 11px var(--font-mono); }
+.db-menu { position: fixed; z-index: 60; display: grid; padding: 5px; min-width: 200px; max-height: calc(100dvh - 8px); overflow: auto; border: 1px solid var(--ui-border-strong); border-radius: 10px; background: var(--ui-elevated); box-shadow: var(--ui-shadow-pop); }
+.db-menu button { justify-content: flex-start; min-block-size: 28px; padding: 3px 10px; border-color: transparent; background: transparent; font-size: 12.5px; }
+.db-menu hr { width: 100%; margin: 4px 0; border: 0; border-top: 1px solid var(--ui-border); }
+.db-menu .danger-item { color: var(--ui-danger); }
+.db-dialog.wide { max-width: min(820px, calc(100vw - 28px)); }
+.db-dialog input { width: 100%; }
+.db-dialog .db-ddl-code { max-height: 200px; border: 1px solid var(--ui-border); border-radius: 8px; margin: 10px 0; }
+.db-value { width: 100%; height: 45vh; font: 12.5px/1.5 var(--font-mono); padding: 10px; }
+.db-dialog-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }
+.db-danger { background: var(--ui-danger); border-color: var(--ui-danger); color: var(--ui-canvas); }
 
 @media (max-width: 650px) {
   /* The popover hangs off a mid-header button; pin it to the viewport so it is never cut off. */
@@ -1758,10 +1750,12 @@ html[data-style="manga"] .header {
   /* Database workbench: stack the navigator above the editor instead of squeezing it. */
   .wb-body { flex-direction: column; overflow-y: auto; }
   .wb-navigator { width: auto; max-width: none; max-height: 190px; flex: none; border-right: 0; border-bottom: 1px solid var(--ui-border); }
-  .wb-info-box, .wb-nav-subhead { display: none; }
+  .wb-info-box { display: none; }
   .wb-center { flex: 1 0 auto; }
-  .wb-editor-wrap { height: 120px; }
-  .wb-result-pane { height: 320px; flex: none; }
+  .wb-query .sql-editor { height: 140px; }
+  .wb-result-pane, .wb-panel-host { height: 420px; flex: none; }
+  .db-splitter { display: none; }
+  .wb-additions { width: auto; border-left: 0; border-top: 1px solid var(--ui-border); max-height: 320px; flex: none; }
 
   /* The page itself scrolls while the connection panel is open, so lists need their own bound. */
   .layout:not(.sidebar-hidden):not(.focus-mode) .fm-table-wrap { max-height: 62dvh; }

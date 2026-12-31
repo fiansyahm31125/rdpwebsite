@@ -1563,6 +1563,11 @@ pub fn gateway_router_with_store(
         .route("/api/db/page", post(db_page_handler).options(api_preflight))
         .route("/api/db/query", post(db_query_handler).options(api_preflight))
         .route("/api/db/apply", post(db_apply_handler).options(api_preflight))
+        .route("/api/db/cancel", post(db_cancel_handler).options(api_preflight))
+        .route(
+            "/api/db/transaction",
+            post(db_transaction_handler).options(api_preflight),
+        )
         .route("/api/app/windows", get(app_windows_handler).options(api_preflight))
         .route("/api/app/restore", post(app_restore_handler).options(api_preflight))
         .route("/api/app/restart-cdp", post(app_restart_cdp_handler).options(api_preflight))
@@ -4664,6 +4669,43 @@ struct DbUseSchemaRequest {
     schema: String,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DbTransactionRequest {
+    session_id: String,
+    action: db_client::TransactionAction,
+}
+
+async fn db_cancel_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<DbSessionIdRequest>,
+) -> Response {
+    let Some(origin) = validated_origin(&state, &headers).map(str::to_string) else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    let response = match state.db_sessions.cancel(&req.session_id).await {
+        Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
+        Err(error) => (StatusCode::BAD_GATEWAY, format!("{error:#}")).into_response(),
+    };
+    with_cors(response, &origin)
+}
+
+async fn db_transaction_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<DbTransactionRequest>,
+) -> Response {
+    let Some(origin) = validated_origin(&state, &headers).map(str::to_string) else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    let response = match state.db_sessions.transaction(&req.session_id, req.action).await {
+        Ok(manual) => Json(serde_json::json!({ "manualCommit": manual })).into_response(),
+        Err(error) => (StatusCode::BAD_GATEWAY, format!("{error:#}")).into_response(),
+    };
+    with_cors(response, &origin)
+}
+
 async fn db_test_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -4675,7 +4717,7 @@ async fn db_test_handler(
     match state.db_sessions.test_connection(&req).await {
         Ok(res) => with_cors(Json(res).into_response(), &origin),
         Err(error) => with_cors(
-            (StatusCode::BAD_GATEWAY, error.to_string()).into_response(),
+            (StatusCode::BAD_GATEWAY, format!("{error:#}")).into_response(),
             &origin,
         ),
     }
@@ -4692,7 +4734,7 @@ async fn db_connect_handler(
     match state.db_sessions.connect(&req).await {
         Ok(snap) => with_cors(Json(snap).into_response(), &origin),
         Err(error) => with_cors(
-            (StatusCode::BAD_GATEWAY, error.to_string()).into_response(),
+            (StatusCode::BAD_GATEWAY, format!("{error:#}")).into_response(),
             &origin,
         ),
     }
@@ -4721,7 +4763,7 @@ async fn db_tables_handler(
     match state.db_sessions.list_tables(&req.session_id).await {
         Ok(snap) => with_cors(Json(snap).into_response(), &origin),
         Err(error) => with_cors(
-            (StatusCode::BAD_GATEWAY, error.to_string()).into_response(),
+            (StatusCode::BAD_GATEWAY, format!("{error:#}")).into_response(),
             &origin,
         ),
     }
@@ -4741,7 +4783,7 @@ async fn db_use_schema_handler(
             &origin,
         ),
         Err(error) => with_cors(
-            (StatusCode::BAD_REQUEST, error.to_string()).into_response(),
+            (StatusCode::BAD_REQUEST, format!("{error:#}")).into_response(),
             &origin,
         ),
     }
@@ -4762,7 +4804,7 @@ async fn db_page_handler(
     {
         Ok(result) => with_cors(Json(result).into_response(), &origin),
         Err(error) => with_cors(
-            (StatusCode::BAD_GATEWAY, error.to_string()).into_response(),
+            (StatusCode::BAD_GATEWAY, format!("{error:#}")).into_response(),
             &origin,
         ),
     }
@@ -4779,7 +4821,7 @@ async fn db_query_handler(
     match state.db_sessions.run_query(&req.session_id, &req.sql).await {
         Ok(result) => with_cors(Json(result).into_response(), &origin),
         Err(error) => with_cors(
-            (StatusCode::BAD_REQUEST, error.to_string()).into_response(),
+            (StatusCode::BAD_REQUEST, format!("{error:#}")).into_response(),
             &origin,
         ),
     }
@@ -4803,7 +4845,7 @@ async fn db_apply_handler(
             &origin,
         ),
         Err(error) => with_cors(
-            (StatusCode::BAD_REQUEST, error.to_string()).into_response(),
+            (StatusCode::BAD_REQUEST, format!("{error:#}")).into_response(),
             &origin,
         ),
     }
