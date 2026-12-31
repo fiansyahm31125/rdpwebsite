@@ -5,6 +5,7 @@ import {
 } from 'lucide-react';
 import { protocolBadge, protocolOf } from './protocols';
 import { offerRemote } from './mcpBridge';
+import { connectRequest, refreshedSession } from './dbTarget';
 import { looksReadOnlySql } from './mcpInput';
 import { beautifySql, changeKeywordCase, editableSource, firstWord, splitStatements, statementAt, touchesAllRows, withLimit } from './sqlTools';
 import { createStatement, fullName, quoteName, quoteText, routinesQuery, tableDetails, tableStatement } from './dbCatalog';
@@ -131,7 +132,7 @@ let nextId = 1;
 const newId = () => nextId++;
 const queryTab = (title, sql = '') => ({ id: newId(), kind: 'query', title, sql, results: [], active: 0, error: '' });
 
-export function DbSession({ session, visible, update, focusMode, onToggleFocus }) {
+export function DbSession({ session, saved, onSessionChange, visible, update, focusMode, onToggleFocus }) {
   const profile = session.profile;
   const engine = protocolOf(profile);
   const readOnly = Boolean(profile.readOnly);
@@ -210,26 +211,17 @@ export function DbSession({ session, visible, update, focusMode, onToggleFocus }
     return data;
   }, [post, pushLog, takeSnapshot]);
 
+  // Always connects with the profile as it is saved now: the user may have corrected it since.
+  const targetRef = useRef(null);
+  targetRef.current = () => refreshedSession(session, saved);
   const connect = useCallback(async () => {
+    const target = targetRef.current();
+    onSessionChange(target);
     setStatus('Menghubungkan');
     setConnectError('');
     update(session.id, 'Menghubungkan');
     try {
-      const data = await post('connect', {
-        engine,
-        host: String(profile.host || '127.0.0.1').trim(),
-        port: Number(profile.port) || (engine === 'postgres' ? 5432 : 3306),
-        database: String(profile.database || (engine === 'sqlite' ? ':memory:' : '')).trim(),
-        username: String(profile.username || '').trim(),
-        password: String(session.password || ''),
-        readOnly,
-        useSsh: Boolean(profile.useSsh),
-        sshHost: String(profile.sshHost || '').trim(),
-        sshPort: Number(profile.sshPort || 22) || 22,
-        sshUsername: String(profile.sshUsername || '').trim(),
-        sshPassword: String(session.sshPassword || ''),
-        sshFingerprint: String(profile.sshFingerprint || '').trim(),
-      });
+      const data = await post('connect', connectRequest(target));
       connected.current = true;
       const next = takeSnapshot(data);
       setManualCommit(false);
@@ -243,12 +235,17 @@ export function DbSession({ session, visible, update, focusMode, onToggleFocus }
       update(session.id, 'Gagal terhubung');
       pushLog('Connect', message, null, true);
     }
-  }, [engine, post, profile, pushLog, readOnly, session.id, session.password, session.sshPassword, takeSnapshot, update]);
+  }, [onSessionChange, post, pushLog, session.id, takeSnapshot, update]);
 
   useEffect(() => {
     connect();
     return () => { if (connected.current) post('disconnect').catch(() => {}); };
   }, [connect, post]);
+
+  // Correcting the profile of a tab that could not connect is enough to try again.
+  useEffect(() => {
+    if (status === 'Gagal terhubung' && refreshedSession(session, saved) !== session) connect();
+  }, [status, session, saved, connect]);
 
   const useSchema = useCallback(async (name) => {
     try {

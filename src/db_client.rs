@@ -1753,7 +1753,15 @@ async fn connect_mysql(
             if let Some(t) = ssh_tunnel {
                 t.close().await;
             }
-            return Err(anyhow!("Koneksi MySQL gagal: {err}"));
+            return Err(match err {
+                mysql_async::Error::Io(_) => anyhow!(
+                    "Tidak dapat menghubungi MySQL di {}:{}{}. Periksa host dan port, dan pastikan server MySQL menyala. ({err})",
+                    req.host,
+                    req.port,
+                    if req.use_ssh { " lewat SSH" } else { "" },
+                ),
+                err => anyhow!("Koneksi MySQL gagal: {err}"),
+            });
         }
         Err(_) => {
             if let Some(t) = ssh_tunnel {
