@@ -598,6 +598,10 @@ export function ChromeCdpSession({
 
     const startStream = () => {
       streamingRef.current = true;
+      // Chrome treats a covered or background tab as hidden and stops its animations, so popups
+      // that fade out never go away and swallow every later click. While it is watched here, let
+      // the page behave as the one in front.
+      if (!electronMode) sendCdpFireAndForget('Emulation.setFocusEmulationEnabled', { enabled: true });
       const quality = liteMode ? 48 : 78;
       const maxWidth = liteMode ? 1024 : 1600;
       const maxHeight = liteMode ? 768 : 1080;
@@ -742,8 +746,9 @@ export function ChromeCdpSession({
       streamingRef.current = false;
       latestFrameDataRef.current = null;
       sendCdpFireAndForget('Page.stopScreencast');
+      if (!electronMode) sendCdpFireAndForget('Emulation.setFocusEmulationEnabled', { enabled: false });
     }
-  }, [streamWanted, status, sendCdpFireAndForget]);
+  }, [electronMode, streamWanted, status, sendCdpFireAndForget]);
 
   useEffect(() => () => {
     clearTimeout(bannerTimerRef.current);
@@ -875,21 +880,40 @@ export function ChromeCdpSession({
     requestSnapshot();
   };
 
+  // Chrome on the gateway's computer shares its clipboard, so it can paste by itself. That gives
+  // the page a real paste event, with line breaks, formatting and pictures.
+  const nativePaste = localTarget && !electronMode;
+  const pendingPasteRef = useRef(null);
   const pasteClipboardText = useCallback(async () => {
-    if (!live) return;
+    if (!interactive) {
+      // Ctrl+V right after switching tabs: paste once the page is there.
+      pendingPasteRef.current = { targetId: activeTargetId, at: Date.now() };
+      return;
+    }
     try {
       let text = '';
+      let kind = '';
       try {
         const resp = await fetch(gatewayUrl('/api/clipboard/local'), { cache: 'no-store' });
         if (resp.ok) {
           const data = await resp.json();
+          kind = data?.kind || '';
           if (data?.kind === 'text' && typeof data.text === 'string') {
             text = data.text;
           }
         }
       } catch {}
+      const fromGateway = Boolean(text) || kind === 'files' || kind === 'remote';
       if (!text && navigator.clipboard?.readText) {
-        text = await navigator.clipboard.readText();
+        text = await navigator.clipboard.readText().catch(() => '');
+      }
+      // Without text it may still be a picture, which the gateway reports as empty.
+      if (nativePaste && (fromGateway || !text)) {
+        const key = { key: 'v', code: 'KeyV', modifiers: 2, windowsVirtualKeyCode: 86, nativeVirtualKeyCode: 86 };
+        await sendCdp('Input.dispatchKeyEvent', { type: 'rawKeyDown', ...key, commands: ['paste'] });
+        await sendCdp('Input.dispatchKeyEvent', { type: 'keyUp', ...key });
+        requestSnapshot();
+        return;
       }
       if (!text) {
         showBanner({ kind: 'error', text: 'Clipboard lokal kosong atau tidak berisi teks.' }, 2600);
@@ -903,7 +927,14 @@ export function ChromeCdpSession({
       // Keep typing going to the remote page after using the toolbar button.
       focusRemoteInput();
     }
-  }, [live, sendCdp, showBanner, focusRemoteInput]);
+  }, [activeTargetId, interactive, nativePaste, sendCdp, showBanner, focusRemoteInput, requestSnapshot]);
+
+  useEffect(() => {
+    const pending = pendingPasteRef.current;
+    if (!interactive || !pending) return;
+    pendingPasteRef.current = null;
+    if (pending.targetId === activeTargetId && Date.now() - pending.at < 8000) pasteClipboardText();
+  }, [interactive, activeTargetId, pasteClipboardText]);
 
   const insertRemoteText = useCallback((text) => {
     if (!interactive || !text) return;
@@ -957,12 +988,12 @@ export function ChromeCdpSession({
   }, []);
 
   const handleCanvasKeyDown = (event) => {
-    if (!interactive) return;
     if ((event.ctrlKey || event.metaKey) && !event.altKey && event.key.toLowerCase() === 'v') {
       event.preventDefault();
       pasteClipboardText();
       return;
     }
+    if (!interactive) return;
     event.preventDefault();
     const modifiers = cdpModifiers(event);
     const keyCode = resolveVirtualKeyCode(event);
@@ -1239,6 +1270,8 @@ export function ChromeCdpSession({
 
   const handleSelectTab = async (targetId) => {
     setActiveTargetId(targetId);
+    // As in Chrome, typing and Ctrl+V go to the page right after its tab was clicked.
+    focusRemoteInput();
     // Activating a tab raises the Chrome window on this computer, so only app windows get it.
     // A Chrome tab is viewed and clicked through CDP where it is.
     if (electronMode) {
