@@ -249,10 +249,13 @@ export function changedAreas({ tiles, columns, rows }, width, height) {
   ]);
 }
 
-/** Whether a terminal's last line asks for a password, which it then does not show. */
+/**
+ * Whether a terminal's last line asks for a password, which it then does not show. Git names the
+ * address in quotes: Password for 'https://user@github.com':
+ */
 export function isPasswordPrompt(text) {
   const last = String(text ?? '').trimEnd().split('\n').at(-1) || '';
-  return /(password|passphrase|passcode|kata sandi|sandi|\bpin)\b[^:]*:$/i.test(last.trim());
+  return /(password|passphrase|passcode|kata sandi|sandi|\bpin)\b( for '[^']*')?[^:]*:$/i.test(last.trim());
 }
 
 /**

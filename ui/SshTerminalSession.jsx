@@ -18,6 +18,7 @@ import {
 import { destination } from './protocols';
 import { offerRemote } from './mcpBridge';
 import { isPasswordPrompt } from './mcpInput';
+import { terminalText } from './terminalText';
 
 const MOBILE_SHORTCUT_KEYS = [
   { label: 'Esc', seq: '\x1b', title: 'Escape' },
@@ -102,14 +103,7 @@ export function SshTerminalSession({ session, visible, update, focusMode, onTogg
   // (host, username, password) never leave this component.
   const readTerminalText = React.useCallback((maxLines) => {
     const term = termRef.current;
-    if (!term) return '';
-    const buffer = term.buffer.active;
-    const lines = [];
-    for (let index = 0; index < buffer.length; index += 1) {
-      lines.push(buffer.getLine(index)?.translateX(true) ?? '');
-    }
-    while (lines.length && !lines.at(-1)) lines.pop();
-    return lines.slice(-maxLines).join('\n');
+    return term ? terminalText(term.buffer.active, maxLines) : '';
   }, []);
 
   useEffect(() => {

@@ -87,10 +87,10 @@ test('only changed parts of the screen are sent', () => {
 });
 
 test('saved passwords go only to a password prompt or the site they belong to', () => {
-  for (const text of ['[sudo] password for budi: ', 'ls\nPassword:', "root@pc's password:\n", 'Enter passphrase for key /a/b:', 'Kata sandi:']) {
+  for (const text of ['[sudo] password for budi: ', 'ls\nPassword:', "root@pc's password:\n", 'Enter passphrase for key /a/b:', 'Kata sandi:', "Password for 'https://budi@github.com': "]) {
     assert.ok(isPasswordPrompt(text), text);
   }
-  for (const text of ['', 'budi@pc:~$ ', 'Password: \nbudi@pc:~$', 'cat password.txt', 'New user:']) {
+  for (const text of ['', 'budi@pc:~$ ', 'Password: \nbudi@pc:~$', 'cat password.txt', 'New user:', "password 'https://x': selesai"]) {
     assert.ok(!isPasswordPrompt(text), text);
   }
   assert.ok(isHostOf('contoh.com', 'www.contoh.com'));
