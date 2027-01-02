@@ -11,6 +11,7 @@ import {
   Plus,
   RefreshCw,
   RotateCw,
+  Search,
   X,
 } from 'lucide-react';
 import { ZoomControl } from './ZoomControl';
@@ -186,6 +187,8 @@ export function ChromeCdpSession({
   selectedWindowIdRef.current = selectedWindowId;
   const [targets, setTargets] = useState([]);
   const [activeTargetId, setActiveTargetId] = useState('');
+  const [tabQuery, setTabQuery] = useState('');
+  const tabstripRef = useRef(null);
   const [addressInput, setAddressInput] = useState('');
   const [addressFocused, setAddressFocused] = useState(false);
   const addressFocusedRef = useRef(false);
@@ -1293,9 +1296,26 @@ export function ChromeCdpSession({
     }
   };
 
-  const visibleTargets = selectedWindowId && selectedWindowId !== 'all' && windows.length > 0
-    ? targets.filter(item => String(item.windowId) === selectedWindowId)
-    : targets;
+  // A search looks through the tabs of every window.
+  const tabWords = tabQuery.toLowerCase().split(/\s+/).filter(Boolean);
+  const visibleTargets = tabWords.length > 0
+    ? targets.filter(item => tabWords.every(word => `${item.title || ''} ${item.url || ''}`.toLowerCase().includes(word)))
+    : selectedWindowId && selectedWindowId !== 'all' && windows.length > 0
+      ? targets.filter(item => String(item.windowId) === selectedWindowId)
+      : targets;
+
+  const pickTab = (item) => {
+    setTabQuery('');
+    if (selectedWindowId && selectedWindowId !== 'all' && item.windowId !== undefined && item.windowId !== null) {
+      setSelectedWindowId(String(item.windowId));
+    }
+    handleSelectTab(item.id);
+  };
+
+  useEffect(() => {
+    if (tabQuery) return;
+    tabstripRef.current?.querySelector('.chrome-tab.active')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  }, [activeTargetId, tabQuery, selectedWindowId]);
 
   const formatWindowOption = (win, idx) => {
     const rawTitle = String(win.title || '').trim();
@@ -1363,11 +1383,26 @@ export function ChromeCdpSession({
 
     {targets.length > 0 && (!electronMode || targets.length > 1) && (
       <div className="chrome-toolbar">
-        <div className="chrome-tabstrip" role="tablist" aria-label="Tab Chrome terbuka">
+        <div className="chrome-tabs-row">
+        <label className="search chrome-tab-search">
+          <Search size={14} aria-hidden="true"/>
+          <input
+            type="search"
+            aria-label="Cari tab"
+            placeholder={`Cari ${targets.length} tab…`}
+            value={tabQuery}
+            onChange={event => setTabQuery(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === 'Escape') setTabQuery('');
+              if (event.key === 'Enter' && tabWords.length > 0 && visibleTargets[0]) pickTab(visibleTargets[0]);
+            }}
+          />
+        </label>
+        <div ref={tabstripRef} className="chrome-tabstrip" role="tablist" aria-label="Tab Chrome terbuka">
           {visibleTargets.map(item => {
             const isCurrent = item.id === activeTargetId;
             return <div key={item.id} className={'chrome-tab' + (isCurrent ? ' active' : '')} role="tab" aria-selected={isCurrent}>
-              <button type="button" className="chrome-tab-btn" onClick={() => handleSelectTab(item.id)} title={`${item.title || 'Tab'}\n${item.url || ''}`}>
+              <button type="button" className="chrome-tab-btn" onClick={() => pickTab(item)} title={`${item.title || 'Tab'}\n${item.url || ''}`}>
                 <Globe size={13} aria-hidden="true"/>
                 <span>{item.title || item.url || 'Tab baru'}</span>
               </button>
@@ -1376,9 +1411,11 @@ export function ChromeCdpSession({
               </button>
             </div>;
           })}
+          {visibleTargets.length === 0 && tabWords.length > 0 && <span className="chrome-tabs-none">Tidak ada tab yang cocok.</span>}
           <button type="button" className="chrome-tab-add" onClick={handleNewTab} aria-label="Tab Chrome baru" title="Buka tab Chrome baru">
             <Plus size={14}/>
           </button>
+        </div>
         </div>
 
         <form className="chrome-nav" onSubmit={handleNavigate}>

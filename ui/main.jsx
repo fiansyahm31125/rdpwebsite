@@ -1,7 +1,7 @@
-import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { isTauri } from '@tauri-apps/api/core';
-import { ArrowUpRight, Cable, ChevronUp, ClipboardCopy, ClipboardPaste, Database, Expand, FolderLock, FolderOpen, Globe, Laptop, LayoutGrid, Maximize2, Minimize2, Monitor, Palette, PanelLeftClose, PanelLeftOpen, Paperclip, Pencil, Plus, Search, Terminal, Trash2, Upload, X } from 'lucide-react';
+import { ArrowUpRight, Cable, ChevronUp, ClipboardCopy, ClipboardPaste, Database, Expand, FolderLock, FolderOpen, FolderPlus, Globe, Laptop, LayoutGrid, Maximize2, Minimize2, Monitor, Palette, PanelLeftClose, PanelLeftOpen, Paperclip, Pencil, Plus, Search, Terminal, Trash2, Upload, X } from 'lucide-react';
 import './style.css';
 import { UpdateNotice } from './UpdateNotice';
 import { WebModeControl } from './WebModeControl';
@@ -12,6 +12,8 @@ import { FileManagerSession } from './FileManagerSession';
 import { ChromeCdpSession } from './ChromeCdpSession';
 import { AppWindowSession } from './AppWindowSession';
 import { DbSession } from './DbSession';
+import { ConnectionList, FolderForm, FolderNotEmpty } from './ConnectionList';
+import { groupByFolder, moveToFolder, splitItems } from './folders';
 import { McpButton, McpDialog } from './McpControl';
 import { VaultButton, VaultDialog } from './Vault';
 import { GUARDED_CLIPBOARD_MESSAGE, guardRdpClipboard, isGuardedText, offerRemote, rdpRemote, useMcpBridge, vncRemote, watchSentText } from './mcpBridge';
@@ -81,6 +83,7 @@ const defaults = {
   savedPassword: '',
   savedSshPassword: '',
   savedSessionToken: '',
+  folderId: '',
 };
 let remoteModules;
 
@@ -2158,7 +2161,7 @@ function AppearanceDialog({ appearance, setAppearance, close }) {
   </Dialog>;
 }
 
-function ProfileForm({ profile, mode = 'computer', save, remove, close }) {
+function ProfileForm({ folders = [], profile, mode = 'computer', save, remove, close }) {
   const initialProto = profile ? protocolOf(profile) : (mode === 'database' ? 'mysql' : 'rdp');
   const [form, setForm] = useState({
     ...defaults,
@@ -2394,6 +2397,14 @@ function ProfileForm({ profile, mode = 'computer', save, remove, close }) {
         Nama koneksi
         <input required placeholder={isMysql ? 'laragon MySQL' : isPostgres ? 'Production DB' : isSqlite ? 'Local SQLite' : isApp ? 'Paint / GitHub Desktop' : isChrome ? 'Browser Lokal' : isS3 ? 'Bucket Backup S3' : isWebDav ? 'Nextcloud WebDAV' : isSshFamily ? 'VPS Production' : isFtp ? 'FTP Server' : isVnc ? 'Server VNC' : 'PC kantor'} autoFocus {...field('name')}/>
       </label>
+
+      {folders.length > 0 && <label>
+        Folder <small>opsional</small>
+        <select value={folders.some(folder => folder.id === form.folderId) ? form.folderId : ''} onChange={event => setForm({ ...form, folderId: event.target.value })}>
+          <option value="">Tanpa folder</option>
+          {groupByFolder([], folders).groups.map(({ folder }) => <option key={folder.id} value={folder.id}>{folder.name}</option>)}
+        </select>
+      </label>}
 
       {isSqlite && <>
         <label>
@@ -2735,7 +2746,9 @@ function ConnectForm({ profile, start, close }) {
 }
 
 function App() {
-  const [profiles, setProfiles] = useState(readProfiles);
+  // Connections and their folders, as they are stored.
+  const [items, setItems] = useState(readProfiles);
+  const { profiles, folders } = useMemo(() => splitItems(items), [items]);
   const [sessions, setSessions] = useState([]);
   const [tabOrder, setTabOrder] = useState([]);
   const [tabDrag, setTabDrag] = useState(null);
@@ -2762,6 +2775,7 @@ function App() {
   const toggleFocus = React.useCallback(() => setFocusMode(active => !active), []);
   useMcpBridge({ url: mcpBridgeUrl, active: mcpAvailable, profiles, sessions, statuses });
   const modeProfiles = profiles.filter(profile => workspaceModeOf(profile) === workspaceMode);
+  const modeFolders = folders.filter(folder => folder.mode === workspaceMode);
   const filtered = modeProfiles.filter(profile => [
     profile.name,
     profile.host,
@@ -2776,6 +2790,7 @@ function App() {
     protocolBadge(profile),
     profile.useSsh ? 'ssh' : '',
   ].some(value => String(value || '').toLowerCase().includes(query.trim().toLowerCase())));
+  const filteredIds = new Set(filtered.map(profile => profile.id));
 
   useLayoutEffect(() => {
     applyAppearance(appearance);
@@ -2818,7 +2833,7 @@ function App() {
 
         if (!active || saveRevisionRef.current !== revisionAtStart) return;
         writeProfilesCache(resolved);
-        setProfiles(resolved);
+        setItems(resolved);
       } catch {}
 
       try {
@@ -2861,7 +2876,7 @@ function App() {
     };
     const onStorage = (event) => {
       if (event.key === APPEARANCE_KEY) setAppearance(loadAppearance());
-      if (event.key === storageKey) setProfiles(readProfiles());
+      if (event.key === storageKey) setItems(readProfiles());
     };
     media?.addEventListener?.('change', onSchemeChange);
     window.addEventListener('storage', onStorage);
@@ -2871,11 +2886,12 @@ function App() {
     };
   }, [appearance]);
 
-  function commitProfiles(next) {
+  function commitProfiles(nextProfiles, nextFolders = folders) {
+    const next = [...nextFolders, ...nextProfiles];
     saveRevisionRef.current += 1;
     const cached = writeProfilesCache(next);
     try { localStorage.setItem(profilesMigratedKey, '1'); } catch {}
-    setProfiles(next);
+    setItems(next);
     saveSharedProfiles(next)
       .then(() => setStorageError(''))
       .catch(() => {
@@ -2885,15 +2901,15 @@ function App() {
       });
   }
 
-  function persist(next) {
-    commitProfiles(next);
+  function persist(nextProfiles, nextFolders) {
+    commitProfiles(nextProfiles, nextFolders);
     setDialog(null);
   }
 
   const saveProfileZoom = React.useCallback((profileId, nextZoom) => {
     if (!profileId) return;
     const normalized = normalizeZoom(nextZoom);
-    setProfiles((current) => {
+    setItems((current) => {
       let changed = false;
       const next = current.map((item) => {
         if (item.id === profileId && normalizeZoom(item.zoom) !== normalized) {
@@ -2914,7 +2930,7 @@ function App() {
   const saveProfileRdpResolution = React.useCallback((profileId, nextResolution) => {
     if (!profileId) return;
     const value = String(nextResolution || 'auto');
-    setProfiles((current) => {
+    setItems((current) => {
       let changed = false;
       const next = current.map((item) => {
         if (item.id === profileId && ((item.resolution || 'auto') !== value || item.resolutionPinned !== true)) {
@@ -2935,7 +2951,7 @@ function App() {
   const saveProfileVncResolution = React.useCallback((profileId, nextResolution) => {
     if (!profileId) return;
     const value = String(nextResolution || 'auto');
-    setProfiles((current) => {
+    setItems((current) => {
       let changed = false;
       const next = current.map((item) => {
         if (item.id === profileId && (item.vncResolution || 'auto') !== value) {
@@ -3247,22 +3263,37 @@ function App() {
         <h2>Koneksi</h2>
         <div className="side-actions">
           <button type="button" className="icon-btn" aria-label="Koneksi baru" title="Koneksi baru" onClick={() => setDialog({ type: 'profile' })}><Plus size={19} aria-hidden="true"/></button>
+          <button type="button" className="icon-btn" aria-label="Folder baru" title="Folder baru" onClick={() => setDialog({ type: 'folder' })}><FolderPlus size={17} aria-hidden="true"/></button>
           <button type="button" className="icon-btn" aria-label="Sembunyikan panel koneksi" title="Sembunyikan panel koneksi" onClick={() => setSidebarHidden(true)}><ChevronUp size={18} className="hide-icon-narrow" aria-hidden="true"/><PanelLeftClose size={17} className="hide-icon-wide" aria-hidden="true"/></button>
         </div>
       </div>
       <label className="search"><Search size={16}/><input aria-label="Cari koneksi" placeholder="Cari koneksi…" value={query} onChange={event => setQuery(event.target.value)}/></label>
       {storageError && <p role="alert" className="form-error">{storageError}</p>}
-      <div className="profiles">{filtered.map(profile => {
-        const proto = protocolOf(profile);
-        const badge = protocolBadge(profile);
-        return <div className="profile" key={profile.id}>
-          <button className="profile-open" onClick={() => (proto === 'chrome' || proto === 'sqlite' || proto === 'app') ? start(profile) : setDialog({ type: 'connect', profile })} title={'Hubungkan ke ' + profile.name}>
-            <ProtocolIcon protocol={proto}/><span><strong><span className="profile-name">{profile.name}</span><span className={'proto-badge ' + proto}>{badge}</span></strong><small>{destination(profile)}</small></span>
-          </button>
-          <button className="icon-btn edit" title="Edit koneksi" aria-label={'Edit ' + profile.name} onClick={() => setDialog({ type: 'profile', profile })}><Pencil size={14}/></button>
-        </div>;
-      })}</div>
-      {filtered.length === 0 && <p className="side-empty">{modeProfiles.length ? 'Koneksi tidak ditemukan.' : (workspaceMode === 'database' ? 'Belum ada koneksi database.' : 'Belum ada koneksi tersimpan.')}</p>}
+      <ConnectionList
+        profiles={modeProfiles}
+        folders={modeFolders}
+        query={query}
+        matches={profile => filteredIds.has(profile.id)}
+        onMove={(id, folderId) => {
+          const next = moveToFolder(profiles, id, folderId);
+          if (next !== profiles) commitProfiles(next);
+        }}
+        onEditFolder={folder => setDialog({ type: 'folder', folder })}
+        onDeleteFolder={(folder, children) => (children.length
+          ? setDialog({ type: 'folder-not-empty', folder, names: children.map(child => child.name) })
+          : commitProfiles(profiles, folders.filter(item => item.id !== folder.id)))}
+        renderProfile={profile => {
+          const proto = protocolOf(profile);
+          const badge = protocolBadge(profile);
+          return <>
+            <button className="profile-open" onClick={() => (proto === 'chrome' || proto === 'sqlite' || proto === 'app') ? start(profile) : setDialog({ type: 'connect', profile })} title={'Hubungkan ke ' + profile.name}>
+              <ProtocolIcon protocol={proto}/><span><strong><span className="profile-name">{profile.name}</span><span className={'proto-badge ' + proto}>{badge}</span></strong><small>{destination(profile)}</small></span>
+            </button>
+            <button className="icon-btn edit" title="Edit koneksi" aria-label={'Edit ' + profile.name} onClick={() => setDialog({ type: 'profile', profile })}><Pencil size={14}/></button>
+          </>;
+        }}
+      />
+      {filtered.length === 0 && !modeFolders.some(folder => !query.trim() || folder.name.toLowerCase().includes(query.trim().toLowerCase())) && <p className="side-empty">{modeProfiles.length ? 'Koneksi tidak ditemukan.' : (workspaceMode === 'database' ? 'Belum ada koneksi database.' : 'Belum ada koneksi tersimpan.')}</p>}
       <div className="side-foot"><Cable size={15}/> {workspaceMode === 'database' ? 'MySQL · PostgreSQL · SQLite' : 'RDP · VNC · Browser · App · SSH · File'}</div>
     </aside>
     <main className="workspace">
@@ -3378,7 +3409,11 @@ function App() {
       </div>}
       {sessions.map(session => <RemoteSession key={session.id} session={session} visible={selected === session.id} update={update} onZoomChange={saveProfileZoom} onRdpResolutionChange={saveProfileRdpResolution} onVncResolutionChange={saveProfileVncResolution} focusMode={effectiveFocus} onToggleFocus={toggleFocus} liteMode={Boolean(appearance.liteMode)} onSessionChange={replaceSession} saved={isDatabaseProtocol(protocolOf(session.profile)) ? profiles.find(profile => profile.id === session.profile.id) : undefined}/>)}
     </main>
-    {dialog?.type === 'profile' && <ProfileForm profile={dialog.profile} mode={workspaceMode} close={() => setDialog(null)} remove={() => persist(profiles.filter(profile => profile.id !== dialog.profile.id))} save={profile => persist(dialog.profile ? profiles.map(previous => previous.id === profile.id ? profile : previous) : [...profiles, profile])}/>}
+    {dialog?.type === 'profile' && <ProfileForm profile={dialog.profile} mode={workspaceMode} folders={modeFolders} close={() => setDialog(null)} remove={() => persist(profiles.filter(profile => profile.id !== dialog.profile.id))} save={profile => persist(dialog.profile ? profiles.map(previous => previous.id === profile.id ? profile : previous) : [...profiles, profile])}/>}
+    {dialog?.type === 'folder' && <FolderForm Dialog={Dialog} folder={dialog.folder} folders={modeFolders} close={() => setDialog(null)} save={name => persist(profiles, dialog.folder
+      ? folders.map(folder => (folder.id === dialog.folder.id ? { ...folder, name } : folder))
+      : [...folders, { id: crypto.randomUUID(), type: 'folder', mode: workspaceMode, name }])}/>}
+    {dialog?.type === 'folder-not-empty' && <FolderNotEmpty Dialog={Dialog} folder={dialog.folder} names={dialog.names} close={() => setDialog(null)}/>}
     {dialog?.type === 'connect' && <ConnectForm profile={dialog.profile} start={start} close={() => setDialog(null)}/>}
     {dialog?.type === 'mcp' && <McpDialog Dialog={Dialog} endpoint={mcpEndpoint} close={() => setDialog(null)}/>}
     {dialog?.type === 'vault' && <VaultDialog endpoint={vaultEndpoint} close={() => setDialog(null)}/>}
